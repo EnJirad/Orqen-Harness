@@ -71,6 +71,9 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 com.jarves.mh.runtime.RuntimeExecutionService.ensureKeepAliveIfEnabled(applicationContext)
             }
+            // A backgrounded process can lose MCP sessions silently. Probe them the moment the
+            // app is visible again instead of making the user press Connect.
+            runCatching { mainViewModel.mcpConnectionManager.pokeAutoReconnectNow() }
         }
     }
 

@@ -531,33 +531,6 @@ fun AgentScreen(
                     .fillMaxSize()
                     .padding(horizontal = 20.dp, vertical = 18.dp)
             ) {
-                if (matchingRealQuota != null && matchingRealQuota.remainingPercent != null) {
-                    val rem = matchingRealQuota.remainingPercent.coerceIn(0f, 1f)
-                    val qColor = when {
-                        rem > 0.25f -> Color(0xFF16A34A)
-                        rem > 0.12f -> Color(0xFFD97706)
-                        else -> Color(0xFFDC2626)
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = qColor.copy(alpha = 0.10f),
-                        border = BorderStroke(1.dp, qColor.copy(alpha = 0.35f)),
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(stringResource(R.string.model_picker_real_quota_label), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = qColor)
-                                Text("${(rem * 100).toInt()}% left", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = qColor)
-                            }
-                            LinearProgressIndicator(
-                                progress = { rem },
-                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                                color = qColor,
-                                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                            )
-                        }
-                    }
-                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(R.string.provider_available_models), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)

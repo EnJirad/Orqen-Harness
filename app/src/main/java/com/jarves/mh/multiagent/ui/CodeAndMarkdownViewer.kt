@@ -62,7 +62,38 @@ fun detectFileLanguageBadge(fileName: String): String {
 
 fun isMarkdownFileName(fileName: String): Boolean {
     val lower = fileName.lowercase()
-    return lower.endsWith(".md") || lower.endsWith(".markdown")
+    return lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx")
+}
+
+private val EXTENSIONLESS_DOC_NAMES = setOf(
+    "readme", "changelog", "license", "licence", "contributing", "notes", "todo", "install", "authors", "notice",
+)
+
+/**
+ * True when a file is really a document even though its name does not say so. README,
+ * CHANGELOG and LICENSE have no extension, so they used to open as flat grey text where
+ * every `#`, `*` and backtick stayed visible and unreadable.
+ */
+fun looksLikeMarkdownContent(fileName: String, text: String): Boolean {
+    if (text.isBlank()) return false
+    val base = fileName.substringAfterLast('/').substringBeforeLast('.').lowercase()
+    if (base in EXTENSIONLESS_DOC_NAMES) return true
+    var score = 0
+    for (line in text.lineSequence().take(120)) {
+        val t = line.trimStart()
+        score += when {
+            t.startsWith("```") -> 3
+            t.startsWith("## ") || t.startsWith("### ") -> 3
+            t.startsWith("# ") -> 2
+            t.startsWith("- ") || t.startsWith("* ") || t.startsWith("+ ") -> 1
+            t.startsWith("| ") && t.endsWith("|") -> 1
+            t.startsWith("> ") -> 1
+            t.contains("**") -> 1
+            else -> 0
+        }
+        if (score >= 4) return true
+    }
+    return false
 }
 
 private val CODE_BG = Color(0xFF0A0F1C)
@@ -87,9 +118,16 @@ private val COMMON_KEYWORDS = setOf(
     "select", "where", "insert", "update", "delete", "create", "table", "into", "values",
 )
 
-private val TOKEN_REGEX = Regex(
-    """(//.*$|#.*$|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_]*|</?[A-Za-z_][A-Za-z0-9_.:-]*|\b\d+(?:\.\d+)?[fFlL]?\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_][A-Za-z0-9_]*\b)""",
+/** Languages where `#` starts a comment. Everywhere else `#` must stay ordinary text. */
+private val HASH_COMMENT_LANGS = setOf(
+    "PYTHON", "SHELL", "YAML", "CONFIG", "INI", "TOML", "PROPERTIES", "MARKDOWN", "RUBY", "PERL", "R", "DOCKERFILE", "MAKEFILE",
 )
+private const val SHARED_TOKENS =
+    """"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_]*|</?[A-Za-z_][A-Za-z0-9_.:-]*|\b\d+(?:\.\d+)?[fFlL]?\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_][A-Za-z0-9_]*\b"""
+// Two cached tokenizers: pulling `#` out of the non-hash languages stops a single `#`
+// (a CSS colour, a Kotlin char literal) from swallowing the rest of the line.
+private val HASH_TOKEN_REGEX = Regex("""(//.*$|#.*$|/\*.*?\*/|$SHARED_TOKENS)""")
+private val SLASH_TOKEN_REGEX = Regex("""(//.*$|/\*.*?\*/|$SHARED_TOKENS)""")
 
 /** Lines longer than this are shown unstyled; tokenizing them costs far more than it helps. */
 private const val MAX_HIGHLIGHT_LINE_CHARS = 4_000
@@ -104,8 +142,9 @@ private fun highlightCodeLine(line: String, lang: String): AnnotatedString = bui
         return@buildAnnotatedString
     }
     var cursor = 0
-    val isHashCommentLang = lang in setOf("PYTHON", "SHELL", "YAML", "CONFIG")
-    for (m in TOKEN_REGEX.findAll(line)) {
+    val isHashCommentLang = lang in HASH_COMMENT_LANGS
+    val tokenizer = if (isHashCommentLang) HASH_TOKEN_REGEX else SLASH_TOKEN_REGEX
+    for (m in tokenizer.findAll(line)) {
         val start = m.range.first
         val end = m.range.last + 1
         if (start > cursor) {
@@ -219,7 +258,7 @@ fun SyntaxHighlightedCodeView(
                         .horizontalScroll(hScroll),
                     contentPadding = PaddingValues(vertical = 8.dp),
                 ) {
-                    itemsIndexed(highlightedLines) { idx, annotated ->
+                    itemsIndexed(highlightedLines, key = { index, _ -> "ln-$index" }) { idx, annotated ->
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp),
                             verticalAlignment = Alignment.Top,
@@ -286,6 +325,18 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 blocks += MdBlock.Divider
                 i++
             }
+            trimmed.startsWith("###### ") -> {
+                blocks += MdBlock.Heading(6, trimmed.removePrefix("###### ").trim())
+                i++
+            }
+            trimmed.startsWith("##### ") -> {
+                blocks += MdBlock.Heading(5, trimmed.removePrefix("##### ").trim())
+                i++
+            }
+            trimmed.startsWith("#### ") -> {
+                blocks += MdBlock.Heading(4, trimmed.removePrefix("#### ").trim())
+                i++
+            }
             trimmed.startsWith("### ") -> {
                 blocks += MdBlock.Heading(3, trimmed.removePrefix("### ").trim())
                 i++
@@ -302,11 +353,18 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 blocks += MdBlock.Quote(trimmed.removePrefix("> ").trim())
                 i++
             }
-            trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("+ ") -> {
-                blocks += MdBlock.Bullet("•", trimmed.drop(2).trim())
+            BULLET_REGEX.matches(trimmed) -> {
+                val body = trimmed.drop(2).trim()
+                val check = when {
+                    body.startsWith("[ ] ") -> "☐"
+                    body.startsWith("[x] ", ignoreCase = true) -> "☑"
+                    else -> null
+                }
+                val clean = if (check != null) body.substring(4).trim() else body
+                blocks += MdBlock.Bullet(check ?: "•", clean)
                 i++
             }
-            Regex("^\\d+\\.\\s+.*").matches(trimmed) -> {
+            NUMBERED_REGEX.matches(trimmed) -> {
                 val dotIdx = trimmed.indexOf('.')
                 val numPrefix = trimmed.substring(0, dotIdx + 1)
                 val body = trimmed.substring(dotIdx + 1).trim()
@@ -314,15 +372,36 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 i++
             }
             else -> {
-                blocks += MdBlock.Paragraph(trimmed)
+                // Merge consecutive plain lines into one paragraph: one block per source line
+                // turned wrapped prose into a stack of separate paragraphs.
+                val sb = StringBuilder(trimmed)
                 i++
+                while (i < lines.size) {
+                    val next = lines[i].trim()
+                    if (next.isEmpty() ||
+                        next.startsWith("#") ||
+                        next.startsWith("```") ||
+                        next.startsWith("> ") ||
+                        BULLET_REGEX.matches(next) ||
+                        NUMBERED_REGEX.matches(next) ||
+                        next == "---" || next == "***" || next == "___"
+                    ) break
+                    sb.append(' ').append(next)
+                    i++
+                }
+                blocks += MdBlock.Paragraph(sb.toString())
             }
         }
     }
     return blocks
 }
 
-private val INLINE_MD_REGEX = Regex("""(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)""")
+private val BULLET_REGEX = Regex("""^[-*+]\s+.*""")
+private val NUMBERED_REGEX = Regex("""^\d+\.\s+.*""")
+
+private val INLINE_MD_REGEX = Regex(
+    """(\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\([^)]*\)|\*[^*]+\*)""",
+)
 
 private fun renderInlineMarkdown(
     text: String,
@@ -344,6 +423,11 @@ private fun renderInlineMarkdown(
                     append(tok.removePrefix("**").removeSuffix("**"))
                 }
             }
+            tok.startsWith("__") && tok.endsWith("__") -> {
+                withStyle(SpanStyle(color = baseColor, fontWeight = FontWeight.Bold)) {
+                    append(tok.removePrefix("__").removeSuffix("__"))
+                }
+            }
             tok.startsWith("`") && tok.endsWith("`") -> {
                 withStyle(
                     SpanStyle(
@@ -359,6 +443,29 @@ private fun renderInlineMarkdown(
             tok.startsWith("*") && tok.endsWith("*") -> {
                 withStyle(SpanStyle(color = baseColor, fontStyle = FontStyle.Italic)) {
                     append(tok.removePrefix("*").removeSuffix("*"))
+                }
+            }
+            tok.startsWith("~~") && tok.endsWith("~~") -> {
+                withStyle(
+                    SpanStyle(
+                        color = baseColor.copy(alpha = 0.6f),
+                        textDecoration = androidx.compose.ui.text.style.TextDecoration.LineThrough,
+                    ),
+                ) {
+                    append(tok.removePrefix("~~").removeSuffix("~~"))
+                }
+            }
+            tok.startsWith("[") && tok.contains("](") -> {
+                // Links: show the label, tinted; the destination stays readable on tap-free screens
+                // by keeping it in the same span tooltip-free rendering.
+                val label = tok.substringAfter('[').substringBefore("](")
+                withStyle(
+                    SpanStyle(
+                        color = codeFg,
+                        textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                    ),
+                ) {
+                    append(label)
                 }
             }
             else -> withStyle(SpanStyle(color = baseColor)) { append(tok) }
@@ -395,13 +502,15 @@ fun FormattedMarkdownDocumentView(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                itemsIndexed(blocks) { _, block ->
+                itemsIndexed(blocks, key = { index, _ -> "md-$index" }) { _, block ->
                     when (block) {
                         is MdBlock.Heading -> {
                             val size = when (block.level) {
                                 1 -> 19.sp
                                 2 -> 16.sp
-                                else -> 14.sp
+                                3 -> 14.sp
+                                4 -> 13.sp
+                                else -> 12.5.sp
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
@@ -467,10 +576,15 @@ fun FormattedMarkdownDocumentView(
                                         fontFamily = FontFamily.Monospace,
                                     )
                                     val codeScroll = rememberScrollState()
+                                    // Remembered: without this every scroll/theme change re-tokenized
+                                    // the whole snippet on the UI thread.
+                                    val highlighted = remember(block.code, block.lang) {
+                                        block.code.split('\n').map { highlightCodeLine(it, block.lang) }
+                                    }
                                     Column(modifier = Modifier.horizontalScroll(codeScroll)) {
-                                        block.code.split('\n').forEach { ln ->
+                                        highlighted.forEach { line ->
                                             Text(
-                                                text = highlightCodeLine(ln, block.lang),
+                                                text = line,
                                                 fontFamily = FontFamily.Monospace,
                                                 fontSize = 11.5.sp,
                                                 lineHeight = 16.sp,

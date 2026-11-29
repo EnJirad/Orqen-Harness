@@ -1220,10 +1220,11 @@ internal fun BouncingWaveDots(
  * which AI agent is speaking, typing, or working in Group Chat.
  */
 internal fun agentAccentColor(slot: AgentSlot?): Color = when (slot) {
-    AgentSlot.AGENT_1 -> Color(0xFFB8B8B8) // Light gray (Supervisor)
-    AgentSlot.AGENT_2 -> Color(0xFF9A9A9A) // Mid gray
-    AgentSlot.AGENT_3 -> Color(0xFF8A8F96) // Cool gray
-    AgentSlot.AGENT_4 -> Color(0xFF96908A) // Warm gray
+    // Real hues, not four shades of grey: the old palette made every agent look identical.
+    AgentSlot.AGENT_1 -> Color(0xFF7C9CFF) // Indigo - Supervisor
+    AgentSlot.AGENT_2 -> Color(0xFFF0A868) // Amber - Builder
+    AgentSlot.AGENT_3 -> Color(0xFF5DD6A0) // Mint - Reviewer
+    AgentSlot.AGENT_4 -> Color(0xFFC08BFF) // Violet - Researcher
     null -> OrqenMint
 }
 

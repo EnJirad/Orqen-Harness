@@ -51,7 +51,9 @@ class McpConnectionManager(
 
     private companion object {
         const val MONITOR_INTERVAL_MS = 15_000L
-        const val MAX_RECONNECT_BACKOFF_MS = 120_000L
+        // Kept short on purpose: after a few failures the user should still see a retry every
+        // 45s rather than waiting two minutes and assuming the app gave up.
+        const val MAX_RECONNECT_BACKOFF_MS = 45_000L
     }
 
     fun desiredConnectionIds(): Set<String> = desiredConnections.toSet()
@@ -64,10 +66,23 @@ class McpConnectionManager(
         if (monitorJob?.isActive == true) return
         monitorJob = scope.launch {
             while (isActive) {
-                delay(MONITOR_INTERVAL_MS)
+                // Sweep first: an app that comes back from the background used to wait a full
+                // interval before noticing a dead session, which read as "it never reconnects".
                 runCatching { sweepDesiredConnections() }
                     .onFailure { recordDiagnostic("system", "WARN", "RECOVERY", "Monitor sweep failed: ${it.message}") }
+                delay(MONITOR_INTERVAL_MS)
             }
+        }
+    }
+
+    /**
+     * Runs the watchdog immediately instead of waiting for the next tick. Called when the app
+     * returns to the foreground so a session that died in the background is restored at once.
+     */
+    fun pokeAutoReconnectNow() {
+        scope.launch {
+            runCatching { sweepDesiredConnections() }
+                .onFailure { recordDiagnostic("system", "WARN", "RECOVERY", "Foreground sweep failed: ${it.message}") }
         }
     }
 

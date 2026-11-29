@@ -186,6 +186,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -6394,7 +6395,13 @@ private fun FileViewerScreen(
 ) {
     val fileName = file.path.substringAfterLast('/')
     val ext = fileName.substringAfterLast('.', "")
-    val isMarkdown = ext == "md"
+    // Not just `.md`: README / CHANGELOG / LICENSE have no extension and used to open as
+    // flat grey text with `#` and `*` everywhere.
+    val isMarkdown = remember(file.path, file.content) {
+        com.jarves.mh.multiagent.ui.isMarkdownFileName(fileName) ||
+            com.jarves.mh.multiagent.ui.looksLikeMarkdownContent(fileName, file.content.orEmpty())
+    }
+    var showRawMarkdown by rememberSaveable(file.path) { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
@@ -6482,6 +6489,11 @@ private fun FileViewerScreen(
                         }
                     } else if (file.content != null) {
                         // Empty files (e.g. just created) can still be edited; there is just nothing to copy.
+                        if (isMarkdown) {
+                            TextButton(onClick = { showRawMarkdown = !showRawMarkdown }) {
+                                Text(if (showRawMarkdown) "แสดงผล" else "ต้นฉบับ", fontSize = 12.sp)
+                            }
+                        }
                         if (file.content.isNotEmpty()) {
                             IconButton(onClick = {
                                 clipboard.setText(AnnotatedString(file.content))
@@ -6633,7 +6645,7 @@ private fun FileViewerScreen(
                         }
                     }
                 }
-                isMarkdown -> {
+                isMarkdown && !showRawMarkdown -> {
                     com.jarves.mh.multiagent.ui.FormattedMarkdownDocumentView(
                         markdown = file.content,
                         modifier = Modifier.fillMaxSize(),
@@ -6693,7 +6705,10 @@ private fun FilesTab(
     var nameDialog by remember { mutableStateOf<FileNameDialog?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntry?>(null) }
     var rootMenuOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(files.map { it.path }) {
+    // Stable key: recomputing `files.map { it.path }` every recomposition made this effect
+    // restart continuously while folder counts streamed in.
+    val directorySignature = remember(files) { files.size.toString() + ":" + files.count { it.isDirectory } }
+    LaunchedEffect(directorySignature) {
         val directories = files.asSequence().filter { it.isDirectory }.map { it.path }.toSet()
         expandedDirectories = expandedDirectories.filter { it in directories }
     }
@@ -7489,34 +7504,37 @@ private fun ClaudeActivityDisclosure(
     headline: String,
     isRunning: Boolean = false,
 ) {
+    var open by rememberSaveable { mutableStateOf(false) }
     var expandedItems by rememberSaveable { mutableStateOf(emptyList<Int>()) }
     // Older saved chats may contain hundreds of polling steps. Rendering all of them inside
     // one lazy-list item can monopolize the UI thread, so show the latest useful window.
     val visibleItems = items.takeLast(32)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
-        if (visibleItems.isEmpty()) {
-            ActivitySummaryRow(
-                item = null,
-                text = headline,
-                expanded = 0 in expandedItems,
-                showProgress = isRunning,
-                onToggle = {
-                    expandedItems = if (0 in expandedItems) expandedItems - 0 else expandedItems + 0
-                },
-            )
-            if (0 in expandedItems) ActivityExpandedDetail(null, stringResource(R.string.ws_activity_reviewing_request))
-        } else {
-            visibleItems.forEachIndexed { index, item ->
-                ActivitySummaryRow(
-                    item = item,
-                    text = compactActivityText(item),
-                    expanded = index in expandedItems,
-                    showProgress = isRunning && !item.isComplete,
-                    onToggle = {
-                        expandedItems = if (index in expandedItems) expandedItems - index else expandedItems + index
-                    },
-                )
-                if (index in expandedItems) ActivityExpandedDetail(item, activityDetail(item))
+    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+        // Collapsed by default: one thin line. Tool names stay in this disclosure instead of
+        // being pasted into the assistant reply, so the answer reads as prose.
+        ActivitySummaryRow(
+            item = null,
+            text = headline,
+            expanded = open,
+            showProgress = isRunning,
+            onToggle = { open = !open },
+        )
+        if (open) {
+            if (visibleItems.isEmpty()) {
+                ActivityExpandedDetail(null, stringResource(R.string.ws_activity_reviewing_request))
+            } else {
+                visibleItems.forEachIndexed { index, item ->
+                    ActivitySummaryRow(
+                        item = item,
+                        text = compactActivityText(item),
+                        expanded = index in expandedItems,
+                        showProgress = isRunning && !item.isComplete,
+                        onToggle = {
+                            expandedItems = if (index in expandedItems) expandedItems - index else expandedItems + index
+                        },
+                    )
+                    if (index in expandedItems) ActivityExpandedDetail(item, activityDetail(item))
+                }
             }
         }
     }
@@ -7733,9 +7751,11 @@ private fun ActivityExpandedDetail(item: ActivityItem?, detail: String) {
     }
 }
 
+private val WS_COLLAPSE_REGEX = Regex("\\s+")
+
 @Composable
 private fun compactActivityText(item: ActivityItem): String =
-    "${activityDisplayName(item)} · ${activityDetail(item).take(180).replace(Regex("\\s+"), " ").take(105)}"
+    "${activityDisplayName(item)} · ${activityDetail(item).take(180).replace(WS_COLLAPSE_REGEX, " ").take(105)}"
 
 @Composable
 private fun activityDetail(item: ActivityItem): String {
@@ -7752,7 +7772,7 @@ private fun activityHeadline(items: List<ActivityItem>, seconds: Long, thinking:
     if (latest == null) return "$thinkLabel · ${stringResource(R.string.ws_activity_analyzing_request)} · ${formatDuration(seconds)}"
     if (thinking && latest.title == "Think") return "$thinkLabel · ${latest.detail} · ${formatDuration(seconds)}"
     val latestName = activityDisplayName(latest)
-    val detail = latest.detail.take(180).replace(Regex("\\s+"), " ").trim().ifBlank { latestName }
+    val detail = latest.detail.take(180).replace(WS_COLLAPSE_REGEX, " ").trim().ifBlank { latestName }
     return "$latestName · ${detail.take(100)} · ${formatDuration(seconds)}"
 }
 
@@ -8099,6 +8119,27 @@ private fun DiffLineRow(line: DiffLine) {
     )
 }
 
+/**
+ * Finds the HTML entry point of a workspace. Blocking (walks the tree), so callers must
+ * run it on [kotlinx.coroutines.Dispatchers.IO] and never from composition.
+ */
+private fun resolvePreviewHtmlFile(dir: java.io.File?): java.io.File? {
+    if (dir == null || !dir.exists()) return null
+    val known = listOf(
+        "index.html",
+        "public/index.html",
+        "dist/index.html",
+        "build/index.html",
+        "web/index.html",
+        "src/index.html",
+    )
+    known.forEach { rel -> java.io.File(dir, rel).takeIf { it.isFile }?.let { return it } }
+    return dir.walkTopDown()
+        .maxDepth(4)
+        .onEnter { d -> d.name !in setOf(".git", "node_modules", ".gradle", "build", "dist") }
+        .firstOrNull { it.isFile && it.extension.equals("html", ignoreCase = true) }
+}
+
 @android.annotation.SuppressLint("SetJavaScriptEnabled")
 @Suppress("DEPRECATION")
 @Composable
@@ -8150,21 +8191,25 @@ private fun PreviewTab(ready: Boolean, url: String?, projectDir: java.io.File? =
         }
     }
 
-    val localHtmlFile = remember(projectDir, reloadNonce, workspaceFp) {
-        val dir = projectDir ?: return@remember null
-        if (!dir.exists()) return@remember null
-        listOf(
-            java.io.File(dir, "index.html"),
-            java.io.File(dir, "public/index.html"),
-            java.io.File(dir, "dist/index.html"),
-            java.io.File(dir, "build/index.html"),
-            java.io.File(dir, "web/index.html"),
-            java.io.File(dir, "src/index.html"),
-        ).firstOrNull { it.isFile }
-            ?: dir.walkTopDown()
-                .maxDepth(4)
-                .onEnter { d -> d.name !in setOf(".git", "node_modules", ".gradle") }
-                .firstOrNull { it.isFile && it.extension.equals("html", ignoreCase = true) }
+    // Resolving the preview entry file walks the whole tree, so it must never run inside
+    // composition: on a large project that froze the UI thread ("app not responding").
+    val localHtmlFile by produceState<java.io.File?>(
+        initialValue = null,
+        key1 = projectDir,
+        key2 = workspaceFp,
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            resolvePreviewHtmlFile(projectDir)
+        }
+    }
+
+    // Read the entry file once, off the main thread. AndroidView.update used to do this
+    // synchronously on every workspace change, blocking the frame for big HTML files.
+    val localHtmlContent by produceState<String?>(initialValue = null, key1 = localHtmlFile) {
+        val file = localHtmlFile
+        value = if (file == null) null else kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO,
+        ) { runCatching { file.readText() }.getOrDefault("") }
     }
 
     val navigate = {
@@ -8206,7 +8251,7 @@ private fun PreviewTab(ready: Boolean, url: String?, projectDir: java.io.File? =
                         label = { Text(stringResource(R.string.workspace_preview_url)) },
                         placeholder = {
                             Text(
-                                if (localHtmlFile != null) "Auto: ${localHtmlFile.name} (LIVE)" else "localhost:3000",
+                                if (localHtmlFile != null) "Auto: ${localHtmlFile?.name} (LIVE)" else "localhost:3000",
                                 fontSize = 11.sp,
                             )
                         },
@@ -8306,9 +8351,9 @@ private fun PreviewTab(ready: Boolean, url: String?, projectDir: java.io.File? =
                             current.clearCache(true)
                             if (targetUrl != null) {
                                 current.loadUrl(targetUrl)
-                            } else if (localHtmlFile != null && localHtmlFile.isFile) {
-                                val baseDirUrl = "file://${localHtmlFile.parentFile?.absolutePath ?: ""}/"
-                                val rawHtml = runCatching { localHtmlFile.readText() }.getOrDefault("")
+                            } else if (localHtmlFile != null && localHtmlContent != null) {
+                                val baseDirUrl = "file://${localHtmlFile?.parentFile?.absolutePath ?: ""}/"
+                                val rawHtml = localHtmlContent.orEmpty()
                                 val htmlWithBase = if (rawHtml.contains("<base ", ignoreCase = true)) {
                                     rawHtml
                                 } else if (rawHtml.contains("<head>", ignoreCase = true)) {
