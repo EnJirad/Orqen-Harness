@@ -137,6 +137,7 @@ fun SettingsScreen(
     onRemoveDevStack: (DevStack) -> Unit = {},
     onSetAutoInstallMissingTools: (Boolean) -> Unit = {},
     onSetKeepAliveInBackground: (Boolean) -> Unit = {},
+    onSetBuildApkOnGitHub: (Boolean) -> Unit = {},
     onInstallAgent: (AgentKind) -> Unit = {},
     onCheckAgentUpdates: () -> Unit = {},
     onUpdateAgent: (AgentKind) -> Unit = {},
@@ -642,6 +643,42 @@ fun SettingsScreen(
                     val isThaiRuntime = state.languageCode == "th" ||
                         ((state.languageCode.isBlank() || state.languageCode == "system") && java.util.Locale.getDefault().language == "th")
                     val powerManager = context.getSystemService(android.os.PowerManager::class.java)
+                    // Build APK on GitHub Actions instead of on the phone.
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isThaiRuntime) "บิลด์ APK บน GitHub" else "Build APK on GitHub",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    text = if (isThaiRuntime) {
+                                        "เปิดไว้: เขียนโค้ดเสร็จแล้ว AI จะสร้าง gradle-build.yml และ push ให้เอง " +
+                                            "แล้วรัน build บน GitHub Actions จากนั้นดึงไฟล์ APK มาให้ติดตั้งจากแชททีม AI"
+                                    } else {
+                                        "On: writes .github/workflows/gradle-build.yml, pushes it, builds on GitHub " +
+                                            "Actions and pulls the APK back into the project for one-tap install."
+                                    },
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = state.buildApkOnGitHub,
+                                onCheckedChange = onSetBuildApkOnGitHub,
+                            )
+                        }
+                    }
+
                     val ignoringBatteryOpt = runCatching { powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true }.getOrDefault(false)
                     Surface(
                         modifier = Modifier.fillMaxWidth(),

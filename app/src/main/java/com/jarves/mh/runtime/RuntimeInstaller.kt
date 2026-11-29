@@ -1126,10 +1126,26 @@ class RuntimeInstaller(private val context: Context) {
 
         val url = "${BuildConfig.RUNTIME_RELEASE_BASE_URL}/${bundle.fileName}"
         val downloadingLabel = str(R.string.rt_install_downloading_bundle, bundle.label)
-        downloadVerified(url, destination, bundle.sha256) { downloaded, total ->
+        val report: suspend (Long, Long) -> Unit = { downloaded, total ->
             val ratio = if (total > 0) downloaded.toFloat() / total else 0f
             onProgress(RuntimeInstallProgress(downloadingLabel, from + ratio * (to - from), downloaded, total.takeIf { it > 0 }))
         }
+        val failure = runCatching {
+            downloadVerified(url, destination, bundle.sha256) { d, t -> report(d, t) }
+        }.exceptionOrNull()
+        if (failure == null) return destination
+
+        // The pinned release tag can be missing or unpublished while the same asset still lives
+        // on another release. Ask the GitHub API for any release that ships this exact file
+        // before giving up, so a stale tag never bricks first-run setup.
+        val fallbackUrl = resolveAssetUrlFromReleases(bundle.fileName)
+        if (fallbackUrl == null || fallbackUrl == url) {
+            throw IllegalStateException(runtimeAssetMissingMessage(bundle.fileName), failure)
+        }
+        // A partial download from the dead URL must not be resumed against a new one.
+        File(destination.parentFile, "${destination.name}.part").delete()
+        destination.delete()
+        downloadVerified(fallbackUrl, destination, bundle.sha256) { d, t -> report(d, t) }
         return destination
     }
 
@@ -2367,6 +2383,71 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
         }
         destination.delete()
         check(temporary.renameTo(destination)) { "Could not finish download for ${destination.name}" }
+    }
+
+    private val resolvedAssetUrls = java.util.concurrent.ConcurrentHashMap<String, String?>()
+
+    /** `owner/repo` of the release host, parsed from the pinned bundle base URL. */
+    private fun runtimeReleaseSlug(): String? {
+        val base = BuildConfig.RUNTIME_RELEASE_BASE_URL
+        val marker = "github.com/"
+        val start = base.indexOf(marker)
+        if (start < 0) return null
+        val parts = base.substring(start + marker.length)
+            .split('/')
+            .filter { it.isNotBlank() }
+        if (parts.size < 2) return null
+        return "${parts[0]}/${parts[1]}"
+    }
+
+    /**
+     * Finds a published release asset with the exact [fileName] and returns its download URL.
+     * Returns null when no release publishes it (or the API cannot be reached).
+     */
+    private fun resolveAssetUrlFromReleases(fileName: String): String? {
+        if (resolvedAssetUrls.containsKey(fileName)) return resolvedAssetUrls[fileName]
+        val slug = runtimeReleaseSlug()
+        if (slug == null) {
+            resolvedAssetUrls[fileName] = null
+            return null
+        }
+        val found = runCatching {
+            val connection = URL("https://api.github.com/repos/$slug/releases?per_page=30")
+                .openConnection() as HttpURLConnection
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 20_000
+            connection.setRequestProperty("Accept", "application/vnd.github+json")
+            connection.setRequestProperty("User-Agent", "ORQEN-Android")
+            try {
+                if (connection.responseCode !in 200..299) return@runCatching null
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val releases = org.json.JSONArray(body)
+                for (index in 0 until releases.length()) {
+                    val assets = releases.optJSONObject(index)?.optJSONArray("assets") ?: continue
+                    for (assetIndex in 0 until assets.length()) {
+                        val asset = assets.optJSONObject(assetIndex) ?: continue
+                        if (asset.optString("name") != fileName) continue
+                        val url = asset.optString("browser_download_url")
+                        if (url.isNotBlank()) return@runCatching url
+                    }
+                }
+                null
+            } finally {
+                connection.disconnect()
+            }
+        }.getOrNull()
+        resolvedAssetUrls[fileName] = found
+        return found
+    }
+
+    /**
+     * Actionable message instead of a bare "HTTP 404": names the missing file and release.
+     */
+    private fun runtimeAssetMissingMessage(fileName: String): String {
+        val slug = runtimeReleaseSlug() ?: "the configured repository"
+        return "Runtime bundle '$fileName' is not published. Upload dist/runtime-bundles/$fileName " +
+            "as a GitHub release asset in $slug (a release tagged 'runtime-*'), or install an " +
+            "offline APK that embeds the bundles. Pinned base: ${BuildConfig.RUNTIME_RELEASE_BASE_URL}"
     }
 
     private suspend fun downloadVerified(

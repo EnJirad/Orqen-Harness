@@ -417,6 +417,8 @@ data class AppUiState(
     val devStackBytesPerSecond: Long? = null,
     val autoInstallMissingTools: Boolean = false,
     val keepAliveInBackground: Boolean = true,
+    /** Build Android APKs on GitHub Actions instead of on this phone. */
+    val buildApkOnGitHub: Boolean = false,
     val agentKind: AgentKind = AgentKind.CLAUDE_CODE,
     val primaryAgentKind: AgentKind = AgentKind.CLAUDE_CODE,
     val installedAgentVersions: Map<AgentKind, String> = emptyMap(),
@@ -1175,6 +1177,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.toSet() + DevStack.WEB,
             autoInstallMissingTools = preferences.autoInstallMissingTools,
             keepAliveInBackground = preferences.keepAliveInBackground,
+            buildApkOnGitHub = preferences.buildApkOnGitHub,
             // Only people updating from an earlier version get the dialog; a new install has nothing "new".
             showWhatsNew = preferences.onboardingComplete && preferences.whatsNewSeenVersionCode < BuildConfig.VERSION_CODE,
             backupFeatureSeen = preferences.backupFeatureSeen,
@@ -2331,6 +2334,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var finalOutput = ""
             var finalExitCode = -1
             runCatching {
+                // GitHub Actions mode: build in CI, download the APK, then reuse the exact same
+                // success path (state, install-and-run, record) as a local build.
+                if (_state.value.buildApkOnGitHub && task != "clean") {
+                    val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
+                    val ciApk = ciWorkspace?.let { buildApkViaGitHub(it, task) }
+                    if (ciApk != null) {
+                        finalExitCode = 0
+                        finalOutput = "Built on GitHub Actions"
+                        return@runCatching ciApk
+                    }
+                }
                 val installed = installer.installedRuntime()
                 installer.ensureArm64NdkAndCmakeShims(installed.rootfs)
                 val workspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
@@ -3763,6 +3777,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Switches APK builds between GitHub Actions and the on-device PRoot toolchain.
+     * Nothing else changes: whichever path runs, the APK ends up in the project's `apk/` folder
+     * and is offered as an install button in the team chat.
+     */
+    fun setBuildApkOnGitHub(enabled: Boolean) {
+        preferences.buildApkOnGitHub = enabled
+        _state.update {
+            it.copy(
+                buildApkOnGitHub = enabled,
+                toastMessage = if (enabled) {
+                    if (isThaiUiLanguage()) "จะบิลด์ APK บน GitHub Actions" else "APKs will build on GitHub Actions"
+                } else {
+                    if (isThaiUiLanguage()) "จะบิลด์ APK บนเครื่อง" else "APKs will build on this phone"
+                },
+            )
+        }
+    }
+
     /** Installs one development stack on demand in a background Foreground Service (survives leaving the app). */
     fun installDevStack(stack: DevStack, refreshAndroidHealthAfter: Boolean = false) {
         if (_state.value.devStackInstalling != null || DevStackInstallController.snapshot.value.activeStack != null) return
@@ -5061,6 +5094,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun runGitHubCli(arguments: List<String>): Pair<Int, String> {
+
+    /** Appends a line to the Android build log panel without touching the phase state. */
+    private fun appendAndroidBuildLog(line: String) {
+        if (line.isBlank()) return
+        _state.update { current ->
+            current.copy(
+                androidBuildLog = (current.androidBuildLog + line + "\n").takeLast(MAX_ANDROID_BUILD_LOG),
+            )
+        }
+    }
+
+    /** Adapter that lets [com.jarves.mh.runtime.GitHubApkBuildService] use git/gh inside PRoot. */
+    private fun gitHubApkShell(): com.jarves.mh.runtime.GitHubApkShell =
+        com.jarves.mh.runtime.GitHubApkShell { workspace, guestPath, script ->
+            val runtime = installer.installedRuntime()
+            val outputFile = File(getApplication<Application>().cacheDir, "gh-apk-${System.nanoTime()}.log")
+            try {
+                val process = installer.process(
+                    runtime.proot,
+                    runtime.rootfs,
+                    workspace,
+                    githubCliEnvironment(),
+                    listOf("/usr/bin/bash", "-lc", script),
+                    guestWorkspacePath = guestPath,
+                    outputFile = outputFile,
+                )
+                val exit = process.waitFor()
+                exit to sanitizeTerminalOutput(outputFile.readTailText(MAX_PROCESS_OUTPUT_BYTES)).trim()
+            } finally {
+                outputFile.delete()
+            }
+        }
+
+    /**
+     * Builds the debug APK through GitHub Actions. Returns null when this phone is not able to
+     * do it (GitHub CLI missing, no GitHub remote, CI failure) so callers fall back to the local
+     * PRoot toolchain instead of failing the whole build.
+     */
+    private suspend fun buildApkViaGitHub(
+        workspace: File,
+        task: String,
+        onProgress: (String) -> Unit = {},
+    ): File? = withContext(Dispatchers.IO) {
+        if (!runCatching { installer.isGitHubCliInstalled() }.getOrDefault(false)) {
+            onProgress("GitHub CLI is not installed - using the local toolchain.")
+            return@withContext null
+        }
+        val service = com.jarves.mh.runtime.GitHubApkBuildService(gitHubApkShell())
+        if (service.repositorySlug(workspace) == null) {
+            onProgress("No GitHub remote in this project - using the local toolchain.")
+            return@withContext null
+        }
+        val assembleTask = runCatching { resolveDebugAssembleTask(workspace) }
+            .getOrDefault(task.ifBlank { "assembleDebug" })
+        val result = service.build(workspace, assembleTask) { line ->
+            onProgress(line)
+            appendAndroidBuildLog(line)
+        }
+        if (result.apkFile != null) {
+            appendAndroidBuildLog("APK ready from GitHub Actions: ${result.apkFile.name}")
+        } else {
+            appendAndroidBuildLog("GitHub Actions build failed: ${result.error}")
+        }
+        result.apkFile
+    }
+
         check(installer.isGitHubCliInstalled()) { str(R.string.vm_github_cli_missing) }
         val runtime = installer.installedRuntime()
         val outputFile = File(getApplication<Application>().cacheDir, "github-cli-${System.nanoTime()}.log")
@@ -9054,6 +9153,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // If an APK already exists and is newer than all source files, return it immediately!
         if (existingApk != null && existingApk.lastModified() >= latestSrcMod) {
             return@withContext publishCanonicalApk(existingApk)
+        }
+
+        // Build on GitHub Actions when the Owner enabled it. Any failure falls through to the
+        // local PRoot toolchain below, so a broken CI setup never blocks the deliverable.
+        if (_state.value.buildApkOnGitHub) {
+            withContext(Dispatchers.Main.immediate) {
+                appendAgentLiveLog(
+                    AgentSlot.AGENT_1,
+                    if (isThaiUiLanguage()) "กำลังบิลด์ APK บน GitHub Actions..." else "Building APK on GitHub Actions...",
+                )
+            }
+            val ciApk = buildApkViaGitHub(workspace, resolveDebugAssembleTask(workspace))
+            if (ciApk != null) {
+                return@withContext publishCanonicalApk(ciApk)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                appendAgentLiveLog(AgentSlot.AGENT_1, "GitHub build unavailable - building locally.")
+            }
         }
 
         val isThai = isThaiUiLanguage()

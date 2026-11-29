@@ -3204,6 +3204,7 @@ private fun RootScreenHost(
                             onRemoveDevStack = viewModel::removeDevStack,
                             onSetAutoInstallMissingTools = viewModel::setAutoInstallMissingTools,
                             onSetKeepAliveInBackground = viewModel::setKeepAliveInBackground,
+                            onSetBuildApkOnGitHub = viewModel::setBuildApkOnGitHub,
                             onInstallAgent = viewModel::installAgent,
                             onCheckAgentUpdates = viewModel::checkAgentUpdates,
                             onUpdateAgent = viewModel::updateAgent,

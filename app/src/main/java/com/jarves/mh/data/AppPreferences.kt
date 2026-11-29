@@ -164,6 +164,14 @@ class AppPreferences(private val context: Context) {
         get() = preferences.getBoolean("keep_alive_in_background", true)
         set(value) { preferences.edit().putBoolean("keep_alive_in_background", value).apply() }
 
+    /**
+     * When enabled, Android APKs are built by GitHub Actions (workflow `.github/workflows/gradle-build.yml`)
+     * instead of on the phone. The finished APK is downloaded back into the project's `apk/` folder.
+     */
+    var buildApkOnGitHub: Boolean
+        get() = preferences.getBoolean("build_apk_on_github", false)
+        set(value) { preferences.edit().putBoolean("build_apk_on_github", value).apply() }
+
 
     /** Every portable setting, typed, for backups. Device-only state stays out. */
     fun exportAll(): JSONObject {

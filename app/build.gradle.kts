@@ -25,8 +25,11 @@ val hasUploadSigning = listOf(
     uploadKeyAlias,
     uploadKeyPassword,
 ).all { !it.isNullOrBlank() }
-val runtimeReleaseBaseUrl =
-    "https://github.com/EnJirad/Orqen-Harness/releases/download/runtime-2026.09.4"
+// The ARM64 runtime bundles (core / claude / python / android / dsh / agy) are published on the
+// upstream prototype release. ORQEN's own repo has no releases yet, so pointing here is what makes
+// first-run setup work. Override with -PruntimeReleaseBaseUrl=<url> when publishing your own.
+val runtimeReleaseBaseUrl = providers.gradleProperty("runtimeReleaseBaseUrl").orNull
+    ?: "https://github.com/techjarves/Mobile-Harness/releases/download/runtime-2026.09.4"
 val appUpdateManifestUrl =
     "https://github.com/EnJirad/Orqen-Harness/releases/latest/download/orqen-update.json"
 val runtimeBundleDir = rootProject.layout.projectDirectory.dir("dist/runtime-bundles")
