@@ -45,8 +45,24 @@ data class ChatDraftRecord(
 class ChatDraftStore(
     private val storageFile: File,
     private val taskStore: OrqenTaskStore? = null,
+    /**
+     * When true, durable writes (SQLite / JSON) run on a single background writer thread and
+     * are coalesced per conversation key. In-memory state is still updated synchronously so
+     * reads are always consistent. The app enables this because drafts are saved on every
+     * keystroke from the main thread; a synchronous SQLite write there could block for up to
+     * the WAL busy_timeout while agents hold the writer lock (ANR root cause).
+     */
+    private val asyncPersistence: Boolean = false,
 ) {
     private val lock = Any()
+    private val pendingOps = java.util.LinkedHashMap<String, ChatDraftRecord?>()
+    private val pendingLock = Any()
+    private val writer: java.util.concurrent.ExecutorService? = if (asyncPersistence) {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "orqen-draft-writer").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+        }
+    } else null
+    private val flushQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     private val revisionCounter = AtomicLong(0L)
     private val drafts = ConcurrentHashMap<String, ChatDraftRecord>()
 
@@ -109,8 +125,7 @@ class ChatDraftStore(
 
             if (text.isEmpty() && cleanAttachments.isEmpty()) {
                 drafts.remove(conversationKey)
-                runCatching { taskStore?.deleteChatDraft(conversationKey) }
-                if (taskStore == null) persistToDiskLocked()
+                persist(conversationKey, null)
                 return true
             }
 
@@ -131,27 +146,7 @@ class ChatDraftStore(
                 attachments = cleanAttachments,
             )
             drafts[conversationKey] = record
-            val store = taskStore
-            if (store != null) {
-                runCatching {
-                    store.upsertChatDraft(
-                        PersistentChatDraftEntity(
-                            draftKey = record.conversationKey,
-                            projectId = record.projectId,
-                            conversationId = record.conversationId,
-                            mode = record.mode,
-                            draftText = record.text,
-                            cursorStart = record.cursorStart,
-                            cursorEnd = record.cursorEnd,
-                            attachments = record.attachments,
-                            revision = record.revision,
-                            updatedAtMs = record.updatedAtMs,
-                        ),
-                    )
-                }
-            } else {
-                persistToDiskLocked()
-            }
+            persist(conversationKey, record)
             return true
         }
     }
@@ -163,15 +158,83 @@ class ChatDraftStore(
     fun clearDraft(conversationKey: String) {
         if (conversationKey.isBlank()) return
         synchronized(lock) {
-            val removed = drafts.remove(conversationKey) != null
-            runCatching { taskStore?.deleteChatDraft(conversationKey) }
-            if (removed && taskStore == null) {
-                persistToDiskLocked()
-            }
+            drafts.remove(conversationKey)
+            persist(conversationKey, null)
         }
     }
 
     fun listAllDraftKeys(): Set<String> = drafts.keys.toSet()
+
+    /** Blocks until all queued background writes are durable. Safe to call from any non-UI thread. */
+    fun flush() {
+        val w = writer ?: return
+        runCatching { w.submit { drainPending() }.get(15, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
+    /** Number of writes waiting for the background writer (diagnostics). */
+    fun pendingWriteCount(): Int = synchronized(pendingLock) { pendingOps.size }
+
+    private fun persist(key: String, record: ChatDraftRecord?) {
+        val w = writer
+        if (w == null) {
+            writeThrough(key, record)
+            return
+        }
+        synchronized(pendingLock) {
+            pendingOps.remove(key)
+            pendingOps[key] = record
+        }
+        if (flushQueued.compareAndSet(false, true)) {
+            runCatching {
+                w.execute {
+                    flushQueued.set(false)
+                    drainPending()
+                }
+            }.onFailure { flushQueued.set(false) }
+        }
+    }
+
+    private fun drainPending() {
+        val batch = synchronized(pendingLock) {
+            if (pendingOps.isEmpty()) return
+            val copy = LinkedHashMap(pendingOps)
+            pendingOps.clear()
+            copy
+        }
+        if (taskStore == null) {
+            synchronized(lock) { persistToDiskLocked() }
+            return
+        }
+        batch.forEach { (key, record) -> writeThrough(key, record) }
+    }
+
+    private fun writeThrough(key: String, record: ChatDraftRecord?) {
+        val store = taskStore
+        if (store == null) {
+            persistToDiskLocked()
+            return
+        }
+        runCatching {
+            if (record == null) {
+                store.deleteChatDraft(key)
+            } else {
+                store.upsertChatDraft(
+                    PersistentChatDraftEntity(
+                        draftKey = record.conversationKey,
+                        projectId = record.projectId,
+                        conversationId = record.conversationId,
+                        mode = record.mode,
+                        draftText = record.text,
+                        cursorStart = record.cursorStart,
+                        cursorEnd = record.cursorEnd,
+                        attachments = record.attachments,
+                        revision = record.revision,
+                        updatedAtMs = record.updatedAtMs,
+                    ),
+                )
+            }
+        }
+    }
 
     private fun loadAll() {
         synchronized(lock) {

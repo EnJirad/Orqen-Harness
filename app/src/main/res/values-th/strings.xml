@@ -33,6 +33,11 @@
 
     
     <string name="settings_title">การตั้งค่า</string>
+    <string name="settings_group_profile">บัญชีและโปรไฟล์</string>
+    <string name="settings_group_ai">AI, MCP และสกิล</string>
+    <string name="settings_group_appearance">รูปลักษณ์และภาษา</string>
+    <string name="settings_group_workspace">พื้นที่ทำงานและรันไทม์</string>
+    <string name="settings_group_maintenance">ข้อมูล วินิจฉัย และอัปเดต</string>
     <string name="settings_subtitle">การกำหนดค่าและความชอบส่วนตัว</string>
     <string name="settings_appearance">รูปลักษณ์</string>
     <string name="settings_language">ภาษา (Language)</string>
@@ -400,4 +405,14 @@
     <string name="diagnostics_inactive_stopped">หยุดกระบวนการที่ไม่ได้ใช้งานแล้ว</string>
     <string name="diagnostics_cache_busy">รอนำเสนองานปัจจุบันให้เสร็จก่อนล้างผลลัพธ์</string>
     <string name="diagnostics_cache_cleared">ล้างผลลัพธ์รันไทม์ชั่วคราวแล้ว</string>
+    <string name="live_voice">คุยสดด้วยเสียง</string>
+    <string name="live_voice_desc">สนทนาด้วยเสียงแบบเรียลไทม์กับผู้จัดการทีม AI</string>
+    <string name="permission_mic_required_for_voice">จำเป็นต้องอนุญาตการใช้ไมโครโฟนเพื่อสนทนาด้วยเสียงสด</string>
+
+    <string name="provider_mode_recommended">แนะนำ</string>
+    <string name="provider_mode_custom">กำหนดเอง</string>
+    <string name="provider_recommended_hint">เลือกผู้ให้บริการที่ต้องการ ระบบจะสร้างเฉพาะรายการที่เลือก</string>
+    <string name="provider_account_name">ชื่อบัญชี / ชื่อที่แสดง</string>
+    <string name="provider_model_optional">โมเดลเริ่มต้น (ไม่บังคับ)</string>
+    <string name="provider_add_action">เพิ่มผู้ให้บริการ</string>
 </resources>

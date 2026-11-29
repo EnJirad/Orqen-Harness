@@ -77,6 +77,32 @@ class SkillManager(context: Context? = null) {
     }
 
     /**
+     * Installs skills downloaded from a remote source (GitHub repo / raw Markdown).
+     * Duplicate names are skipped so re-installing does not create endless copies.
+     * Persists once for the whole batch.
+     */
+    fun installRemoteSkills(parsed: List<AgentSkill>): Pair<List<AgentSkill>, Int> {
+        if (parsed.isEmpty()) return emptyList<AgentSkill>() to 0
+        val existingNames = _skills.value.map { it.name.trim().lowercase() }.toMutableSet()
+        val accepted = mutableListOf<AgentSkill>()
+        var skipped = 0
+        for (skill in parsed) {
+            val key = skill.name.trim().lowercase()
+            if (key.isBlank() || !existingNames.add(key)) {
+                skipped++
+                continue
+            }
+            accepted += skill
+        }
+        if (accepted.isNotEmpty()) {
+            val updated = accepted + _skills.value
+            _skills.value = updated
+            persistSkills(updated)
+        }
+        return accepted to skipped
+    }
+
+    /**
      * Resolves active skills for [workspaceDir]:
      * - When Auto-Skill Mode is ON: analyzes the project workspace & prompt and automatically picks the best matching skills.
      * - When Auto-Skill Mode is OFF: uses only the skills explicitly toggled ON by the user (plus any workspace-local SKILL.md).

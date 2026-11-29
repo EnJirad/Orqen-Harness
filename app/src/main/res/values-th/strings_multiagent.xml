@@ -195,6 +195,8 @@
     <string name="provider_select_model_dropdown">เลือกโมเดล (พร้อมใช้ %1$d ตัว)</string>
     <string name="provider_shared_id_hint">ใช้ ID เดียวกับ %1$s — สามารถเลือกคนละโมเดลเพื่อทำงานร่วมกันได้</string>
     <string name="provider_unique_id_hint">ใช้ ID แยกเฉพาะสำหรับ Agent ตัวนี้</string>
+    <string name="provider_mgmt_list_title">ผู้ให้บริการที่ตั้งค่าไว้</string>
+    <string name="provider_mgmt_list_subtitle">พร้อมใช้งาน %1$d จาก %2$d รายการ</string>
     <string name="provider_add_another_id_hint">เพิ่มบัญชี/ID ใหม่ (ใช้ผู้ให้บริการเดิมหรือต่างผู้ให้บริการก็ได้)</string>
 
     <!-- Isolated AI Squad Workspace (ภาษาไทย) -->

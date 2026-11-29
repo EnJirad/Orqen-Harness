@@ -9,6 +9,9 @@ import android.os.Build
 import android.os.PowerManager
 import android.net.Uri
 import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.draw.clip
+import androidx.compose.material.icons.filled.GraphicEq
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -163,6 +166,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.NavigationBarItem
@@ -318,6 +322,36 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
         }
     }
     BackupRestartEffect()
+
+    // Live Voice is hosted at the root so the session (and the barge-in mic) survives every screen
+    // change: the workspace, the team dashboard and the group chat all share one session.
+    val liveVoiceUiState by viewModel.liveVoiceUiState.collectAsStateWithLifecycle()
+    var showLiveVoiceSheet by rememberSaveable { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.startLiveVoice()
+            showLiveVoiceSheet = true
+        } else {
+            Toast.makeText(context, context.getString(R.string.permission_mic_required_for_voice), Toast.LENGTH_SHORT).show()
+        }
+    }
+    val onOpenLiveVoice: () -> Unit = {
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            val voiceState = liveVoiceUiState.state
+            if (voiceState == com.jarves.mh.voice.LiveVoiceState.DISCONNECTED || voiceState == com.jarves.mh.voice.LiveVoiceState.ERROR) {
+                viewModel.startLiveVoice()
+            }
+            showLiveVoiceSheet = true
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
     when {
         state.startupStage == StartupStage.CHECKING -> StartupLoadingScreen(
             state = state,
@@ -479,8 +513,70 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
             onCancelAndroidBuild = viewModel::cancelAndroidBuild,
             onCleanAndroid = viewModel::cleanAndroidProject,
             onInstallAndroidTools = { viewModel.installDevStack(DevStack.ANDROID) },
+            onOpenLiveVoice = onOpenLiveVoice,
         )
-        else -> RootScreenHost(state, viewModel, projectsListState)
+        else -> RootScreenHost(state, viewModel, projectsListState, onOpenLiveVoice = onOpenLiveVoice)
+        }
+
+        if (showLiveVoiceSheet) {
+            com.jarves.mh.voice.LiveVoiceSheet(
+                uiState = liveVoiceUiState,
+                onInterrupt = viewModel::interruptLiveVoice,
+                onToggleMute = viewModel::toggleLiveVoiceMic,
+                onDisconnect = {
+                    viewModel.stopLiveVoice()
+                    showLiveVoiceSheet = false
+                },
+                onReconnect = {
+                    viewModel.startLiveVoice()
+                },
+            )
+        }
+
+        // Compact status pill: shows the real session state while the sheet is closed so the Owner
+        // always knows whether the Manager is listening or speaking.
+        if (liveVoiceUiState.state != com.jarves.mh.voice.LiveVoiceState.DISCONNECTED && !showLiveVoiceSheet) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(top = 8.dp, end = 16.dp),
+                contentAlignment = Alignment.TopEnd,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.clickable { showLiveVoiceSheet = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary),
+                        )
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = "Live Voice Active",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Live Voice (${liveVoiceUiState.state.name})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2531,6 +2627,7 @@ private fun RootScreenHost(
     state: AppUiState,
     viewModel: MainViewModel,
     projectsListState: LazyListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() },
+    onOpenLiveVoice: () -> Unit = {},
 ) {
     var screen by rememberSaveable { mutableStateOf(RootScreen.TEAM) }
     var showQuickTerminal by rememberSaveable { mutableStateOf(false) }
@@ -2576,109 +2673,61 @@ private fun RootScreenHost(
         state.teamScreenMode == TeamScreenMode.DASHBOARD &&
         state.activeTeamProject != null
 
-    val showTopNav = !insideTeamWorkspace && !showMcpManager && !showSkillManager
+    val showBottomNav = !insideTeamWorkspace && !showMcpManager && !showSkillManager
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            if (showTopNav) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.background)
-                        .statusBarsPadding(),
+        bottomBar = {
+            // Primary phone navigation lives at the bottom of the screen. NavigationBar
+            // applies the system navigation-bar inset itself (edge-to-edge safe).
+            if (showBottomNav && !keyboardVisible) {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 0.dp,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        // Minimalist monochrome segmented navigation dock at top
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RootScreen.entries.forEach { tab ->
-                                    val selected = screen == tab
-                                    val bg = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
-                                    val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = bg,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable { screen = tab },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            BadgedBox(
-                                                badge = { if (tab == RootScreen.SETTINGS && !state.backupFeatureSeen) Badge() },
-                                            ) {
-                                                Icon(
-                                                    imageVector = tab.icon,
-                                                    contentDescription = stringResource(tab.labelRes),
-                                                    tint = fg,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
-                                            Spacer(Modifier.width(5.dp))
-                                            Text(
-                                                text = stringResource(tab.labelRes),
-                                                fontSize = 11.5.sp,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = fg,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Integrated quick terminal button in top bar (replaces floating FAB)
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clickable { showQuickTerminal = true },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.Terminal,
-                                    contentDescription = stringResource(R.string.projects_terminal),
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
+                    RootScreen.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = screen == tab,
+                            onClick = { if (screen != tab) screen = tab },
+                            icon = {
+                                BadgedBox(
+                                    badge = { if (tab == RootScreen.SETTINGS && !state.backupFeatureSeen) Badge() },
+                                ) { Icon(tab.icon, contentDescription = stringResource(tab.labelRes)) }
+                            },
+                            label = { Text(stringResource(tab.labelRes), fontSize = 11.sp, maxLines = 1) },
+                            alwaysShowLabel = true,
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                indicatorColor = MaterialTheme.colorScheme.primary,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ),
+                        )
                     }
-                    HorizontalDivider(
-                        thickness = 0.6.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                    )
+                }
+            }
+        },
+        floatingActionButton = {
+            if (showBottomNav && screen == RootScreen.TEAM && state.teamScreenMode == TeamScreenMode.PROJECT_LIST && !keyboardVisible && !showQuickTerminal) {
+                SmallFloatingActionButton(
+                    onClick = { showQuickTerminal = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = stringResource(R.string.projects_terminal))
                 }
             }
         },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).navigationBarsPadding()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .then(if (showBottomNav) Modifier.statusBarsPadding() else Modifier)
+                .then(if (showBottomNav && !keyboardVisible) Modifier else Modifier.navigationBarsPadding()),
+        ) {
             when (screen) {
                 RootScreen.TEAM -> {
                     when (state.teamScreenMode) {
@@ -2852,6 +2901,7 @@ private fun RootScreenHost(
                                     )
                                 },
                                 onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
+                                onOpenLiveVoice = onOpenLiveVoice,
                             )
                         }
                         TeamScreenMode.AGENT_DETAIL -> {
@@ -2949,6 +2999,7 @@ private fun RootScreenHost(
                                 )
                             },
                             onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
+                            onOpenLiveVoice = onOpenLiveVoice,
                             onSendMessageWithImages = { text, type, targetSlot, uris ->
                                 viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris)
                             },
@@ -5176,6 +5227,7 @@ private fun WorkspaceScreen(
     onCancelAndroidBuild: () -> Unit,
     onCleanAndroid: () -> Unit,
     onInstallAndroidTools: () -> Unit,
+    onOpenLiveVoice: () -> Unit = {},
 ) {
     // Leaving while a terminal command runs asks whether to stop it or keep it running.
     var confirmLeaveTerminal by rememberSaveable { mutableStateOf(false) }
@@ -5471,51 +5523,39 @@ private fun WorkspaceScreen(
                     IconButton(onClick = { showChats = true }) {
                         Icon(Icons.Default.History, stringResource(R.string.ws_project_chats))
                     }
+                    IconButton(onClick = onOpenLiveVoice) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = stringResource(R.string.live_voice),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     if (state.isRunning) CircularProgressIndicator(Modifier.padding(10.dp).size(18.dp), strokeWidth = 2.dp)
                 }
-                // Minimalist top pill tab rail (replaces bottom NavigationBar)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+            }
+        },
+        bottomBar = {
+            if (!keyboardVisible) {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
                     WorkspaceTab.entries.filter { it != WorkspaceTab.CHANGES }.forEach { tab ->
-                        val selected = selectedTab == tab
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                            border = if (selected) null else BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable {
-                                selectedTab = tab
+                        NavigationBarItem(
+                            selected = selectedTab == tab,
+                            onClick = {
+                                if (selectedTab != tab) selectedTab = tab
                                 if (tab == WorkspaceTab.FILES) onRefreshFiles()
                                 if (tab == WorkspaceTab.TERMINAL) onTerminalOpened()
                             },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = stringResource(tab.labelRes),
-                                    tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    text = stringResource(tab.labelRes),
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
+                            icon = { Icon(tab.icon, stringResource(tab.labelRes)) },
+                            label = { Text(stringResource(tab.labelRes), fontSize = 10.sp, maxLines = 1) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                indicatorColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
                     }
                 }
-                HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
             }
         },
     ) { padding ->
@@ -6594,61 +6634,19 @@ private fun FileViewerScreen(
                     }
                 }
                 isMarkdown -> {
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    com.jarves.mh.multiagent.ui.FormattedMarkdownDocumentView(
+                        markdown = file.content,
                         modifier = Modifier.fillMaxSize(),
-                    ) {
-                        item { MarkdownText(markdown = file.content, color = MaterialTheme.colorScheme.onSurface) }
-                    }
+                    )
                 }
                 else -> {
-                    // Code / plain-text viewer
-                    val codeListState = rememberLazyListState()
-                    val targetIndex = file.targetLine?.minus(1)?.coerceAtLeast(0)
-                    LaunchedEffect(file.path, targetIndex) {
-                        if (targetIndex != null) codeListState.scrollToItem(targetIndex)
-                    }
-                    LazyColumn(
-                        state = codeListState,
-                        contentPadding = PaddingValues(0.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(codeBackground),
-                    ) {
-                        val lines = file.content.lines()
-                        items(lines.size) { idx ->
-                            val isTargetLine = idx == targetIndex
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isTargetLine) PocketOrange.copy(alpha = 0.18f) else Color.Transparent)
-                                    .padding(vertical = 1.dp),
-                                verticalAlignment = Alignment.Top,
-                            ) {
-                                Text(
-                                    text = "${idx + 1}",
-                                    modifier = Modifier
-                                        .width(42.dp)
-                                        .padding(start = 8.dp, end = 6.dp),
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    color = gutterText,
-                                    textAlign = TextAlign.End,
-                                )
-                                Text(
-                                    text = lines[idx],
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 12.dp),
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                    fontSize = 13.sp,
-                                    lineHeight = 19.sp,
-                                    color = codeText,
-                                )
-                            }
-                        }
-                    }
+                    // Language-aware syntax highlighted code viewer (runs off the main thread).
+                    com.jarves.mh.multiagent.ui.SyntaxHighlightedCodeView(
+                        code = file.content,
+                        fileName = fileName,
+                        targetLine = file.targetLine,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
             }
             if (!file.editing && file.readOnlyReason == FileReadOnlyReason.TOO_LARGE) {

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +32,128 @@ class McpConnectionManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clients = ConcurrentHashMap<String, McpTransportClient>()
+
+    // ==================== KEEP-ALIVE & AUTO-RECONNECT ====================
+    /**
+     * Servers the Owner explicitly connected. They stay on this watchlist until an explicit
+     * disconnect, so a temporary network/PRoot/session drop is repaired automatically instead of
+     * leaving the UI stuck on "Disconnected" until the user presses Connect again.
+     */
+    private val desiredConnections: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val reconnectFailures = ConcurrentHashMap<String, Int>()
+    private val lastReconnectAttemptMs = ConcurrentHashMap<String, Long>()
+    private val reconnectInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    @Volatile private var monitorJob: kotlinx.coroutines.Job? = null
+
+    /** Invoked whenever the Owner's desired-connection set changes (used for persistence). */
+    @Volatile var onDesiredConnectionsChanged: ((Set<String>) -> Unit)? = null
+
+    private companion object {
+        const val MONITOR_INTERVAL_MS = 15_000L
+        const val MAX_RECONNECT_BACKOFF_MS = 120_000L
+    }
+
+    fun desiredConnectionIds(): Set<String> = desiredConnections.toSet()
+
+    /**
+     * Starts the single background watchdog that probes every desired server and reconnects
+     * dropped sessions with exponential backoff. Safe to call multiple times.
+     */
+    fun startAutoReconnectMonitor() {
+        if (monitorJob?.isActive == true) return
+        monitorJob = scope.launch {
+            while (isActive) {
+                delay(MONITOR_INTERVAL_MS)
+                runCatching { sweepDesiredConnections() }
+                    .onFailure { recordDiagnostic("system", "WARN", "RECOVERY", "Monitor sweep failed: ${it.message}") }
+            }
+        }
+    }
+
+    fun stopAutoReconnectMonitor() {
+        monitorJob?.cancel()
+        monitorJob = null
+    }
+
+    /** Restores the Owner's desired connections (from persisted state) and connects them. */
+    fun restoreDesiredConnections(serverIds: Set<String>) {
+        if (serverIds.isEmpty()) return
+        serverIds.forEach { desiredConnections.add(it) }
+        scope.launch {
+            serverIds.forEach { id ->
+                val cfg = runCatching { store.getServer(id) }.getOrNull() ?: return@forEach
+                if (!cfg.enabled) return@forEach
+                val state = _runtimeStates.value[id]
+                if (state?.status == McpConnectionStatus.CONNECTED || state?.status == McpConnectionStatus.CONNECTING) return@forEach
+                runCatching { connectServer(id, maxRetries = 1) }
+            }
+        }
+        notifyDesiredChanged()
+    }
+
+    private suspend fun sweepDesiredConnections() {
+        val now = System.currentTimeMillis()
+        val servers = _servers.value
+        for (server in servers) {
+            val id = server.serverId
+            if (!server.enabled) {
+                if (desiredConnections.remove(id)) notifyDesiredChanged()
+                continue
+            }
+            if (!desiredConnections.contains(id)) continue
+            val state = _runtimeStates.value[id]
+            if (state?.status == McpConnectionStatus.CONNECTING) continue
+            if (reconnectInFlight.contains(id)) continue
+
+            val client = clients[id]
+            val healthy = client != null && client.isConnected && client.isProcessAlive &&
+                runCatching { client.ping(server.requestTimeoutMs.coerceAtMost(8_000L)) }.getOrDefault(false)
+            if (healthy) {
+                reconnectFailures.remove(id)
+                if (state?.status != McpConnectionStatus.CONNECTED) {
+                    updateRuntimeState(id) { it.copy(status = McpConnectionStatus.CONNECTED, lastError = null) }
+                }
+                continue
+            }
+
+            // Dead / stale session: tear it down before reconnecting so no half-open client lingers.
+            clients.remove(id)?.let { runCatching { it.disconnect() } }
+            toolRegistry.markServerToolsUnavailable(id)
+
+            val failures = reconnectFailures[id] ?: 0
+            val backoff = (5_000L * (1L shl failures.coerceAtMost(4))).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
+            val lastAttempt = lastReconnectAttemptMs[id] ?: 0L
+            if (now - lastAttempt < backoff) continue
+
+            lastReconnectAttemptMs[id] = now
+            reconnectInFlight.add(id)
+            scope.launch {
+                try {
+                    recordDiagnostic(
+                        id, "INFO", "RECOVERY",
+                        if (failures == 0) "Connection lost - reconnecting automatically." else "Reconnect attempt ${failures + 1} (backoff ${backoff / 1000}s).",
+                    )
+                    updateRuntimeState(id) { it.copy(status = McpConnectionStatus.RECONNECTING, reconnectAttempts = failures + 1) }
+                    val result = connectServer(id, maxRetries = 0)
+                    if (result.isSuccess) {
+                        reconnectFailures.remove(id)
+                        recordDiagnostic(id, "INFO", "RECOVERY", "Reconnected automatically.")
+                    } else {
+                        reconnectFailures[id] = (failures + 1).coerceAtMost(6)
+                        recordDiagnostic(id, "WARN", "RECOVERY", "Auto-reconnect failed: ${result.exceptionOrNull()?.message?.take(160)}")
+                    }
+                } finally {
+                    reconnectInFlight.remove(id)
+                }
+            }
+        }
+    }
+
+    private fun notifyDesiredChanged() {
+        runCatching { onDesiredConnectionsChanged?.invoke(desiredConnections.toSet()) }
+    }
+
     /**
      * Phase G (9.2): Team/workspace-specific enabled MCP server selection.
      * Separates Global MCP connections from which servers are enabled for a specific AI Team workspace.
@@ -264,6 +387,8 @@ class McpConnectionManager(
                 }
                 recordDiagnostic(serverId, "INFO", "INITIALIZE", "Connected (${init.protocolVersion}); discovered ${registered.size} tool(s).")
                 refreshStateFlows()
+                reconnectFailures.remove(serverId)
+                if (desiredConnections.add(serverId)) notifyDesiredChanged()
                 return@withContext Result.success(init)
             } catch (err: Throwable) {
                 lastErr = err
@@ -308,6 +433,10 @@ class McpConnectionManager(
             )
         }
         recordDiagnostic(serverId, "INFO", "CONNECT", "Disconnected cleanly.")
+        // Explicit Owner disconnect => leave the auto-reconnect watchlist immediately.
+        reconnectFailures.remove(serverId)
+        lastReconnectAttemptMs.remove(serverId)
+        if (desiredConnections.remove(serverId)) notifyDesiredChanged()
         refreshStateFlows()
     }
 

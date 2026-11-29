@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -14,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -89,8 +91,18 @@ private val TOKEN_REGEX = Regex(
     """(//.*$|#.*$|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_]*|</?[A-Za-z_][A-Za-z0-9_.:-]*|\b\d+(?:\.\d+)?[fFlL]?\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_][A-Za-z0-9_]*\b)""",
 )
 
+/** Lines longer than this are shown unstyled; tokenizing them costs far more than it helps. */
+private const val MAX_HIGHLIGHT_LINE_CHARS = 4_000
+
 private fun highlightCodeLine(line: String, lang: String): AnnotatedString = buildAnnotatedString {
     if (line.isEmpty()) return@buildAnnotatedString
+    // Minified/generated files can contain single lines of tens of thousands of characters.
+    // Running the tokenizer on those is pure main-thread-adjacent CPU with no readability gain,
+    // so long lines are rendered as plain text.
+    if (line.length > MAX_HIGHLIGHT_LINE_CHARS) {
+        withStyle(SpanStyle(color = CODE_TEXT)) { append(line) }
+        return@buildAnnotatedString
+    }
     var cursor = 0
     val isHashCommentLang = lang in setOf("PYTHON", "SHELL", "YAML", "CONFIG")
     for (m in TOKEN_REGEX.findAll(line)) {
@@ -135,6 +147,7 @@ fun SyntaxHighlightedCodeView(
     code: String,
     fileName: String,
     modifier: Modifier = Modifier,
+    targetLine: Int? = null,
 ) {
     val lang = remember(fileName) { detectFileLanguageBadge(fileName) }
     val highlightedLines by produceState<List<AnnotatedString>>(
@@ -154,6 +167,14 @@ fun SyntaxHighlightedCodeView(
     }
 
     val hScroll = rememberScrollState()
+    val vListState = rememberLazyListState()
+    // Jump to the requested line once the lines are highlighted (file viewer "open at line N").
+    val jumpLine = targetLine?.minus(1)?.coerceAtLeast(0)
+    LaunchedEffect(jumpLine, highlightedLines.size) {
+        if (jumpLine != null && jumpLine < highlightedLines.size) {
+            vListState.scrollToItem(jumpLine)
+        }
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = CODE_BG,
@@ -192,6 +213,7 @@ fun SyntaxHighlightedCodeView(
             HorizontalDivider(color = Color(0xFF1E293B))
             SelectionContainer(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
+                    state = vListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .horizontalScroll(hScroll),
@@ -216,6 +238,11 @@ fun SyntaxHighlightedCodeView(
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,
                                 softWrap = false,
+                                modifier = if (jumpLine != null && idx == jumpLine) {
+                                    Modifier.background(Color(0xFFF97316).copy(alpha = 0.22f))
+                                } else {
+                                    Modifier
+                                },
                             )
                         }
                     }

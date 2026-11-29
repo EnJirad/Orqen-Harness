@@ -644,6 +644,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         com.jarves.mh.data.ChatDraftStore(
             storageFile = File(getApplication<Application>().filesDir, "orqen_chat_drafts.json"),
             taskStore = orqenTaskStore,
+            asyncPersistence = true,
         )
     }
 
@@ -809,7 +810,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         com.jarves.mh.mcp.LegacySseMcpTransportClient(cfg.serverId)
                 }
             },
-        )
+        ).also { manager ->
+            // Remember the Owner's connected servers so they are restored on the next app start and
+            // keep reconnecting automatically instead of silently falling back to "Disconnected".
+            manager.onDesiredConnectionsChanged = { ids ->
+                runCatching {
+                    getApplication<Application>()
+                        .getSharedPreferences(MCP_CONN_PREFS, android.content.Context.MODE_PRIVATE)
+                        .edit()
+                        .putStringSet(MCP_CONN_KEY, ids)
+                        .apply()
+                }
+            }
+            manager.startAutoReconnectMonitor()
+            viewModelScope.launch {
+                val remembered = runCatching {
+                    getApplication<Application>()
+                        .getSharedPreferences(MCP_CONN_PREFS, android.content.Context.MODE_PRIVATE)
+                        .getStringSet(MCP_CONN_KEY, emptySet())
+                        .orEmpty()
+                }.getOrDefault(emptySet())
+                if (remembered.isNotEmpty()) {
+                    delay(2_500L)
+                    manager.restoreDesiredConnections(remembered)
+                }
+            }
+        }
     }
     val resourceManager = com.jarves.mh.multiagent.runtime.AgentResourceManager()
 
@@ -989,7 +1015,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 .map { it.substringAfterLast('/') }
                                 .distinct()
                                 .take(8)
-                            val cleanDetail = upd.detail.trim().take(340)
+                            val cleanDetail = stripToolChatter(upd.detail.trim()).take(340)
                             val memberCompletionText = buildString {
                                 if (isThai) {
                                     appendLine("ทำงานเสร็จแล้วครับ: ${upd.stepTitle}")
@@ -1367,6 +1393,134 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _terminalCurrentCommand = MutableStateFlow<String?>(null)
     val terminalCurrentCommand: StateFlow<String?> = _terminalCurrentCommand.asStateFlow()
+
+    private var activeLiveVoiceSession: com.jarves.mh.voice.LiveVoiceSession? = null
+    private val _liveVoiceUiState = MutableStateFlow(com.jarves.mh.voice.LiveVoiceUiState())
+    val liveVoiceUiState: StateFlow<com.jarves.mh.voice.LiveVoiceUiState> = _liveVoiceUiState.asStateFlow()
+
+    fun startLiveVoice() {
+        activeLiveVoiceSession?.destroy()
+        val geminiCfg = _state.value.providerConfigs.firstOrNull { it.type == com.jarves.mh.provider.core.ProviderType.GEMINI && it.isEnabled }
+            ?: _state.value.providerConfigs.firstOrNull { it.type == com.jarves.mh.provider.core.ProviderType.GEMINI }
+        val cfgId = geminiCfg?.id ?: "preset-gemini"
+        var apiKey = providerManager.getApiKey(cfgId)
+        if (apiKey.isBlank()) {
+            for (cfg in _state.value.providerConfigs) {
+                val k = providerManager.getApiKey(cfg.id)
+                if (k.isNotBlank()) {
+                    apiKey = k
+                    break
+                }
+            }
+        }
+        val baseUrl = geminiCfg?.baseUrl?.ifBlank { "https://generativelanguage.googleapis.com" }
+            ?: "https://generativelanguage.googleapis.com"
+        val model = geminiCfg?.selectedModelId?.ifBlank { "gemini-2.5-flash" } ?: "gemini-2.5-flash"
+
+        val bridge = object : com.jarves.mh.voice.LiveVoiceManagerBridge {
+            override fun ownerName(): String = effectiveOwnerName()
+
+            override suspend fun teamStatusJson(): String {
+                val activeProj = _state.value.activeTeamProject
+                val agents = _state.value.teamAgents
+                val tasks = _state.value.teamTasks
+                val activeTask = tasks.firstOrNull { it.status == com.jarves.mh.multiagent.tasks.TaskStatus.IN_PROGRESS }
+                val root = org.json.JSONObject().apply {
+                    put("projectName", activeProj?.name ?: "None")
+                    put("teamRunning", _state.value.teamIsRunning)
+                    put("activeTaskId", activeSupervisedTaskId ?: activeTask?.id ?: "")
+                    put("activeTaskTitle", activeTask?.title ?: "")
+                    put("agents", org.json.JSONArray().apply {
+                        agents.forEach { a ->
+                            put(org.json.JSONObject().apply {
+                                put("slot", a.config.slot.id)
+                                put("name", a.config.name)
+                                put("role", a.config.role.title)
+                                put("activity", a.activityState.activity.name)
+                                put("currentTask", a.activityState.currentTask)
+                                put("lastAction", a.activityState.lastAction)
+                                if (a.activityState.errorDetail != null) {
+                                    put("error", a.activityState.errorDetail)
+                                }
+                            })
+                        }
+                    })
+                    put("tasks", org.json.JSONArray().apply {
+                        tasks.forEach { t ->
+                            put(org.json.JSONObject().apply {
+                                put("id", t.id)
+                                put("part", t.partNumber)
+                                put("title", t.title)
+                                put("status", t.status.name)
+                                put("assignedTo", t.assignedSlot?.defaultName ?: "Unassigned")
+                            })
+                        }
+                    })
+                    put("recentMessages", org.json.JSONArray().apply {
+                        _state.value.teamGroupMessages.takeLast(6).forEach { m ->
+                            put("${m.senderName}: ${m.text.take(120)}")
+                        }
+                    })
+                }
+                return root.toString()
+            }
+
+            override suspend fun sendInstructionToManager(instruction: String, asTask: Boolean): String {
+                return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (asTask) {
+                        postTeamChatMessage(instruction, com.jarves.mh.multiagent.chat.GroupMessageType.TASK_ASSIGNMENT)
+                        "Instruction dispatched to AI Team Manager as task: $instruction"
+                    } else {
+                        postTeamChatMessage(instruction, com.jarves.mh.multiagent.chat.GroupMessageType.NORMAL)
+                        "Message posted to AI Team Manager: $instruction"
+                    }
+                }
+            }
+
+            override suspend fun stopTeamWork(): String {
+                return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    stopTeamWork()
+                    "Team work has been stopped."
+                }
+            }
+
+            override suspend fun recentConversationContext(): String {
+                return _state.value.teamGroupMessages.takeLast(8).joinToString("\n") { m ->
+                    "${m.senderName}: ${m.text.take(160)}"
+                }
+            }
+        }
+
+        val session = com.jarves.mh.voice.LiveVoiceSession(
+            context = getApplication(),
+            apiKey = apiKey,
+            baseUrl = baseUrl,
+            model = model,
+            managerBridge = bridge,
+            parentScope = viewModelScope,
+        )
+        activeLiveVoiceSession = session
+        viewModelScope.launch {
+            session.uiState.collect { s ->
+                _liveVoiceUiState.value = s
+            }
+        }
+        session.start()
+    }
+
+    fun stopLiveVoice() {
+        activeLiveVoiceSession?.stop()
+        activeLiveVoiceSession = null
+        _liveVoiceUiState.update { it.copy(state = com.jarves.mh.voice.LiveVoiceState.DISCONNECTED) }
+    }
+
+    fun toggleLiveVoiceMic() {
+        activeLiveVoiceSession?.toggleMicMute()
+    }
+
+    fun interruptLiveVoice() {
+        activeLiveVoiceSession?.interruptManually()
+    }
 
     fun runTerminalCommand(cmd: String) {
         val command = cmd.trim()
@@ -9909,15 +10063,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Internal tool chatter (e.g. "ใช้เครื่องมือ read_file…", "Tool: write_file", "Running edit_file")
+     * belongs in the agent's activity/tool strip, not in the conversational answer. Removing it here
+     * keeps chat replies readable while the tool tab still shows exactly what ran.
+     */
+    private fun stripToolChatter(text: String): String = ChatTextSanitizer.stripToolChatter(text)
+
     private fun cleanChatSummary(rawText: String, writtenFiles: List<String> = emptyList()): String {
         val withoutCodeBlocks = rawText
             .replace(Regex("```[\\s\\S]*?```"), "")
             .replace(Regex("\n{3,}"), "\n\n")
             .trim()
         val base = when {
-            withoutCodeBlocks.isNotBlank() -> withoutCodeBlocks.take(24_000)
+            withoutCodeBlocks.isNotBlank() -> stripToolChatter(withoutCodeBlocks.take(24_000))
             writtenFiles.isNotEmpty() -> "อัปเดตไฟล์เรียบร้อยแล้ว (${writtenFiles.size} ไฟล์)"
-            else -> rawText.trim().take(12_000)
+            else -> stripToolChatter(rawText.trim().take(12_000))
         }
         return if (writtenFiles.isNotEmpty()) {
             "$base\n\nไฟล์ที่อัปเดต: ${writtenFiles.joinToString(", ")}"
@@ -10573,11 +10734,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        activeLiveVoiceSession?.destroy()
+        activeLiveVoiceSession = null
         stopAndroidLogcat()
         super.onCleared()
     }
 
     companion object {
+        private const val MCP_CONN_PREFS = "orqen_mcp_connections"
+        private const val MCP_CONN_KEY = "desired_server_ids"
+
+        /**
+         * Lines that announce internal tool usage. They are removed from conversational replies
+         * (the agent activity strip keeps the real tool-by-tool trace).
+         */
         /** A long-running agent can poll a managed command hundreds of times. Keep the chat
          * responsive by retaining the latest useful steps instead of composing an unbounded list. */
         private const val MAX_VISIBLE_WORK_ITEMS = 32

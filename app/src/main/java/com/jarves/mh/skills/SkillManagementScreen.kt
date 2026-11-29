@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,6 +50,8 @@ fun SkillManagementScreen(
     var editingSkill by remember { mutableStateOf<AgentSkill?>(null) }
     var inspectingSkill by remember { mutableStateOf<AgentSkill?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var showRemoteDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     val importSkillLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -128,6 +131,17 @@ fun SkillManagementScreen(
                         inspectingSkill = null
                     }) { Text("แก้ไข") }
                 }
+            },
+        )
+    }
+
+    if (showRemoteDialog) {
+        RemoteSkillInstallDialog(
+            skillManager = skillManager,
+            onDismiss = { showRemoteDialog = false },
+            onInstalled = { message ->
+                statusMessage = message
+                showRemoteDialog = false
             },
         )
     }
@@ -289,6 +303,19 @@ fun SkillManagementScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("นำเข้า SKILL.md", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
+                }
+            }
+
+            // Install directly from GitHub / the web (no manual file download needed)
+            item {
+                OutlinedButton(
+                    onClick = { showRemoteDialog = true },
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("ติดตั้งสกิลจาก GitHub / ลิงก์", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
             }
 
@@ -460,6 +487,89 @@ private fun SkillEditorDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("ยกเลิก") }
+        },
+    )
+}
+
+/**
+ * Installs skills straight from GitHub (repository, folder, single file) or any raw Markdown URL.
+ * Downloads run on IO and the dialog reports real progress; nothing is simulated.
+ */
+@Composable
+private fun RemoteSkillInstallDialog(
+    skillManager: SkillManager,
+    onDismiss: () -> Unit,
+    onInstalled: (String) -> Unit,
+) {
+    var remoteUrl by remember { mutableStateOf("") }
+    var installing by remember { mutableStateOf(false) }
+    var progressText by remember { mutableStateOf<String?>(null) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    AlertDialog(
+        onDismissRequest = { if (!installing) onDismiss() },
+        icon = { Icon(Icons.Default.CloudDownload, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+        title = { Text("ติดตั้งสกิลจาก GitHub", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "วางลิงก์ repository, โฟลเดอร์, ไฟล์ SKILL.md หรือ Markdown URL ที่ต้องการติดตั้ง",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = remoteUrl,
+                    onValueChange = {
+                        remoteUrl = it
+                        errorText = null
+                    },
+                    label = { Text("ลิงก์ GitHub / URL") },
+                    placeholder = { Text("https://github.com/owner/repo") },
+                    singleLine = true,
+                    enabled = !installing,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "ตัวอย่าง:\n• owner/repo\n• github.com/owner/repo/tree/main/skills\n• raw.githubusercontent.com/…/SKILL.md",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (installing) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(progressText ?: "กำลังดาวน์โหลด…", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                errorText?.let {
+                    Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = remoteUrl.isNotBlank() && !installing,
+                onClick = {
+                    installing = true
+                    errorText = null
+                    progressText = "กำลังเชื่อมต่อ…"
+                    scope.launch {
+                        val result = SkillRemoteInstaller(skillManager).install(remoteUrl) { progressText = it }
+                        installing = false
+                        result.onSuccess { outcome ->
+                            val names = outcome.installed.joinToString(", ") { it.name }
+                            onInstalled("ติดตั้งสกิลสำเร็จ ${outcome.installed.size} รายการ: $names")
+                        }.onFailure { err ->
+                            errorText = err.message ?: "ติดตั้งไม่สำเร็จ"
+                        }
+                    }
+                },
+            ) {
+                Text(if (installing) "กำลังติดตั้ง…" else "ติดตั้ง")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !installing) { Text("ยกเลิก") }
         },
     )
 }

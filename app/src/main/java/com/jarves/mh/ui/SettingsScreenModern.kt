@@ -242,6 +242,10 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
 
+            item {
+                SettingsGroupHeader(stringResource(R.string.settings_group_profile))
+            }
+
             // Global Owner Display Name Card (applies to all AI models, all chats, all projects!)
             item {
                 var ownerNameDraft by remember(state.ownerDisplayName) { mutableStateOf(state.ownerDisplayName) }
@@ -287,7 +291,9 @@ fun SettingsScreen(
                 }
             }
 
-            // MCP Servers & Tools Management Card (Neon, Git, GitHub, Filesystem, Postgres, SPV Auth)
+            item {
+                SettingsGroupHeader(stringResource(R.string.settings_group_ai))
+            }
             item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -336,7 +342,6 @@ fun SettingsScreen(
                 }
             }
 
-            // AI Skills & Auto-Skill Management Card (Shared across AI Team & Solo Studio)
             item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -386,6 +391,9 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsGroupHeader(stringResource(R.string.settings_group_appearance))
+            }
+            item {
                 SettingsAccordion(
                     title = stringResource(R.string.settings_appearance),
                     subtitle = when (state.themeMode) {
@@ -402,46 +410,6 @@ fun SettingsScreen(
                         ModernThemeChoice(stringResource(R.string.theme_light), Icons.Default.LightMode, state.themeMode == AppThemeMode.LIGHT, { onSetThemeMode(AppThemeMode.LIGHT) }, Modifier.weight(1f))
                         ModernThemeChoice(stringResource(R.string.theme_system), Icons.Default.PhoneAndroid, state.themeMode == AppThemeMode.SYSTEM, { onSetThemeMode(AppThemeMode.SYSTEM) }, Modifier.weight(1f))
                     }
-                }
-            }
-
-            item {
-                SettingsAccordion(
-                    title = stringResource(R.string.backup_title),
-                    subtitle = stringResource(R.string.backup_subtitle),
-                    icon = Icons.Default.Backup,
-                    expanded = expanded == SettingsSection.BACKUP,
-                    onClick = {
-                        toggle(SettingsSection.BACKUP)
-                        onBackupOpened()
-                    },
-                    showDot = showBackupDot,
-                ) {
-                    BackupRestoreSection(
-                        busy = state.isRunning || state.projectTerminalRunning || state.androidBuildRunning ||
-                            state.projectExportRunning || state.agentInstalling != null || state.devStackInstalling != null,
-                    )
-                }
-            }
-
-            item {
-                SettingsAccordion(
-                    title = stringResource(R.string.diagnostics_title),
-                    subtitle = stringResource(R.string.diagnostics_subtitle),
-                    icon = Icons.Default.Memory,
-                    expanded = expanded == SettingsSection.DIAGNOSTICS,
-                    onClick = {
-                        val opening = expanded != SettingsSection.DIAGNOSTICS
-                        toggle(SettingsSection.DIAGNOSTICS)
-                        if (opening) onRefreshDiagnostics()
-                    },
-                ) {
-                    DeveloperDiagnosticsContent(
-                        state = state,
-                        onRefresh = onRefreshDiagnostics,
-                        onStopInactiveProcesses = onStopInactiveProcesses,
-                        onClearRuntimeCache = onClearRuntimeCache,
-                    )
                 }
             }
 
@@ -498,6 +466,9 @@ fun SettingsScreen(
                 }
             }
 
+            item {
+                SettingsGroupHeader(stringResource(R.string.settings_group_workspace))
+            }
             item {
                 SettingsAccordion(
                     title = stringResource(R.string.settings_workspaces),
@@ -780,6 +751,49 @@ fun SettingsScreen(
                 }
             }
 
+            item {
+                SettingsGroupHeader(stringResource(R.string.settings_group_maintenance))
+            }
+            item {
+                SettingsAccordion(
+                    title = stringResource(R.string.backup_title),
+                    subtitle = stringResource(R.string.backup_subtitle),
+                    icon = Icons.Default.Backup,
+                    expanded = expanded == SettingsSection.BACKUP,
+                    onClick = {
+                        toggle(SettingsSection.BACKUP)
+                        onBackupOpened()
+                    },
+                    showDot = showBackupDot,
+                ) {
+                    BackupRestoreSection(
+                        busy = state.isRunning || state.projectTerminalRunning || state.androidBuildRunning ||
+                            state.projectExportRunning || state.agentInstalling != null || state.devStackInstalling != null,
+                    )
+                }
+            }
+
+            item {
+                SettingsAccordion(
+                    title = stringResource(R.string.diagnostics_title),
+                    subtitle = stringResource(R.string.diagnostics_subtitle),
+                    icon = Icons.Default.Memory,
+                    expanded = expanded == SettingsSection.DIAGNOSTICS,
+                    onClick = {
+                        val opening = expanded != SettingsSection.DIAGNOSTICS
+                        toggle(SettingsSection.DIAGNOSTICS)
+                        if (opening) onRefreshDiagnostics()
+                    },
+                ) {
+                    DeveloperDiagnosticsContent(
+                        state = state,
+                        onRefresh = onRefreshDiagnostics,
+                        onStopInactiveProcesses = onStopInactiveProcesses,
+                        onClearRuntimeCache = onClearRuntimeCache,
+                    )
+                }
+            }
+
             if (BuildConfig.DEBUG) {
                 item {
                     DebugUpdateChannelSection(
@@ -959,6 +973,28 @@ private fun formatTransferSpeed(bytesPerSecond: Long): String = when {
 private fun formatTransferEta(downloaded: Long, total: Long, bytesPerSecond: Long): String {
     val seconds = ((total - downloaded).coerceAtLeast(0L) / bytesPerSecond.coerceAtLeast(1L)).coerceAtLeast(1L)
     return if (seconds >= 60L) "${seconds / 60}m ${seconds % 60}s" else "${seconds}s"
+}
+
+/**
+ * Small uppercase section label that visually groups related settings cards.
+ * Keeps the settings list scannable instead of a flat wall of accordions.
+ */
+@Composable
+private fun SettingsGroupHeader(title: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 10.dp, bottom = 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(width = 3.dp, height = 14.dp).background(PocketOrange, RoundedCornerShape(2.dp)))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = title,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable

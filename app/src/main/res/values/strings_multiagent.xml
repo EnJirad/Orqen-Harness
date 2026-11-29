@@ -195,6 +195,8 @@
     <string name="provider_select_model_dropdown">Select Model (%1$d available)</string>
     <string name="provider_shared_id_hint">Shared Provider ID with %1$s — you can pick a different model for each agent</string>
     <string name="provider_unique_id_hint">Dedicated Provider ID for this agent</string>
+    <string name="provider_mgmt_list_title">Configured providers</string>
+    <string name="provider_mgmt_list_subtitle">%1$d of %2$d ready with credentials</string>
     <string name="provider_add_another_id_hint">Add another account ID (same or different provider)</string>
 
     <!-- Isolated AI Squad Workspace -->

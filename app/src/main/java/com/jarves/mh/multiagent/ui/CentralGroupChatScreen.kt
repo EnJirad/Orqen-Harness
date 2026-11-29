@@ -113,6 +113,7 @@ fun CentralGroupChatScreen(
     showBackButton: Boolean = true,
     onSendMessageWithImages: ((text: String, type: GroupMessageType, targetSlot: AgentSlot?, imageUris: List<Uri>) -> Unit)? = null,
     onSendMessage: (text: String, type: GroupMessageType, targetSlot: AgentSlot?) -> Unit,
+    onOpenLiveVoice: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -362,6 +363,15 @@ fun CentralGroupChatScreen(
                     }
                 },
                 actions = {
+                    if (onOpenLiveVoice != null) {
+                        IconButton(onClick = onOpenLiveVoice) {
+                            Icon(
+                                Icons.Default.GraphicEq,
+                                contentDescription = stringResource(R.string.live_voice),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                     // Trash button shifted to the left of the Git Push button
                     if (onClearChat != null && messages.isNotEmpty()) {
                         IconButton(onClick = { showClearConfirm = true }) {
@@ -1040,6 +1050,23 @@ fun CentralGroupChatScreen(
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp),
                             )
+                        }
+                        if (onOpenLiveVoice != null) {
+                            Spacer(Modifier.width(8.dp))
+                            IconButton(
+                                onClick = onOpenLiveVoice,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = stringResource(R.string.live_voice),
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         val mentionVisualTransformation = remember(agents) {

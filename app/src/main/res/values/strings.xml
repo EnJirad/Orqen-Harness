@@ -32,6 +32,11 @@
 
     <!-- Settings Screen -->
     <string name="settings_title">Settings</string>
+    <string name="settings_group_profile">Account &amp; Profile</string>
+    <string name="settings_group_ai">AI, MCP &amp; Skills</string>
+    <string name="settings_group_appearance">Appearance &amp; Language</string>
+    <string name="settings_group_workspace">Workspace &amp; Runtime</string>
+    <string name="settings_group_maintenance">Data, Diagnostics &amp; Updates</string>
     <string name="settings_subtitle">Preferences &amp; Configuration</string>
     <string name="settings_appearance">Appearance</string>
     <string name="settings_language">Language</string>
@@ -398,4 +403,14 @@
     <string name="diagnostics_inactive_stopped">Inactive processes stopped</string>
     <string name="diagnostics_cache_busy">Wait for active work to finish before clearing output</string>
     <string name="diagnostics_cache_cleared">Disposable runtime output cleared</string>
+    <string name="live_voice">Live Voice</string>
+    <string name="live_voice_desc">Real-time voice conversation with AI Team Manager</string>
+    <string name="permission_mic_required_for_voice">Microphone permission is required for Live Voice conversation.</string>
+
+    <string name="provider_mode_recommended">Recommended</string>
+    <string name="provider_mode_custom">Custom</string>
+    <string name="provider_recommended_hint">Pick a provider - only the one you select is created.</string>
+    <string name="provider_account_name">Account / display name</string>
+    <string name="provider_model_optional">Default model (optional)</string>
+    <string name="provider_add_action">Add provider</string>
 </resources>

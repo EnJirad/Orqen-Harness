@@ -210,6 +210,7 @@ fun TeamWorkspaceScreen(
     onChatDraftChanged: (String) -> Unit = {},
     onStartImplementation: (() -> Unit)? = null,
     onCancelThinkingAgent: (AgentSlot) -> Unit = {},
+    onOpenLiveVoice: () -> Unit = {},
 ) {
     var activeTab by rememberSaveable(project.id) { mutableStateOf(TeamWorkspaceTab.CHAT) }
     var showTeamMcpSettings by remember { mutableStateOf(false) }
@@ -227,6 +228,7 @@ fun TeamWorkspaceScreen(
         }
     }
 
+    val teamKeyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var pendingChatApkDownloadPath by remember { mutableStateOf<String?>(null) }
     val chatApkDownloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"),
@@ -251,7 +253,6 @@ fun TeamWorkspaceScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -273,41 +274,43 @@ fun TeamWorkspaceScreen(
                             )
                         }
                     }
-                    TeamWorkspaceTab.entries.forEach { tab ->
-                        val selected = activeTab == tab
-                        val labelText = when (tab) {
+                    Text(
+                        text = when (activeTab) {
                             TeamWorkspaceTab.CHAT -> stringResource(R.string.tab_chat)
                             TeamWorkspaceTab.FILES -> stringResource(R.string.tab_files)
                             TeamWorkspaceTab.TERMINAL -> stringResource(R.string.tab_terminal)
                             TeamWorkspaceTab.SUPERVISOR -> stringResource(R.string.tab_manager)
                             TeamWorkspaceTab.PREVIEW -> stringResource(R.string.tab_preview)
                             TeamWorkspaceTab.SETTINGS -> stringResource(R.string.tab_settings)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                            border = if (selected) null else BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable { activeTab = tab },
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                        modifier = Modifier.clickable { onOpenLiveVoice() },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = labelText,
-                                    tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    text = labelText,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = stringResource(R.string.live_voice),
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.live_voice),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
                         }
                     }
                 }
@@ -317,12 +320,39 @@ fun TeamWorkspaceScreen(
                 )
             }
         },
+        bottomBar = {
+            if (!teamKeyboardVisible) {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+                    TeamWorkspaceTab.entries.forEach { tab ->
+                        val labelText = when (tab) {
+                            TeamWorkspaceTab.CHAT -> stringResource(R.string.tab_chat)
+                            TeamWorkspaceTab.FILES -> stringResource(R.string.tab_files)
+                            TeamWorkspaceTab.TERMINAL -> stringResource(R.string.tab_terminal)
+                            TeamWorkspaceTab.SUPERVISOR -> stringResource(R.string.tab_manager)
+                            TeamWorkspaceTab.PREVIEW -> stringResource(R.string.tab_preview)
+                            TeamWorkspaceTab.SETTINGS -> stringResource(R.string.tab_settings)
+                        }
+                        NavigationBarItem(
+                            selected = activeTab == tab,
+                            onClick = { if (activeTab != tab) activeTab = tab },
+                            icon = { Icon(tab.icon, contentDescription = labelText) },
+                            label = { Text(labelText, fontSize = 10.sp, maxLines = 1) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                indicatorColor = MaterialTheme.colorScheme.primary,
+                            ),
+                        )
+                    }
+                }
+            }
+        },
     ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .navigationBarsPadding(),
+                .then(if (teamKeyboardVisible) Modifier.navigationBarsPadding() else Modifier),
         ) {
             var workspaceBounds by remember { mutableStateOf(IntSize.Zero) }
             Box(
@@ -395,6 +425,7 @@ fun TeamWorkspaceScreen(
                         showBackButton = false,
                         onSendMessageWithImages = onSendGroupMessageWithImages,
                         onSendMessage = onSendGroupMessage,
+                        onOpenLiveVoice = onOpenLiveVoice,
                         onBack = onBackToFolders,
                     )
                 }

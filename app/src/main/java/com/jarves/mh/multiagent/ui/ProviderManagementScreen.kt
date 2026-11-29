@@ -1,8 +1,10 @@
 package com.jarves.mh.multiagent.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -106,18 +108,24 @@ fun ProviderManagementScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                // Compact header: how many providers/keys are configured, no duplicated info banner.
+                val configuredCount = configs.size
+                val withKeyCount = configs.count { it.type.supportsOAuth || getSavedApiKey(it.id).isNotBlank() }
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.provider_add_another_id_hint),
-                            fontSize = 11.5.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            text = stringResource(R.string.provider_mgmt_list_title),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = stringResource(R.string.provider_mgmt_list_subtitle, withKeyCount, configuredCount),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -546,12 +554,83 @@ private fun EditProviderKeyDialog(
     )
 }
 
+private enum class AddProviderMode { RECOMMENDED, CUSTOM }
+
+private data class ProviderPreset(
+    val label: String,
+    val type: ProviderType,
+    val baseUrl: String,
+    val protocol: ApiProtocol,
+    val defaultModel: String = "",
+    val hint: String = "",
+)
+
+private val RECOMMENDED_PROVIDER_PRESETS = listOf(
+    ProviderPreset(
+        label = "Google Gemini",
+        type = ProviderType.GEMINI,
+        baseUrl = "https://generativelanguage.googleapis.com",
+        protocol = ApiProtocol.GEMINI_DEV_API,
+        defaultModel = "gemini-2.5-flash",
+        hint = "แนะนำสำหรับ Live Voice และงานที่ต้องการบริบทขนาดใหญ่",
+    ),
+    ProviderPreset(
+        label = "OpenAI",
+        type = ProviderType.OPENAI_COMPATIBLE,
+        baseUrl = "https://api.openai.com/v1",
+        protocol = ApiProtocol.OPENAI_CHAT,
+        hint = "GPT models ผ่าน OpenAI API",
+    ),
+    ProviderPreset(
+        label = "Anthropic Claude",
+        type = ProviderType.ANTHROPIC,
+        baseUrl = "https://api.anthropic.com",
+        protocol = ApiProtocol.ANTHROPIC_MESSAGES,
+        hint = "Claude models สำหรับงานเขียนโค้ดระยะยาว",
+    ),
+    ProviderPreset(
+        label = "DeepSeek",
+        type = ProviderType.DEEPSEEK,
+        baseUrl = "https://api.deepseek.com/v1",
+        protocol = ApiProtocol.OPENAI_CHAT,
+        hint = "ราคาประหยัด เหมาะกับงานเขียนโค้ดทั่วไป",
+    ),
+    ProviderPreset(
+        label = "OpenRouter",
+        type = ProviderType.OPENROUTER,
+        baseUrl = "https://openrouter.ai/api/v1",
+        protocol = ApiProtocol.OPENAI_CHAT,
+        hint = "รวมโมเดลหลายค่ายไว้ในคีย์เดียว",
+    ),
+    ProviderPreset(
+        label = "OpenCode Go",
+        type = ProviderType.OPENAI_COMPATIBLE,
+        baseUrl = "https://opencode.ai/zen/go/v1",
+        protocol = ApiProtocol.OPENAI_CHAT,
+        hint = "Endpoint แบบ OpenAI-compatible",
+    ),
+    ProviderPreset(
+        label = "Antigravity (OAuth)",
+        type = ProviderType.ANTIGRAVITY,
+        baseUrl = "",
+        protocol = ApiProtocol.ANTIGRAVITY_OAUTH,
+        hint = "เข้าสู่ระบบด้วย OAuth หลังสร้างรายการนี้",
+    ),
+)
+
+/**
+ * Two clear flows instead of one long form:
+ *  - Recommended: pick ONE preset -> only that provider is created.
+ *  - Custom: full manual form (type, base URL, protocol, model).
+ */
 @Composable
 fun AddProviderDialog(
     onDismiss: () -> Unit,
     onSave: (ProviderConfig, String) -> Unit,
 ) {
-    var name by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf(AddProviderMode.RECOMMENDED) }
+    var selectedPreset by remember { mutableStateOf<ProviderPreset?>(RECOMMENDED_PROVIDER_PRESETS.first()) }
+    var name by remember { mutableStateOf(RECOMMENDED_PROVIDER_PRESETS.first().label) }
     var selectedType by remember { mutableStateOf(ProviderType.OPENAI_COMPATIBLE) }
     var typeMenuExpanded by remember { mutableStateOf(false) }
     var baseUrl by remember { mutableStateOf("https://api.openai.com/v1") }
@@ -560,15 +639,22 @@ fun AddProviderDialog(
     var selectedProtocol by remember { mutableStateOf(ApiProtocol.OPENAI_CHAT) }
     var modelId by remember { mutableStateOf("") }
 
-    val quickPresets = remember {
-        listOf(
-            Triple("OpenCode Go", ProviderType.OPENAI_COMPATIBLE, "https://opencode.ai/zen/go/v1"),
-            Triple("OpenAI", ProviderType.OPENAI_COMPATIBLE, "https://api.openai.com/v1"),
-            Triple("OpenRouter", ProviderType.OPENROUTER, "https://openrouter.ai/api/v1"),
-            Triple("DeepSeek", ProviderType.DEEPSEEK, "https://api.deepseek.com/v1"),
-            Triple("Gemini", ProviderType.GEMINI, "https://generativelanguage.googleapis.com"),
-            Triple("Anthropic", ProviderType.ANTHROPIC, "https://api.anthropic.com"),
-        )
+    fun selectMode(next: AddProviderMode) {
+        if (mode == next) return
+        mode = next
+        if (next == AddProviderMode.CUSTOM) {
+            selectedPreset = null
+            if (name in RECOMMENDED_PROVIDER_PRESETS.map { it.label }) name = ""
+        }
+    }
+
+    fun applyPreset(preset: ProviderPreset) {
+        selectedPreset = preset
+        name = preset.label
+        selectedType = preset.type
+        baseUrl = preset.baseUrl
+        selectedProtocol = preset.protocol
+        modelId = preset.defaultModel
     }
 
     AlertDialog(
@@ -576,144 +662,227 @@ fun AddProviderDialog(
         title = { Text(stringResource(R.string.provider_add_new)) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Quick Presets", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(quickPresets) { (presetLabel, presetType, presetUrl) ->
-                        FilterChip(
-                            selected = baseUrl.equals(presetUrl, ignoreCase = true),
-                            onClick = {
-                                name = presetLabel
-                                selectedType = presetType
-                                baseUrl = presetUrl
-                                selectedProtocol = when (presetType) {
-                                    ProviderType.ANTHROPIC -> ApiProtocol.ANTHROPIC_MESSAGES
-                                    ProviderType.GEMINI -> ApiProtocol.GEMINI_DEV_API
-                                    else -> ApiProtocol.OPENAI_CHAT
-                                }
-                            },
-                            label = { Text(presetLabel, fontSize = 11.sp) },
-                        )
-                    }
-                }
-                // Provider Type Selector
-                Box(Modifier.fillMaxWidth()) {
-                    OutlinedTextField(
-                        value = selectedType.displayName,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text(stringResource(R.string.provider_type_select)) },
-                        trailingIcon = {
-                            IconButton(onClick = { typeMenuExpanded = true }) {
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                // Mode selector keeps the screen short and predictable.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = mode == AddProviderMode.RECOMMENDED,
+                        onClick = { selectMode(AddProviderMode.RECOMMENDED) },
+                        label = { Text(stringResource(R.string.provider_mode_recommended), fontSize = 11.5.sp) },
                     )
-                    DropdownMenu(
-                        expanded = typeMenuExpanded,
-                        onDismissRequest = { typeMenuExpanded = false },
-                    ) {
-                        ProviderType.entries.forEach { t ->
-                            DropdownMenuItem(
-                                text = { Text(t.displayName) },
-                                onClick = {
-                                    selectedType = t
-                                    typeMenuExpanded = false
-                                    when (t) {
-                                        ProviderType.OPENAI_COMPATIBLE -> {
-                                            baseUrl = "https://api.openai.com/v1"
-                                            selectedProtocol = ApiProtocol.OPENAI_CHAT
-                                        }
-                                        ProviderType.ANTHROPIC -> {
-                                            baseUrl = "https://api.anthropic.com"
-                                            selectedProtocol = ApiProtocol.ANTHROPIC_MESSAGES
-                                        }
-                                        ProviderType.GEMINI -> {
-                                            baseUrl = "https://generativelanguage.googleapis.com"
-                                            selectedProtocol = ApiProtocol.GEMINI_DEV_API
-                                        }
-                                        ProviderType.DEEPSEEK -> {
-                                            baseUrl = "https://api.deepseek.com/v1"
-                                            selectedProtocol = ApiProtocol.OPENAI_CHAT
-                                        }
-                                        ProviderType.OPENROUTER -> {
-                                            baseUrl = "https://openrouter.ai/api/v1"
-                                            selectedProtocol = ApiProtocol.OPENAI_CHAT
-                                        }
-                                        ProviderType.ANTIGRAVITY -> {
-                                            baseUrl = ""
-                                            selectedProtocol = ApiProtocol.ANTIGRAVITY_OAUTH
-                                        }
-                                        ProviderType.CUSTOM_API -> {
-                                            selectedProtocol = ApiProtocol.OPENAI_CHAT
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    }
+                    FilterChip(
+                        selected = mode == AddProviderMode.CUSTOM,
+                        onClick = { selectMode(AddProviderMode.CUSTOM) },
+                        label = { Text(stringResource(R.string.provider_mode_custom), fontSize = 11.5.sp) },
+                    )
                 }
 
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Account / ID Name (e.g. OpenAI #2)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
-                    label = { Text("Base URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("API Key") },
-                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                            Icon(
-                                imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (showApiKey) "Hide API Key" else "Show API Key",
-                            )
+                if (mode == AddProviderMode.RECOMMENDED) {
+                    Text(
+                        text = stringResource(R.string.provider_recommended_hint),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    RECOMMENDED_PROVIDER_PRESETS.forEach { preset ->
+                        val selected = selectedPreset?.label == preset.label
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { applyPreset(preset) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (selected) Icons.Default.CheckCircle else Icons.Default.AddCircleOutline,
+                                    contentDescription = null,
+                                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(preset.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    if (preset.hint.isNotBlank()) {
+                                        Text(
+                                            text = preset.hint,
+                                            fontSize = 10.5.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = modelId,
-                    onValueChange = { modelId = it },
-                    label = { Text("Default Model ID (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                    }
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.provider_account_name)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text(stringResource(R.string.provider_api_key)) },
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = null,
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = modelId,
+                        onValueChange = { modelId = it },
+                        label = { Text(stringResource(R.string.provider_model_optional)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    // ---- Custom provider: full manual configuration ----
+                    Box(Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = selectedType.displayName,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text(stringResource(R.string.provider_type_select)) },
+                            trailingIcon = {
+                                IconButton(onClick = { typeMenuExpanded = true }) {
+                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        DropdownMenu(
+                            expanded = typeMenuExpanded,
+                            onDismissRequest = { typeMenuExpanded = false },
+                        ) {
+                            ProviderType.entries.forEach { t ->
+                                DropdownMenuItem(
+                                    text = { Text(t.displayName) },
+                                    onClick = {
+                                        selectedType = t
+                                        typeMenuExpanded = false
+                                        when (t) {
+                                            ProviderType.OPENAI_COMPATIBLE -> {
+                                                baseUrl = "https://api.openai.com/v1"
+                                                selectedProtocol = ApiProtocol.OPENAI_CHAT
+                                            }
+                                            ProviderType.ANTHROPIC -> {
+                                                baseUrl = "https://api.anthropic.com"
+                                                selectedProtocol = ApiProtocol.ANTHROPIC_MESSAGES
+                                            }
+                                            ProviderType.GEMINI -> {
+                                                baseUrl = "https://generativelanguage.googleapis.com"
+                                                selectedProtocol = ApiProtocol.GEMINI_DEV_API
+                                            }
+                                            ProviderType.DEEPSEEK -> {
+                                                baseUrl = "https://api.deepseek.com/v1"
+                                                selectedProtocol = ApiProtocol.OPENAI_CHAT
+                                            }
+                                            ProviderType.OPENROUTER -> {
+                                                baseUrl = "https://openrouter.ai/api/v1"
+                                                selectedProtocol = ApiProtocol.OPENAI_CHAT
+                                            }
+                                            ProviderType.ANTIGRAVITY -> {
+                                                baseUrl = ""
+                                                selectedProtocol = ApiProtocol.ANTIGRAVITY_OAUTH
+                                            }
+                                            ProviderType.CUSTOM_API -> {
+                                                selectedProtocol = ApiProtocol.OPENAI_CHAT
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.provider_account_name)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("Base URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text(stringResource(R.string.provider_api_key)) },
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = null,
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = modelId,
+                        onValueChange = { modelId = it },
+                        label = { Text(stringResource(R.string.provider_model_optional)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
+                enabled = name.isNotBlank() && (mode == AddProviderMode.CUSTOM || selectedPreset != null),
                 onClick = {
-                    if (name.isNotBlank()) {
-                        val config = ProviderConfig(
-                            name = name.trim(),
-                            type = selectedType,
-                            baseUrl = baseUrl.trim(),
-                            protocol = selectedProtocol,
-                            selectedModelId = modelId.trim(),
-                            availableModels = listOfNotNull(modelId.trim().takeIf { it.isNotBlank() }),
-                        )
-                        onSave(config, apiKey.trim())
-                    }
+                    val resolvedType = if (mode == AddProviderMode.RECOMMENDED) {
+                        selectedPreset?.type ?: selectedType
+                    } else selectedType
+                    val resolvedProtocol = if (mode == AddProviderMode.RECOMMENDED) {
+                        selectedPreset?.protocol ?: selectedProtocol
+                    } else selectedProtocol
+                    val resolvedBaseUrl = if (mode == AddProviderMode.RECOMMENDED) {
+                        selectedPreset?.baseUrl.orEmpty()
+                    } else baseUrl.trim()
+                    val config = ProviderConfig(
+                        name = name.trim(),
+                        type = resolvedType,
+                        baseUrl = resolvedBaseUrl,
+                        protocol = resolvedProtocol,
+                        selectedModelId = modelId.trim(),
+                        availableModels = listOfNotNull(modelId.trim().takeIf { it.isNotBlank() }),
+                    )
+                    onSave(config, apiKey.trim())
                 },
-                enabled = name.isNotBlank(),
             ) {
-                Text(stringResource(R.string.action_save))
+                Text(stringResource(R.string.provider_add_action))
             }
         },
         dismissButton = {

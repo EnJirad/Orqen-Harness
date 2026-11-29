@@ -57,6 +57,14 @@ interface McpTransportClient {
     ): McpToolCallResult
 
     suspend fun disconnect()
+
+    /**
+     * Lightweight liveness probe used by the auto-reconnect monitor.
+     * The default implementation only inspects local connection flags; transports that can talk to
+     * the server (HTTP) override it with a real JSON-RPC `ping` round-trip.
+     * Returns false when the session is dead and the monitor should reconnect.
+     */
+    suspend fun ping(requestTimeoutMs: Long): Boolean = isConnected && isProcessAlive
 }
 
 /**
@@ -338,6 +346,46 @@ class StreamableHttpMcpTransportClient(
         parseToolCallResponse(rawToolName, serverId, resp, System.currentTimeMillis() - started)
     }
 
+    /**
+     * Real keep-alive probe: a JSON-RPC `ping` catches expired server sessions (HTTP 404 on the
+     * `Mcp-Session-Id`) so the monitor can reconnect before the user notices a stale UI state.
+     */
+    override suspend fun ping(requestTimeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
+        if (!isConnected) return@withContext false
+        runCatching {
+            val (resp, _) = postJsonRpc(
+                urlStr = endpointUrl,
+                method = "ping",
+                params = JSONObject(),
+                id = rpcId.getAndIncrement(),
+                timeoutMs = requestTimeoutMs.coerceAtMost(10_000L),
+            )
+            val rpcError = resp.optJSONObject("error")
+            if (rpcError != null) {
+                // Method not implemented is not a dead session; treat it as alive.
+                val msg = rpcError.optString("message")
+                !msg.contains("not found", true) && !msg.contains("404", true)
+            } else {
+                true
+            }
+        }.getOrElse { err ->
+            // Session expired / server gone / auth revoked -> mark dead so the monitor reconnects.
+            recordPingFailure(err)
+            false
+        }
+    }
+
+    private fun recordPingFailure(err: Throwable) {
+        val msg = err.message.orEmpty()
+        val sessionGone = msg.contains("404", true) || msg.contains("session", true) ||
+            msg.contains("timed out", true) || msg.contains("Connection", true) ||
+            msg.contains("Unable to resolve host", true) || msg.contains("refused", true)
+        if (sessionGone) {
+            connected = false
+            sessionId = null
+        }
+    }
+
     override suspend fun disconnect() = withContext(Dispatchers.IO) {
         val sid = sessionId
         val url = endpointUrl
@@ -451,6 +499,9 @@ class LegacySseMcpTransportClient(
         connected = false
         delegate.disconnect()
     }
+
+    override suspend fun ping(requestTimeoutMs: Long): Boolean =
+        connected && delegate.ping(requestTimeoutMs)
 
     private fun discoverSseEndpoint(sseUrl: String, headers: Map<String, String>, timeoutMs: Long): String? = runCatching {
         val conn = (URL(sseUrl).openConnection() as HttpURLConnection).apply {
