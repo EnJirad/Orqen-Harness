@@ -757,17 +757,30 @@ class AutonomousSupervisorEngine(
                     kotlinx.coroutines.delay(250L)
                     adaptiveLimit = resourceManager.recommendedConcurrency(requestedConcurrency).coerceAtLeast(1)
                 }
+                // Parallel Swarm floor: when the Owner turned swarm on, do not silently collapse to
+                // sequential just because the concurrency estimate is conservative. Memory pressure
+                // still wins once it reports a single available slot AND the device is under load.
+                if (parallelSwarmEnabled && adaptiveLimit < 2 && runnableSteps.size > 1) {
+                    val agentsAvailable = runnableSteps.map { it.assignedAgentId }.distinct().size
+                    if (agentsAvailable >= 2) adaptiveLimit = 2
+                }
 
                 // Execute independent non-review subtasks concurrently up to adaptiveLimit
                 // across distinct coding agents (FileLockManager enforces per-file write safety at runtime!)
                 val parallelBatch = if (runnableSteps.size > 1 && adaptiveLimit > 1) {
                     val seenAgents = mutableSetOf<String>()
+                    val claimedFiles = mutableSetOf<String>()
                     val selected = mutableListOf<TaskStepEntity>()
                     for (s in runnableSteps) {
                         if (selected.size >= adaptiveLimit) break
                         if (s.requiresReview) continue
                         if (taskStore.findIdempotency(s.idempotencyKey) != null) continue
                         if (s.assignedAgentId in seenAgents) continue
+                        // Two steps that write the same file would serialize on the file lock anyway,
+                        // so putting both in one batch only wastes a parallel slot. Skip the overlap
+                        // and give the slot to a genuinely independent step.
+                        if (s.targetFiles.any { it in claimedFiles }) continue
+                        claimedFiles += s.targetFiles
                         selected.add(s)
                         seenAgents.add(s.assignedAgentId)
                     }
