@@ -23,7 +23,18 @@ data class LedgerEntry(
     val durationMillis: Long get() = (completedAtMillis - startedAtMillis).coerceAtLeast(0L)
 }
 
-enum class LedgerStatus { PENDING, RUNNING, PASSED, FAILED, BLOCKED, UNKNOWN, STALLED }
+enum class LedgerStatus {
+    PENDING,
+    RUNNING,
+    PASSED,
+    FAILED,
+    BLOCKED,
+    UNKNOWN,
+    STALLED,
+
+    /** Explicitly cancelled by the user or the execution policy; never retried automatically. */
+    CANCELLED,
+}
 
 /** Commands whose result must never be cached: they depend on the network or on time. */
 private val NON_DETERMINISTIC = Regex(

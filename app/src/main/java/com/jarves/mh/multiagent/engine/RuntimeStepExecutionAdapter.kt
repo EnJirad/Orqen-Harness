@@ -287,9 +287,12 @@ class RuntimeStepExecutionAdapter(
             }
         }
 
+        val reviewedCommit = runCatching { GitRevision.readHeadCommit(input.workspaceDir) }.getOrNull()
         val (reviewApproved, reviewFeedback) = parseReviewVerdict(
             requiresReview = input.step.requiresReview,
             outputText = finalOutputText,
+            reviewedCommitSha = reviewedCommit,
+            expectedCommitSha = reviewedCommit,
             evidenceReferences = buildList {
                 combinedTestEvidence.forEach { add("test:${it.command}") }
                 combinedBuildEvidence.forEach { add("build:${it.command}") }
@@ -407,18 +410,24 @@ class RuntimeStepExecutionAdapter(
         requiresReview: Boolean,
         outputText: String,
         evidenceReferences: List<String> = emptyList(),
+        executionSucceeded: Boolean = true,
+        timedOut: Boolean = false,
+        reviewedCommitSha: String? = null,
+        expectedCommitSha: String? = null,
     ): Pair<Boolean, String?> {
         if (!requiresReview) return true to null
         // Structured protocol: approval must be an explicit standalone verdict (or a typed
         // `{"status":"APPROVED"}` block) that also passes the evidence gate. A timeout, an error,
-        // an empty answer or a mention of the phrase inside prose can never approve.
+        // an empty answer or a mention of the phrase inside prose can never approve. The execution
+        // outcome and commit identity are real inputs, never hardcoded "true"/"null", so a review
+        // can no longer approve work whose backing run failed or belongs to another revision.
         val parsed = ReviewProtocol.parse(outputText)
         val decision = ReviewEvidenceGate.evaluate(
             parsed = parsed,
-            executionSucceeded = true,
-            timedOut = false,
-            reviewedCommitSha = null,
-            expectedCommitSha = null,
+            executionSucceeded = executionSucceeded,
+            timedOut = timedOut,
+            reviewedCommitSha = reviewedCommitSha,
+            expectedCommitSha = expectedCommitSha,
             evidenceReferences = evidenceReferences,
         )
         return decision.approved to decision.reason

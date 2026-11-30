@@ -10,6 +10,7 @@ import com.jarves.mh.provider.core.ProviderAdapter
 import com.jarves.mh.provider.core.ProviderConfig
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
@@ -706,10 +707,17 @@ class WorkspaceToolExecutor(
                 val requestedTimeout = args.optLong("timeout_ms", 0L)
                 val timeoutMs = if (requestedTimeout <= 0L) 0L else requestedTimeout.coerceIn(5_000L, 21_600_000L)
                 // Completion-driven ledger: a deterministic test command that already passed for
-                // exactly this commit is reused instead of being executed again.
+                // exactly this commit is reused instead of being executed again. The commit must be
+                // the resolved SHA — `.git/HEAD` on a normal checkout is the literal
+                // "ref: refs/heads/main", which is identical for every commit on that branch and
+                // would silently reuse a stale result.
                 val workspaceCommit = runCatching {
-                    File(workspaceDir, ".git/HEAD").takeIf { it.isFile }?.readText()?.trim()
+                    com.jarves.mh.multiagent.engine.GitRevision.readHeadCommit(workspaceDir)
                 }.getOrNull()
+                // SIVE Phase 3.2: never start a second identical Gradle build for the same state.
+                val dedupKey = com.jarves.mh.multiagent.engine.VerificationDeduplicator.key(
+                    workspaceDir, cmd, workspaceCommit,
+                )
                 val ledger = runCatching { VerificationLedger.forWorkspace(workspaceDir) }.getOrNull()
                 if (!args.optBoolean("force", false) && ledger != null && isTestCommand(cmd)) {
                     val reusable = ledger.findReusable(cmd, workspaceCommit, System.currentTimeMillis())
@@ -733,7 +741,14 @@ class WorkspaceToolExecutor(
                     }
                 }
 
-                val res = commandRunner.run(workspaceDir, projectSlug, cmd, timeoutMs)
+                // Long builds/tests are not killed by a fixed clock: without an explicit request the
+                // runner waits for real completion, and stall detection reports progress instead.
+                com.jarves.mh.multiagent.engine.VerificationDeduplicator.tryBegin(dedupKey)
+                val res = try {
+                    commandRunner.run(workspaceDir, projectSlug, cmd, timeoutMs)
+                } finally {
+                    com.jarves.mh.multiagent.engine.VerificationDeduplicator.finish(dedupKey)
+                }
                 val isTest = isTestCommand(cmd)
                 val isBuild = isBuildCommand(cmd)
                 val toolEv = ToolExecutionEvidence(
@@ -795,6 +810,30 @@ class WorkspaceToolExecutor(
                             executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}",
                         ),
                     )
+                }
+                // SIVE Gate E: record which revision this build actually came from, so a later
+                // verification never has to guess from a timestamp.
+                if (isBuild) {
+                    runCatching {
+                        val apk = locateVerifiedApk(workspaceDir, "debug")
+                        val sha = if (res.exitCode == 0 && apk != null) {
+                            com.jarves.mh.multiagent.engine.VerificationCache.sha256(apk)
+                        } else {
+                            null
+                        }
+                        com.jarves.mh.multiagent.engine.BuildStampStore.forWorkspace(workspaceDir).write(
+                            com.jarves.mh.multiagent.engine.BuildStamp(
+                                commitSha = workspaceCommit.orEmpty(),
+                                executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}:${res.startedAtMs}",
+                                buildCommand = cmd,
+                                startedAtMillis = res.startedAtMs,
+                                completedAtMillis = res.completedAtMs,
+                                apkPath = apk?.relativeTo(workspaceDir)?.path,
+                                apkSha256 = sha,
+                                buildExitCode = res.exitCode,
+                            ),
+                        )
+                    }
                 }
                 Triple(toolEv, testEv, buildEv)
             }
@@ -1200,7 +1239,7 @@ object AgenticToolLoop {
             if (allReadOnly && toolCalls.size > 1) {
                 kotlinx.coroutines.coroutineScope {
                     val pending = toolCalls.map { call ->
-                        call to kotlinx.coroutines.async {
+                        call to async {
                             val cacheKey = "${call.first}|${call.second}"
                             toolReadCache[cacheKey] ?: executor.executeTool(call.first, call.second, taskId, stepId)
                                 .also { toolReadCache[cacheKey] = it }
@@ -1250,7 +1289,10 @@ object AgenticToolLoop {
         }
 
         return AgenticLoopResult(
-            finalText = lastReply.ifBlank { "Completed." },
+            // Same rule as TeamAgentRunner: a blank final turn is not a completed verification.
+            finalText = lastReply.ifBlank {
+                "No final answer was produced by the agent loop; the step is not verified."
+            },
             modifiedFiles = allModified.toList(),
             toolEvidence = allToolEvidence,
             testEvidence = allTestEvidence,

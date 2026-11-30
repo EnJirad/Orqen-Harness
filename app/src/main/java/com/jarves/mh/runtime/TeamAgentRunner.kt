@@ -717,7 +717,11 @@ class TeamAgentRunner(
                 val written = emptyList<String>()
                 providerManager.recordUsage(cfg.id, resolvedModelId, prompt.length / 4, reply.length / 4, isError = false)
                 TeamAgentExecutionResult(
-                    responseText = reply.ifBlank { "Completed." },
+                    // Never answer a real work request with a bare "Completed.": an empty model
+                    // reply is a failed turn, and reporting it as success hides the failure.
+                    responseText = reply.ifBlank {
+                        "The model returned no content for this step; the step did not produce verified output."
+                    },
                     writtenFiles = written,
                     isError = false,
                     isRecoverable = false,

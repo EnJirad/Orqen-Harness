@@ -9,8 +9,9 @@ import org.junit.Test
  * SIVE Phase 1 regression tests: no timeout, error, malformed or evidence-free review may ever
  * become an approval.
  *
- * NOT EXECUTED in this environment (no Gradle/Android SDK run available). Do not report these as
- * passing until `gradlew testDebugUnitTest` actually runs.
+ * Executed for real by `scripts/run-sive-unit-tests.sh` (fast JVM path) and by
+ * `./gradlew testDebugUnitTest` (authoritative Android gate). Do not report these as passing unless
+ * the runner actually executed them and exited 0.
  */
 class ReviewProtocolTest {
 

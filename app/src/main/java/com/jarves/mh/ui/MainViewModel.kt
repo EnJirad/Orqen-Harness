@@ -5120,8 +5120,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "BROWSER" to "/bin/false",
     )
 
-    private fun runGitHubCli(arguments: List<String>): Pair<Int, String> {
-
     /** Appends a line to the Android build log panel without touching the phase state. */
     private fun appendAndroidBuildLog(line: String) {
         if (line.isBlank()) return
@@ -5187,6 +5185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         result.apkFile
     }
 
+    private fun runGitHubCli(arguments: List<String>): Pair<Int, String> {
         check(installer.isGitHubCliInstalled()) { str(R.string.vm_github_cli_missing) }
         val runtime = installer.installedRuntime()
         val outputFile = File(getApplication<Application>().cacheDir, "github-cli-${System.nanoTime()}.log")

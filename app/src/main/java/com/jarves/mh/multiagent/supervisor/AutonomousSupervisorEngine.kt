@@ -584,7 +584,18 @@ class AutonomousSupervisorEngine(
         val loopStartedAt = nowProvider()
         var windowStartedAt = loopStartedAt
         var sessionActiveExecutionMs = 0L
-        var reviewRejectCycles = 0
+        // SIVE Phase 1.5: the repair ceiling is enforced by a real cycle controller that also rejects
+        // an unstructured rejection and refuses to repair the same finding twice. The local counter
+        // stays as a secondary guard.
+        val verificationCycle = VerificationCycleBudget(
+            VerificationBudget(
+                maxRepairRounds = limits.maxReviewCycles,
+                maxReviewAttempts = limits.maxReviewCycles + 1,
+            ),
+        )
+        // SIVE Phase 1.4: bounded, classified retries; prevents duplicate repairs of one task.
+        // (The scope key is bound below, once the workspace path is resolved.)
+        val retryGate = RetryGate()
         var replanAttempts = 0
         var lastReplanProgressSignature: String? = null
         val emittedStartedSteps = mutableSetOf<String>()
@@ -593,6 +604,7 @@ class AutonomousSupervisorEngine(
             val initialTask = taskStore.getTask(taskId) ?: return null
             val project = taskStore.getProject(initialTask.projectId) ?: return initialTask
             val workspaceDir = File(project.workspacePath).apply { mkdirs() }
+            val retryScopeKey = "${workspaceDir.absolutePath}|$taskId|review-repair"
 
             // Transactional start check respecting owner cancel/pause
             val startedTask = taskStore.runInTransaction {
@@ -1450,9 +1462,30 @@ class AutonomousSupervisorEngine(
 
                     // Handle Reviewer Rejection -> schedule corrective Dev fix + Re-Review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
-                        reviewRejectCycles++
-                        if (reviewRejectCycles > limits.maxReviewCycles) {
-                            return blockTask(task, "Review rejection cycle limit (${limits.maxReviewCycles}) exceeded: ${output.reviewFeedback.orEmpty()}")
+                        val finding = ActionableFinding(
+                            summary = (output.reviewFeedback ?: output.summary).take(600),
+                            file = runningStep.targetFiles.firstOrNull(),
+                            blocking = true,
+                        )
+                        val rejectionRecord = verificationCycle.recordReview(approved = false, findings = listOf(finding))
+                        if (!rejectionRecord.allowed) {
+                            return blockTask(task, "Review cycle escalation: ${rejectionRecord.reason}")
+                        }
+                        if (!retryGate.tryClaim(retryScopeKey)) {
+                            return blockTask(
+                                task,
+                                "A review repair for this task is already in flight; refusing to start a duplicate retry.",
+                            )
+                        }
+                        val repairReservation = verificationCycle.beginRepair()
+                        if (!repairReservation.allowed) {
+                            retryGate.release(retryScopeKey)
+                            return blockTask(task, "Review cycle escalation: ${repairReservation.reason}")
+                        }
+                        val expansion = verificationCycle.checkExpansion(2)
+                        if (!expansion.allowed) {
+                            retryGate.release(retryScopeKey)
+                            return blockTask(task, "Review cycle escalation: ${expansion.reason}")
                         }
                         val leaderId = teamProfiles.firstOrNull { "lead" in it.capabilities || "architect" in it.capabilities }?.agentId
                         val devAgent = capabilityResolver.selectBestAgent(

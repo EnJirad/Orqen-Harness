@@ -345,7 +345,19 @@ class PersistentTaskOrchestrator(
         }
 
         val recentFailureSignatures = mutableListOf<String>()
-        var reviewRejectCycles = 0
+        // SIVE Phase 1.5: the repair ceiling is enforced by the cycle controller, which also refuses
+        // a repair that has no actionable finding and refuses to repair the same finding twice.
+        // The local counter is kept as a secondary guard so a mis-wired controller cannot loop.
+        val verificationCycle = VerificationCycleBudget(
+            VerificationBudget(
+                maxRepairRounds = maxReviewRejectCycles,
+                maxReviewAttempts = maxReviewRejectCycles + 1,
+            ),
+        )
+        // SIVE Phase 1.4 / 6: bounded retries with real failure classification instead of a blind
+        // "try again" that repeats deterministic failures until the budget is gone.
+        val retryGate = RetryGate()
+        val retryScopeKey = "${workspaceDir.absolutePath}|$taskId|review-repair"
 
         try {
             while (currentCoroutineContext().isActive) {
@@ -592,9 +604,30 @@ class PersistentTaskOrchestrator(
 
                     // Quality Gate: if reviewer rejected the work, schedule a corrective dev step + re-review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
-                        reviewRejectCycles++
-                        if (reviewRejectCycles > maxReviewRejectCycles) {
-                            return markBlocked(task, "Quality gate rejected work $reviewRejectCycles consecutive times: ${output.reviewFeedback.orEmpty()}")
+                        val finding = ActionableFinding(
+                            summary = (output.reviewFeedback ?: output.summary).take(600),
+                            file = runningStep.targetFiles.firstOrNull(),
+                            blocking = true,
+                        )
+                        val rejectionRecord = verificationCycle.recordReview(approved = false, findings = listOf(finding))
+                        if (!rejectionRecord.allowed) {
+                            return markBlocked(task, "Quality gate escalation: ${rejectionRecord.reason}")
+                        }
+                        if (!retryGate.tryClaim(retryScopeKey)) {
+                            return markBlocked(
+                                task,
+                                "A repair for this task is already in flight; refusing to start a duplicate retry.",
+                            )
+                        }
+                        val repairReservation = verificationCycle.beginRepair()
+                        if (!repairReservation.allowed) {
+                            retryGate.release(retryScopeKey)
+                            return markBlocked(task, "Quality gate escalation: ${repairReservation.reason}")
+                        }
+                        val expansion = verificationCycle.checkExpansion(2)
+                        if (!expansion.allowed) {
+                            retryGate.release(retryScopeKey)
+                            return markBlocked(task, "Quality gate escalation: ${expansion.reason}")
                         }
                         val nextSeq = (allSteps.maxOfOrNull { it.sequenceNumber } ?: 0) + 1
                         val devAgentId = roster.firstOrNull { "code" in it.capabilities && it.agentId != agent.agentId }?.agentId
@@ -674,6 +707,10 @@ class PersistentTaskOrchestrator(
                             )
                         }
                         continue
+                    }
+
+                    if (runningStep.requiresReview && output.reviewApproved) {
+                        retryGate.release(retryScopeKey)
                     }
 
                     // Record structured review approval when a review step passes

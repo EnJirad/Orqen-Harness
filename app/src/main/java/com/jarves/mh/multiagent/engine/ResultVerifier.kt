@@ -110,15 +110,32 @@ object ResultVerifier {
                     val apk = WorkspaceToolExecutor.locateVerifiedApk(workspaceDir, variant)
                     if (apk != null && apk.isFile && apk.length() > 0L) {
                         val rel = apk.relativeTo(workspaceDir).path
-                        // SIVE Gate E: tie the artifact to the revision that produced it. A timestamp
-                        // alone never proves an APK matches the code being verified.
-                        val integrity = ArtifactIntegrity.verify(
-                            apk = apk,
-                            builtCommitSha = currentCommitSha(workspaceDir),
-                            expectedCommitSha = null,
-                            expectedSha256 = null,
-                            buildExitCode = lastBuild?.exitCode ?: 0,
-                        )
+                        // SIVE Gate E: tie the artifact to the revision that produced it. The stamp is
+                        // written during the build, so it describes the revision the APK came from —
+                        // not whatever happens to be checked out when verification runs.
+                        val stamp = runCatching { BuildStampStore.forWorkspace(workspaceDir).read() }.getOrNull()
+                        val expected = currentCommitSha(workspaceDir)
+                        val integrity = StampedArtifactVerifier.verify(apk, stamp, expected)
+                            .let { result ->
+                                if (result.status != ArtifactStatus.VERIFIED && result.status != ArtifactStatus.FAILED) {
+                                    // No stamp yet: fall back to the older check so behaviour is
+                                    // unchanged for workspaces built before stamps existed.
+                                    ArtifactIntegrity.verify(
+                                        apk = apk,
+                                        builtCommitSha = expected,
+                                        expectedCommitSha = null,
+                                        expectedSha256 = null,
+                                        buildExitCode = lastBuild?.exitCode ?: 0,
+                                    )
+                                } else {
+                                    ArtifactIntegrityResult(
+                                        status = result.status,
+                                        sha256 = result.sha256,
+                                        sizeBytes = result.sizeBytes,
+                                        reason = result.reason,
+                                    )
+                                }
+                            }
                         when (integrity.status) {
                             ArtifactStatus.FAILED -> VerificationOutcome(
                                 false,
@@ -172,14 +189,9 @@ object ResultVerifier {
      * Returns null when the workspace is not a git checkout or HEAD is unreadable — callers must
      * treat that as UNVERIFIED rather than assuming a match.
      */
-    private fun currentCommitSha(workspaceDir: File): String? {
-        val gitDir = File(workspaceDir, ".git")
-        if (!gitDir.isDirectory) return null
-        val head = File(gitDir, "HEAD").takeIf { it.isFile } ?: return null
-        val text = runCatching { head.readText().trim() }.getOrNull() ?: return null
-        if (!text.startsWith("ref:")) return text.takeIf { it.length >= 7 }
-        val ref = text.removePrefix("ref:").trim()
-        val refFile = File(gitDir, ref).takeIf { it.isFile } ?: return null
-        return runCatching { refFile.readText().trim() }.getOrNull()?.takeIf { it.length >= 7 }
-    }
+    /**
+     * Real commit SHA for the workspace. Resolution walks `.git/HEAD` through its ref (and
+     * `packed-refs`) instead of returning the literal `ref: refs/heads/...` text.
+     */
+    private fun currentCommitSha(workspaceDir: File): String? = GitRevision.readHeadCommit(workspaceDir)
 }

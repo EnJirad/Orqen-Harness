@@ -5168,6 +5168,8 @@ private fun WorkspaceScreen(
     state: AppUiState,
     onBack: () -> Unit,
     onSend: (String) -> Unit,
+    onSendAsFile: (String) -> Unit = {},
+    activeProjectName: String? = null,
     onLoadChatDraft: (String?, String?) -> String = { _, _ -> "" },
     onSaveChatDraft: (String?, String?, String) -> Unit = { _, _, _ -> },
     onStop: () -> Unit,
@@ -5605,6 +5607,8 @@ private fun WorkspaceScreen(
                     queuedFollowUps = state.queuedFollowUps,
                     onSteerFollowUp = onSteerFollowUp,
                     onRemoveFollowUp = onRemoveFollowUp,
+                    onSendAsFile = onSendAsFile,
+                    activeProjectName = activeProjectName,
                 )
                 WorkspaceTab.FILES -> FilesTab(
                     files = state.workspaceFiles,
@@ -7093,7 +7097,6 @@ private fun ChatTab(
     liveProcess: List<ActivityItem>,
     isRunning: Boolean,
     onSend: (String) -> Unit,
-    onSendAsFile: (String) -> Unit = {},
     onStop: () -> Unit,
     onApproval: (Boolean) -> Unit,
     listState: LazyListState,
@@ -7117,6 +7120,7 @@ private fun ChatTab(
     initialDraftText: String = "",
     activeProjectName: String? = null,
     onDraftTextChanged: (String) -> Unit = {},
+    onSendAsFile: (String) -> Unit = {},
 ) {
     val view = LocalView.current
     // Keep the screen on while the selected agent is working in this chat. Released automatically
