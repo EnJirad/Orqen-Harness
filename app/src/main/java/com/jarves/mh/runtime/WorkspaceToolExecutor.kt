@@ -972,6 +972,7 @@ class WorkspaceToolExecutor(
             appendLine("Available tools:")
             appendLine("""- read_file: {"path":"relative/path","start_line":1,"end_line":200}""")
             appendLine("Read small line ranges instead of whole large files, and emit ALL independent read/tool calls you need in ONE reply — they run together, so batching saves turns.")
+            appendLine("Prefer edit_file for small changes: it returns far less output than rewriting a whole file with write_file.")
             appendLine("""- list_dir: {"path":"","max_depth":3}""")
             appendLine("""- search_files: {"query":"searchTerm"}""")
             if (!readOnly) {
@@ -1133,6 +1134,10 @@ object AgenticToolLoop {
         workspaceDir: File,
         extractFencedFiles: (File, String) -> List<String>,
         maxTurns: Int = 10,
+        // Keeps the per-turn prompt bounded: earlier tool dumps are dropped instead of being
+        // re-sent on every round trip, which is the single largest latency + token cost here.
+        maxContextMessages: Int = 8,
+        maxToolResultChars: Int = 1_600,
         taskId: String? = null,
         stepId: String? = null,
         onProgress: suspend (String) -> Unit = {},
@@ -1223,10 +1228,10 @@ object AgenticToolLoop {
                         (toolEv.exitCode?.let { " exitCode=$it" } ?: "") + "]",
                 )
                 if (toolEv.stdout.isNotBlank()) {
-                    resultBlock.appendLine(toolEv.stdout.take(4_000))
+                    resultBlock.appendLine(toolEv.stdout.take(maxToolResultChars))
                 }
                 if (toolEv.stderr.isNotBlank()) {
-                    resultBlock.appendLine("STDERR: ${toolEv.stderr.take(2_000)}")
+                    resultBlock.appendLine("STDERR: ${toolEv.stderr.take(maxToolResultChars / 2)}")
                 }
                 resultBlock.appendLine("[/TOOL_RESULT]")
             }
@@ -1238,6 +1243,10 @@ object AgenticToolLoop {
                     content = "Real tool execution results (turn $turn/$maxTurns):\n$toolFeedback\n\nContinue your work based on these real results. Fix any errors and verify tests/builds before finishing.",
                 ),
             )
+            // Keep the original task at index 0 and the newest turns; drop the oldest middle ones.
+            while (messages.size > maxContextMessages && messages.size > 3) {
+                messages.removeAt(1)
+            }
         }
 
         return AgenticLoopResult(
