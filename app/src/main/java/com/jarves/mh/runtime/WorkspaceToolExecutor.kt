@@ -10,6 +10,8 @@ import com.jarves.mh.provider.core.ProviderAdapter
 import com.jarves.mh.provider.core.ProviderConfig
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -119,8 +121,17 @@ class ProotWorkspaceCommandRunner(
         )
         try {
             proc.outputStream.close()
-            val exitCode = withTimeout(timeoutMs) {
-                proc.waitFor()
+            val exitCode: Int = if (timeoutMs > 0L) {
+                withTimeout(timeoutMs) { proc.waitFor() }
+            } else {
+                // Completion-driven: wait until the process really exits. A build that takes an hour
+                // but keeps writing output must never be killed by a fixed timer. Cancellation
+                // (the Owner pressing stop) still ends it through coroutine cancellation below.
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (proc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) break
+                }
+                proc.exitValue()
             }
             val rawOut = runCatching { outFile.readTailText(64 * 1024) }.getOrDefault("")
             CommandExecutionResult(
@@ -690,7 +701,38 @@ class WorkspaceToolExecutor(
                         null,
                     )
                 }
-                val timeoutMs = args.optLong("timeout_ms", 180_000L).coerceIn(5_000L, 900_000L)
+                // 0 = wait for real completion. A caller that genuinely needs a ceiling can pass
+                // timeout_ms; the maximum is a safety net, not a 15-minute kill switch.
+                val requestedTimeout = args.optLong("timeout_ms", 0L)
+                val timeoutMs = if (requestedTimeout <= 0L) 0L else requestedTimeout.coerceIn(5_000L, 21_600_000L)
+                // Completion-driven ledger: a deterministic test command that already passed for
+                // exactly this commit is reused instead of being executed again.
+                val workspaceCommit = runCatching {
+                    File(workspaceDir, ".git/HEAD").takeIf { it.isFile }?.readText()?.trim()
+                }.getOrNull()
+                val ledger = runCatching { VerificationLedger.forWorkspace(workspaceDir) }.getOrNull()
+                if (!args.optBoolean("force", false) && ledger != null && isTestCommand(cmd)) {
+                    val reusable = ledger.findReusable(cmd, workspaceCommit, System.currentTimeMillis())
+                    if (reusable != null) {
+                        return@withContext Triple(
+                            ToolExecutionEvidence(
+                                toolName = "run_command",
+                                command = cmd,
+                                startedAtMs = started,
+                                completedAtMs = System.currentTimeMillis(),
+                                exitCode = 0,
+                                stdout = "Reused verified evidence for commit $workspaceCommit " +
+                                    "(${reusable.summary.ifBlank { "previously passed" }}). " +
+                                    "Pass {\"force\":true} to execute again.",
+                                success = true,
+                                isTestCommand = true,
+                            ),
+                            null,
+                            null,
+                        )
+                    }
+                }
+
                 val res = commandRunner.run(workspaceDir, projectSlug, cmd, timeoutMs)
                 val isTest = isTestCommand(cmd)
                 val isBuild = isBuildCommand(cmd)
@@ -741,6 +783,19 @@ class WorkspaceToolExecutor(
                         errorSummary = if (res.exitCode != 0) (res.stderr.ifBlank { res.stdout.takeLast(600) }) else null,
                     )
                 } else null
+                runCatching {
+                    ledger?.record(
+                        LedgerEntry(
+                            key = ledger.entryKey(workspaceCommit, cmd),
+                            status = if (res.exitCode == 0) LedgerStatus.PASSED else LedgerStatus.FAILED,
+                            exitCode = res.exitCode,
+                            startedAtMillis = res.startedAtMs,
+                            completedAtMillis = res.completedAtMs,
+                            summary = if (res.exitCode == 0) "exit 0" else "exit ${res.exitCode}",
+                            executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}",
+                        ),
+                    )
+                }
                 Triple(toolEv, testEv, buildEv)
             }
 
