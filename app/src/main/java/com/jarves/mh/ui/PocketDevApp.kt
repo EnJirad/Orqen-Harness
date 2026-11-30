@@ -452,6 +452,7 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
             onBack = viewModel::closeProject,
             onSend = viewModel::sendPrompt,
             onSendAsFile = viewModel::sendPromptAsFile,
+            activeProjectName = state.activeProject?.name,
             onLoadChatDraft = viewModel::loadSingleChatDraft,
             onSaveChatDraft = { pid, cid, txt -> viewModel.saveSingleChatDraft(pid, cid, txt) },
             onStop = viewModel::stopTask,
@@ -7114,6 +7115,7 @@ private fun ChatTab(
     onContinueHere: () -> Unit = {},
     draftConversationKey: String = "",
     initialDraftText: String = "",
+    activeProjectName: String? = null,
     onDraftTextChanged: (String) -> Unit = {},
 ) {
     val view = LocalView.current
@@ -7154,6 +7156,27 @@ private fun ChatTab(
         }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
+        // Active project indicator: the chat always shows which project the agent will act on,
+        // so a reply never lands in the wrong workspace without the user noticing.
+        if (!activeProjectName.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                ) {
+                    Text(
+                        text = "โปรเจกต์: $activeProjectName",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
         Box(Modifier.weight(1f)) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
