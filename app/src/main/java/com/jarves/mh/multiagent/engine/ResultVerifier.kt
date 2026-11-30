@@ -110,7 +110,35 @@ object ResultVerifier {
                     val apk = WorkspaceToolExecutor.locateVerifiedApk(workspaceDir, variant)
                     if (apk != null && apk.isFile && apk.length() > 0L) {
                         val rel = apk.relativeTo(workspaceDir).path
-                        VerificationOutcome(true, spec.mode, "Verified $variant APK on disk: $rel (${apk.length()} bytes).", listOf(rel))
+                        // SIVE Gate E: tie the artifact to the revision that produced it. A timestamp
+                        // alone never proves an APK matches the code being verified.
+                        val integrity = ArtifactIntegrity.verify(
+                            apk = apk,
+                            builtCommitSha = currentCommitSha(workspaceDir),
+                            expectedCommitSha = null,
+                            expectedSha256 = null,
+                            buildExitCode = lastBuild?.exitCode ?: 0,
+                        )
+                        when (integrity.status) {
+                            ArtifactStatus.FAILED -> VerificationOutcome(
+                                false,
+                                spec.mode,
+                                "APK integrity failed: ${integrity.reason}",
+                            )
+                            ArtifactStatus.VERIFIED -> VerificationOutcome(
+                                true,
+                                spec.mode,
+                                "Verified $variant APK ($rel, ${integrity.sizeBytes} bytes). ${integrity.reason}",
+                                listOf(rel),
+                            )
+                            ArtifactStatus.UNVERIFIED -> VerificationOutcome(
+                                true,
+                                spec.mode,
+                                "Verified $variant APK on disk ($rel, ${apk.length()} bytes). " +
+                                    "Integrity UNVERIFIED: ${integrity.reason}",
+                                listOf(rel),
+                            )
+                        }
                     } else if (lastBuild != null && lastBuild.success && spec.expectedApkVariant == null) {
                         VerificationOutcome(true, spec.mode, "Build command succeeded (exit 0): ${lastBuild.command}")
                     } else {
@@ -137,5 +165,21 @@ object ResultVerifier {
                 VerificationOutcome(true, spec.mode, "Automated output verification passed.", spec.expectedFiles)
             }
         }
+    }
+
+    /**
+     * Reads the checked-out commit so an APK can be tied to the code that produced it.
+     * Returns null when the workspace is not a git checkout or HEAD is unreadable — callers must
+     * treat that as UNVERIFIED rather than assuming a match.
+     */
+    private fun currentCommitSha(workspaceDir: File): String? {
+        val gitDir = File(workspaceDir, ".git")
+        if (!gitDir.isDirectory) return null
+        val head = File(gitDir, "HEAD").takeIf { it.isFile } ?: return null
+        val text = runCatching { head.readText().trim() }.getOrNull() ?: return null
+        if (!text.startsWith("ref:")) return text.takeIf { it.length >= 7 }
+        val ref = text.removePrefix("ref:").trim()
+        val refFile = File(gitDir, ref).takeIf { it.isFile } ?: return null
+        return runCatching { refFile.readText().trim() }.getOrNull()?.takeIf { it.length >= 7 }
     }
 }

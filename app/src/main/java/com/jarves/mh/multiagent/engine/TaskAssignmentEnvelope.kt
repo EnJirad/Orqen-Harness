@@ -30,7 +30,10 @@ data class TaskAssignmentEnvelope(
     val acceptanceCriteria: List<String> = emptyList(),
     val dependencies: List<String> = emptyList(),
     val relevantPreviousResults: List<String> = emptyList(),
-    val authorizedTools: List<String> = listOf("read_file", "write_file", "edit_file", "list_dir", "search_files", "run_command", "verify_apk"),
+    val authorizedTools: List<String> = listOf(
+        "read_file", "write_file", "edit_file", "list_dir", "search_files", "run_command", "verify_apk",
+        "web_read_page", "web_extract_links", "web_get_page_metadata", "web_search",
+    ),
     val requiredPermissions: List<String> = listOf("workspace:read", "workspace:write"),
     val reportingRequirements: String = "Return structured internal result referencing assignment_id, part_id, and step_id. Do not answer the Owner directly or start another Part.",
 ) {

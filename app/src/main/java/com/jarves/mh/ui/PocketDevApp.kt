@@ -451,6 +451,7 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
             state = state,
             onBack = viewModel::closeProject,
             onSend = viewModel::sendPrompt,
+            onSendAsFile = viewModel::sendPromptAsFile,
             onLoadChatDraft = viewModel::loadSingleChatDraft,
             onSaveChatDraft = { pid, cid, txt -> viewModel.saveSingleChatDraft(pid, cid, txt) },
             onStop = viewModel::stopTask,
@@ -7091,6 +7092,7 @@ private fun ChatTab(
     liveProcess: List<ActivityItem>,
     isRunning: Boolean,
     onSend: (String) -> Unit,
+    onSendAsFile: (String) -> Unit = {},
     onStop: () -> Unit,
     onApproval: (Boolean) -> Unit,
     listState: LazyListState,
@@ -7122,6 +7124,8 @@ private fun ChatTab(
         onDispose { view.keepScreenOn = false }
     }
     var prompt by remember(draftConversationKey) { mutableStateOf(initialDraftText) }
+    // Huge drafts are kept out of the text field entirely (see onValueChange below).
+    var longDraft by remember(draftConversationKey) { mutableStateOf<String?>(null) }
     val latestPrompt by androidx.compose.runtime.rememberUpdatedState(prompt)
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(draftConversationKey, prompt) {
@@ -7287,7 +7291,41 @@ private fun ChatTab(
                     }
                 }
 
-                val canSend = prompt.isNotBlank() || pendingAttachments.isNotEmpty()
+                val canSend = prompt.isNotBlank() || pendingAttachments.isNotEmpty() || longDraft != null
+
+                if (longDraft != null) {
+                    // The editor must never hold a multi-thousand-line string: laying it out on
+                    // every keystroke is what froze the app. The text lives here and is sent as a
+                    // .md file instead of being re-measured by the text field.
+                    val draft = longDraft.orEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "ข้อความยาว ${draft.count { it == '\n' } + 1} บรรทัด · จะส่งเป็นไฟล์ .md",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = "ส่งแบบไฟล์เพื่อไม่ให้แอปค้าง",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = { longDraft = null }) {
+                                Icon(Icons.Default.Delete, contentDescription = "ลบ", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
 
                 Surface(
                     shape = RoundedCornerShape(26.dp),
@@ -7334,7 +7372,17 @@ private fun ChatTab(
 
                         BasicTextField(
                             value = prompt,
-                            onValueChange = { prompt = it },
+                            onValueChange = { next ->
+                                if (next.length > LONG_PROMPT_TO_FILE_CHARS) {
+                                    // Spill immediately: holding this in the field is what made
+                                    // pasting a long log freeze the whole screen.
+                                    longDraft = next
+                                    prompt = ""
+                                    onDraftTextChanged("")
+                                } else {
+                                    prompt = next
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(horizontal = 4.dp, vertical = 10.dp)
@@ -7394,9 +7442,15 @@ private fun ChatTab(
                                         enabled = canSend,
                                         onClick = {
                                             if (canSend) {
-                                                val ok = runCatching { onSend(prompt); true }.getOrDefault(false)
+                                                val spill = longDraft
+                                                val ok = if (spill != null) {
+                                                    runCatching { onSendAsFile(spill); true }.getOrDefault(false)
+                                                } else {
+                                                    runCatching { onSend(prompt); true }.getOrDefault(false)
+                                                }
                                                 if (ok) {
                                                     prompt = ""
+                                                    longDraft = null
                                                     onDraftTextChanged("")
                                                 }
                                             }
@@ -7754,6 +7808,15 @@ private fun ActivityExpandedDetail(item: ActivityItem?, detail: String) {
 
 private val WS_COLLAPSE_REGEX = Regex("\\s+")
 
+/**
+ * Pasted text above this size is moved out of the composer into a .md file. A Compose text
+ * field re-measures its full content on every frame, so an 8,000-line paste froze the app.
+ */
+private const val LONG_PROMPT_TO_FILE_CHARS = 12_000
+
+/** Chat bubbles above this size render a collapsed preview with an expand action. */
+private const val MAX_INLINE_MESSAGE_CHARS = 20_000
+
 @Composable
 private fun compactActivityText(item: ActivityItem): String =
     "${activityDisplayName(item)} · ${activityDetail(item).take(180).replace(WS_COLLAPSE_REGEX, " ").take(105)}"
@@ -7861,6 +7924,15 @@ private fun MessageBubble(message: ChatMessage, onRunInTerminal: (String) -> Uni
     } else {
         message.text
     }
+    // A very long saved message is expensive to lay out. Show a bounded preview and let the user
+    // expand on demand instead of freezing the list while scrolling.
+    val isOversized = displayedText.length > MAX_INLINE_MESSAGE_CHARS
+    var showFullMessage by remember(message.id) { mutableStateOf(!isOversized) }
+    val renderedText = if (isOversized && !showFullMessage) {
+        displayedText.take(MAX_INLINE_MESSAGE_CHARS) + "\n\n… (${displayedText.length - MAX_INLINE_MESSAGE_CHARS} ตัวอักษรที่เหลือ)"
+    } else {
+        displayedText
+    }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start) {
         Surface(
             color = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
@@ -7871,17 +7943,28 @@ private fun MessageBubble(message: ChatMessage, onRunInTerminal: (String) -> Uni
                 SelectionContainer {
                     if (message.fromUser) {
                         Text(
-                            text = message.text,
+                            text = renderedText,
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
                             style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     } else {
                         MarkdownText(
-                            markdown = displayedText,
+                            markdown = renderedText,
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
                             color = MaterialTheme.colorScheme.onSurface,
                             onRunCode = onRunInTerminal,
+                        )
+                    }
+                }
+                if (isOversized) {
+                    TextButton(
+                        onClick = { showFullMessage = !showFullMessage },
+                        modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
+                    ) {
+                        Text(
+                            text = if (showFullMessage) "ย่อข้อความ" else "แสดงข้อความทั้งหมด",
+                            fontSize = 12.sp,
                         )
                     }
                 }

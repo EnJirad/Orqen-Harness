@@ -825,6 +825,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             manager.startAutoReconnectMonitor()
+            // One shared Web Intelligence Engine for every agent. The Jina key is optional: when it
+            // is absent the engine still reads pages directly and reports search as unconfigured.
+            com.jarves.mh.runtime.WebIntelligenceProvider.install(getApplication()) {
+                runCatching { vault.get("jina") }.getOrNull()
+            }
             viewModelScope.launch {
                 val remembered = runCatching {
                     getApplication<Application>()
@@ -2311,6 +2316,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val startedAt = System.currentTimeMillis()
         androidBuildStopRequested = false
+        // SIVE dedup: one Gradle build per (workspace, task, revision). Two agents asking for the
+        // same build of unchanged sources used to launch two full builds in parallel.
+        val dedupKey = com.jarves.mh.multiagent.engine.VerificationDeduplicator.key(
+            projectWorkspaceRoot(project),
+            task,
+            runCatching {
+                File(projectWorkspaceRoot(project), ".git/HEAD").takeIf { it.isFile }?.readText()?.trim()
+            }.getOrNull(),
+        )
+        if (!com.jarves.mh.multiagent.engine.VerificationDeduplicator.tryBegin(dedupKey)) {
+            _state.update {
+                it.copy(toastMessage = "มี build ของโค้ดชุดนี้กำลังรันอยู่แล้ว — ไม่เริ่มซ้ำ")
+            }
+            return
+        }
         _state.update {
             it.copy(
                 androidBuildRunning = true,
@@ -2525,6 +2545,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 finishAndroidBuildForegroundService(project, message, failed = !cancelled, cancelled = cancelled)
             }.also {
+                runCatching {
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    com.jarves.mh.multiagent.engine.VerificationMetricsStore.record("android:${project.id}") { m ->
+                        m.copy(totalDurationMs = m.totalDurationMs + elapsed, buildDurationMs = m.buildDurationMs + elapsed)
+                    }
+                }
+                com.jarves.mh.multiagent.engine.VerificationDeduplicator.finish(dedupKey)
                 androidBuildProcess = null
                 androidBuildStopRequested = false
                 RuntimeTaskController.stopAction = null
@@ -6120,6 +6147,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun sanitizeAttachmentName(name: String): String {
         val clean = name.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().trim('.').take(100)
         return clean.ifBlank { "attachment-${UUID.randomUUID().toString().take(8)}" }
+    }
+
+    /**
+     * Sends a very long message as a real `.md` attachment instead of a giant chat message.
+     * A multi-thousand-line message string is expensive to lay out, persist and re-parse on every
+     * recomposition, which is what made the app stop responding.
+     */
+    fun sendPromptAsFile(text: String) {
+        val project = state.value.activeProject ?: return
+        if (text.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val root = projectWorkspaceRoot(project).canonicalFile
+                val chatFolder = File(root, "attachments/${state.value.activeChatId ?: "chat"}")
+                    .apply { mkdirs() }
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                val file = File(chatFolder, "message-$stamp.md")
+                file.writeText(text)
+                file to root
+            }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { (file, root) ->
+                    val rel = runCatching { file.relativeTo(root).invariantSeparatorsPath }.getOrDefault(file.name)
+                    val lines = text.count { it == '\n' } + 1
+                    _state.update { current ->
+                        current.copy(
+                            pendingAttachments = current.pendingAttachments + ChatAttachment(
+                                displayName = file.name,
+                                relativePath = rel,
+                                mimeType = "text/markdown",
+                                sizeBytes = file.length(),
+                            ),
+                        )
+                    }
+                    sendPrompt(
+                        "ข้อความยาว $lines บรรทัด ถูกแนบมาเป็นไฟล์ `$rel` " +
+                            "ให้อ่านไฟล์นี้ก่อนตอบ แล้วทำตามเนื้อหาข้างใน",
+                    )
+                }.onFailure { error ->
+                    _state.update {
+                        it.copy(toastMessage = "บันทึกข้อความเป็นไฟล์ไม่สำเร็จ: ${error.message}")
+                    }
+                }
+            }
+        }
     }
 
     fun sendPrompt(prompt: String) {

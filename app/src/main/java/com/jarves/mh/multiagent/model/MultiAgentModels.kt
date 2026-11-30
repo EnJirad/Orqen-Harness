@@ -39,7 +39,7 @@ data class AgentRole(
     val title: String = type.defaultTitle,
     val systemInstructions: String,
     val responsibilities: List<String>,
-    val allowedTools: Set<String> = setOf("read_file", "write_file", "run_command"),
+    val allowedTools: Set<String> = setOf("read_file", "write_file", "run_command", "web_read_page", "web_search"),
     val allowedFilePatterns: List<String> = emptyList(),
 )
 

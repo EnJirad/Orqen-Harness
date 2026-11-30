@@ -84,7 +84,7 @@ data class StepExecutionOutput(
     val outputTokens: Long = 0L,
     val actualCostUsd: Double = 0.0,
     val error: ClassifiedError? = null,
-    val reviewApproved: Boolean = true,
+    val reviewApproved: Boolean = false,
     val reviewFeedback: String? = null,
     val verificationSpec: VerificationSpec? = null,
     val spawnedFollowUpSteps: List<TaskStepEntity> = emptyList(),
@@ -539,6 +539,7 @@ class PersistentTaskOrchestrator(
                     )
                 }
 
+                val stepStartedAtMs = System.currentTimeMillis()
                 val output = try {
                     stepAdapter.executeStep(
                         StepExecutionInput(
@@ -560,6 +561,23 @@ class PersistentTaskOrchestrator(
                     StepExecutionOutput(success = false, summary = "", error = classified)
                 } finally {
                     lockedFiles.forEach { fileLockManager.release(it, lockSlot) }
+                }
+
+                // SIVE Phase 4 analytics: measured durations only, no fabricated progress.
+                runCatching {
+                    val elapsed = System.currentTimeMillis() - stepStartedAtMs
+                    VerificationMetricsStore.record(taskId) { metrics ->
+                        metrics.copy(
+                            totalDurationMs = metrics.totalDurationMs + elapsed,
+                            reviewDurationMs = if (runningStep.requiresReview) {
+                                metrics.reviewDurationMs + elapsed
+                            } else {
+                                metrics.reviewDurationMs
+                            },
+                            timeouts = metrics.timeouts + if (output.error?.category == ExecutionErrorCategory.TIMEOUT) 1 else 0,
+                            retries = metrics.retries + if (runningStep.retryCount > 0) 1 else 0,
+                        )
+                    }
                 }
 
                 val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
@@ -867,6 +885,8 @@ class PersistentTaskOrchestrator(
     }
 
     companion object {
-        private const val MAX_REVIEW_REJECT_CYCLES = 6
+        // SPV repair rounds per verification cycle. Two is deliberate: a third automatic repair
+        // rarely converges and mostly burns API calls, so it escalates to the Supervisor instead.
+        private const val MAX_REVIEW_REJECT_CYCLES = 2
     }
 }

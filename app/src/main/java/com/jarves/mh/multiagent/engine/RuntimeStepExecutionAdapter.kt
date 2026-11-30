@@ -290,6 +290,13 @@ class RuntimeStepExecutionAdapter(
         val (reviewApproved, reviewFeedback) = parseReviewVerdict(
             requiresReview = input.step.requiresReview,
             outputText = finalOutputText,
+            evidenceReferences = buildList {
+                combinedTestEvidence.forEach { add("test:${it.command}") }
+                combinedBuildEvidence.forEach { add("build:${it.command}") }
+                combinedToolEvidence.forEach { ev ->
+                    add("tool:${ev.toolName}${ev.targetPath?.let { p -> ":$p" }.orEmpty()}")
+                }
+            },
         )
         val verificationSpec = buildVerificationSpec(
             input = input,
@@ -399,21 +406,22 @@ class RuntimeStepExecutionAdapter(
     private fun parseReviewVerdict(
         requiresReview: Boolean,
         outputText: String,
+        evidenceReferences: List<String> = emptyList(),
     ): Pair<Boolean, String?> {
         if (!requiresReview) return true to null
-        val rejectMatch = Regex("""(?:REVIEW_REJECTED|CHANGES_REQUESTED)\s*:?\s*(.*)""", RegexOption.IGNORE_CASE)
-            .find(outputText)
-        if (rejectMatch != null) {
-            val feedback = rejectMatch.groupValues[1].trim().ifBlank { outputText.take(400) }
-            return false to feedback
-        }
-        val approved = Regex("""\bREVIEW_APPROVED\b""", RegexOption.IGNORE_CASE).containsMatchIn(outputText)
-        return if (approved) {
-            true to null
-        } else {
-            // Never auto-approve a review step that did not explicitly emit REVIEW_APPROVED!
-            false to "Reviewer output did not include explicit approval (REVIEW_APPROVED)."
-        }
+        // Structured protocol: approval must be an explicit standalone verdict (or a typed
+        // `{"status":"APPROVED"}` block) that also passes the evidence gate. A timeout, an error,
+        // an empty answer or a mention of the phrase inside prose can never approve.
+        val parsed = ReviewProtocol.parse(outputText)
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = parsed,
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = null,
+            expectedCommitSha = null,
+            evidenceReferences = evidenceReferences,
+        )
+        return decision.approved to decision.reason
     }
 
     private fun buildVerificationSpec(
