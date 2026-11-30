@@ -107,7 +107,7 @@ internal fun androidGradleCommand(root: File, task: String, offline: Boolean = f
     val launcher = File(root, "gradlew").takeIf(File::isFile)?.let { "bash ./gradlew" } ?: "gradle"
     val resolvedTask = if (task == "assembleDebug") resolveDebugAssembleTask(root) else task
     val offlineFlag = if (offline) "--offline " else ""
-    return "$launcher -Dorg.gradle.jvmargs= --no-daemon --max-workers=2 $offlineFlag" +
+    return "$launcher -Dorg.gradle.jvmargs= --no-daemon --max-workers=2 --build-cache $offlineFlag" +
         "--init-script /root/.gradle/init.d/pocketdev-android.gradle " +
         "-Pandroid.aapt2FromMavenOverride=/root/android-sdk/build-tools/35.0.0/aapt2 " +
         // Gradle daemons can remain attached to deleted PRoot paths after an
@@ -127,12 +127,16 @@ internal fun androidGradleShellCommand(
     root: File,
     task: String,
     offline: Boolean = false,
-    timeoutMinutes: Int = if (offline) 8 else 15,
+    timeoutMinutes: Int = 0,
 ): String {
     val resolvedTask = if (task == "assembleDebug") resolveDebugAssembleTask(root) else task
     val offlineFlag = if (offline) "--offline " else ""
     val shimPrefix = "[ -x /root/.gradle/init.d/pocketdev-arm64-ndk-shim.sh ] && /root/.gradle/init.d/pocketdev-arm64-ndk-shim.sh; "
-    return "${shimPrefix}timeout ${timeoutMinutes}m gradle -Dorg.gradle.jvmargs= --no-daemon --max-workers=2 $offlineFlag" +
+    // Completion-driven: a progressing Gradle build must not be killed by a fixed wall-clock
+    // timer. Callers pass a positive timeoutMinutes only when they really want a ceiling;
+    // the default waits for Gradle to finish on its own.
+    val timeoutPrefix = if (timeoutMinutes > 0) "timeout ${timeoutMinutes}m " else ""
+    return "${shimPrefix}${timeoutPrefix}gradle -Dorg.gradle.jvmargs= --no-daemon --max-workers=2 --build-cache $offlineFlag" +
         "--init-script /root/.gradle/init.d/pocketdev-android.gradle " +
         "-Pandroid.aapt2FromMavenOverride=/root/android-sdk/build-tools/35.0.0/aapt2 " +
         "$resolvedTask --console=plain --stacktrace"

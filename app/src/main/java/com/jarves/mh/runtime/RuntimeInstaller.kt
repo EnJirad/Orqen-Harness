@@ -1415,6 +1415,10 @@ class RuntimeInstaller(private val context: Context) {
             "$GRADLE_JVMARGS_PROPERTY=-Xmx512m -XX:MaxMetaspaceSize=256m -Dfile.encoding=UTF-8",
             "$GRADLE_WORKERS_PROPERTY=2",
             "$GRADLE_PARALLEL_PROPERTY=false",
+            // Local build cache: unchanged tasks (resources, kapt, dependency resolution output)
+            // are reused across builds instead of being recomputed every time.
+            "org.gradle.caching=true",
+            "org.gradle.configureondemand=true",
             "$KOTLIN_EXECUTION_PROPERTY=in-process",
         )
         val updatedLines = existingLines.filterNot(::isManagedAndroidGradleProperty) + managedLines

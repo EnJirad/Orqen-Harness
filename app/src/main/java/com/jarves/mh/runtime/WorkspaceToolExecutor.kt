@@ -971,6 +971,7 @@ class WorkspaceToolExecutor(
             appendLine("""[TOOL_CALL name="<tool_name>" args={"key":"value"}]""")
             appendLine("Available tools:")
             appendLine("""- read_file: {"path":"relative/path","start_line":1,"end_line":200}""")
+            appendLine("Read small line ranges instead of whole large files, and emit ALL independent read/tool calls you need in ONE reply — they run together, so batching saves turns.")
             appendLine("""- list_dir: {"path":"","max_depth":3}""")
             appendLine("""- search_files: {"query":"searchTerm"}""")
             if (!readOnly) {
@@ -1147,6 +1148,8 @@ object AgenticToolLoop {
         var totalCompletionChars = 0
         var lastReply = ""
         var turns = 0
+        // Read results reused inside this step only; any mutation clears it.
+        val toolReadCache = HashMap<String, Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?>>()
 
         for (turn in 1..maxTurns.coerceIn(1, 20)) {
             turns = turn
@@ -1179,9 +1182,36 @@ object AgenticToolLoop {
 
             messages.add(AiMessage(role = "assistant", content = reply))
             val resultBlock = StringBuilder()
+            // Speed: a turn that only READS (the common "explore before editing" turn) runs its
+            // independent calls concurrently and reuses results already fetched earlier in this
+            // step. Only taken when no mutating tool is present, so ordering can never be wrong:
+            // a cached read can never be stale relative to a write in the same turn.
+            val readOnlyNames = setOf(
+                "read_file", "list_dir", "search_files",
+                "web_read_page", "web_get_page_metadata", "web_extract_links",
+            )
+            val allReadOnly = toolCalls.all { it.first.lowercase() in readOnlyNames }
+            val executed = LinkedHashMap<Pair<String, String>, Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?>>()
+            if (allReadOnly && toolCalls.size > 1) {
+                kotlinx.coroutines.coroutineScope {
+                    val pending = toolCalls.map { call ->
+                        call to kotlinx.coroutines.async {
+                            val cacheKey = "${call.first}|${call.second}"
+                            toolReadCache[cacheKey] ?: executor.executeTool(call.first, call.second, taskId, stepId)
+                                .also { toolReadCache[cacheKey] = it }
+                        }
+                    }
+                    pending.forEach { (call, deferred) -> executed[call] = deferred.await() }
+                }
+            } else {
+                for (call in toolCalls) {
+                    executed[call] = executor.executeTool(call.first, call.second, taskId, stepId)
+                    // Any mutation invalidates reads cached earlier in this step.
+                    if (call.first.lowercase() !in readOnlyNames) toolReadCache.clear()
+                }
+            }
             for ((toolName, argsJson) in toolCalls) {
-                onProgress("TOOL_STARTED:$toolName:${argsJson.take(80)}")
-                val (toolEv, testEv, buildEv) = executor.executeTool(toolName, argsJson, taskId, stepId)
+                val (toolEv, testEv, buildEv) = executed.getValue(toolName to argsJson)
                 onProgress("TOOL_COMPLETED:$toolName")
                 allToolEvidence.add(toolEv)
                 allModified.addAll(toolEv.modifiedFiles)
