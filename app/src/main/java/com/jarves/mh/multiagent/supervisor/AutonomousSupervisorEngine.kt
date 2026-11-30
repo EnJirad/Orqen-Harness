@@ -773,9 +773,17 @@ class AutonomousSupervisorEngine(
                     val selected = mutableListOf<TaskStepEntity>()
                     for (s in runnableSteps) {
                         if (selected.size >= adaptiveLimit) break
-                        if (s.requiresReview) continue
                         if (taskStore.findIdempotency(s.idempotencyKey) != null) continue
                         if (s.assignedAgentId in seenAgents) continue
+                        // Review steps are allowed into the batch: they only read, their dependency
+                        // on the completed code step is already enforced by runnableSteps, and
+                        // letting a reviewer work while another agent keeps coding removes the
+                        // serial idle gap at the end of every coding round.
+                        if (s.requiresReview) {
+                            selected.add(s)
+                            seenAgents.add(s.assignedAgentId)
+                            continue
+                        }
                         // Two steps that write the same file would serialize on the file lock anyway,
                         // so putting both in one batch only wastes a parallel slot. Skip the overlap
                         // and give the slot to a genuinely independent step.
