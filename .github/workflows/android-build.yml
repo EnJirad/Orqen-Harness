@@ -42,6 +42,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Verify the pinned debug key exists
+        run: |
+          if [ ! -f ci/debug.keystore ]; then
+            echo "::error::ci/debug.keystore is missing. Every build would get a new signature and require an uninstall."
+            exit 1
+          fi
+          ls -l ci/debug.keystore
+
       - name: Install Android toolchain
         run: |
           set -euo pipefail

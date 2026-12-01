@@ -41,6 +41,8 @@ captures/
 # Keystore files (signing keys)
 *.jks
 *.keystore
+# The pinned CI debug key must be committed so every build signs with the same key.
+!ci/debug.keystore
 
 # External native build folder
 .externalNativeBuild
