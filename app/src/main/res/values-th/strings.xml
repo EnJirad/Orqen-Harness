@@ -20,7 +20,7 @@
     <string name="action_save">บันทึก</string>
     <string name="action_delete">ลบ</string>
     <string name="action_remove">นำออก</string>
-    <string name="action_add">เพิ่ม</string>
+    <string name="action_add">ติดตั้ง</string>
     <string name="action_edit">แก้ไข</string>
     <string name="action_close">ปิด</string>
     <string name="action_back">กลับ</string>

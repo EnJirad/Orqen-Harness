@@ -147,11 +147,31 @@ class RuntimeInstaller(private val context: Context) {
         if (isFile && runCatching { readText() }.getOrNull() == expected) delete()
     }
 
+
+    /**
+     * A download interrupted by a network drop leaves a `.part` file. Resuming from that file
+     * produces "actual 0x… != expected 0x00001f8b" (gzip magic) on every retry, because the partial
+     * file is not a valid archive. Anything older than 30 minutes is discarded so the next attempt
+     * starts from a clean, verifiable transfer instead of looping on a corrupt fragment.
+     */
+    private fun cleanupCorruptPartialDownloads() {
+        runCatching {
+            val now = System.currentTimeMillis()
+            downloads.listFiles()?.forEach { file ->
+                val stale = now - file.lastModified() > 30 * 60 * 1000L
+                if (file.name.endsWith(".part") && stale) file.delete()
+                // Zero-length leftovers can never be resumed and only confuse the magic check.
+                if (file.isFile && file.length() == 0L) file.delete()
+            }
+        }
+    }
+
     suspend fun ensureInstalled(
         selectedStacks: Set<DevStack> = emptySet(),
         agent: com.jarves.mh.model.AgentKind = com.jarves.mh.model.AgentKind.CLAUDE_CODE,
         onProgress: suspend (RuntimeInstallProgress) -> Unit,
     ): InstalledRuntime {
+        cleanupCorruptPartialDownloads()
         require(
             supportsArm64Runtime(
                 android.os.Build.SUPPORTED_ABIS,
