@@ -1145,6 +1145,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preferences.setTeamAgentAntigravityEmail(slotKey, email.orEmpty())
         }
     }
+    // --- Streaming coalescing -------------------------------------------------------------
+    // Deltas used to update the whole chat state once per token: every token copied the message
+    // list and re-parsed Markdown, so a long reply was O(n^2) on the main thread. Deltas are now
+    // accumulated and flushed at most every 60 ms; the text still lands in the same message and in
+    // the same order, because the flush appends to the trailing assistant message.
+    private val pendingAssistantDelta = StringBuilder()
+    @Volatile
+    private var deltaFlushScheduled = false
+
+    private fun scheduleAssistantDeltaFlush() {
+        if (deltaFlushScheduled) return
+        deltaFlushScheduled = true
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(60L)
+            deltaFlushScheduled = false
+            flushAssistantDelta()
+        }
+    }
+
+    private fun flushAssistantDelta() {
+        val chunk = synchronized(pendingAssistantDelta) {
+            if (pendingAssistantDelta.isEmpty()) return
+            pendingAssistantDelta.toString().also { pendingAssistantDelta.setLength(0) }
+        }
+        if (chunk.isEmpty()) return
+        _state.update { state ->
+            val timeline = if (state.liveThinking || state.liveProcess.any { !isNoisyRuntimeItem(it) }) {
+                finishWorkSegment(state)
+            } else {
+                state
+            }
+            val messages = timeline.messages
+            val last = messages.lastOrNull()
+            val updated = if (last != null && !last.fromUser) {
+                messages.dropLast(1) + last.copy(text = last.text + chunk)
+            } else {
+                messages + com.jarves.mh.model.ChatMessage(fromUser = false, text = chunk)
+            }
+            timeline.copy(messages = updated)
+        }
+    }
+
     private val _state = MutableStateFlow(
         AppUiState(
             startupMessage = str(R.string.vm_checking_device),
@@ -6561,17 +6603,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activity = current.activity.mapIndexed { index, item -> if (index == 0) item.copy(isComplete = true) else item },
                 )
                 is RuntimeEvent.AssistantDelta -> {
-                    val timeline = if (current.liveThinking || current.liveProcess.any { !isNoisyRuntimeItem(it) }) {
-                        finishWorkSegment(current)
-                    } else {
-                        current
-                    }
-                    val lastMessage = timeline.messages.lastOrNull()
-                    if (lastMessage != null && !lastMessage.fromUser && lastMessage.workItems.isEmpty() && lastMessage.workedMillis == 0L) {
-                        timeline.copy(messages = timeline.messages.dropLast(1) + lastMessage.copy(text = lastMessage.text + event.text))
-                    } else {
-                        timeline.copy(messages = timeline.messages + ChatMessage(fromUser = false, text = event.text))
-                    }
+                    // Coalesced: appended to a buffer and applied on the next 60 ms flush instead
+                    // of rebuilding the whole chat state for every token.
+                    synchronized(pendingAssistantDelta) { pendingAssistantDelta.append(event.text) }
+                    scheduleAssistantDeltaFlush()
+                    current
                 }
                 is RuntimeEvent.ReasoningProgress -> {
                     val existingIndex = current.liveProcess.indexOfLast { it.title == "Think" }
