@@ -21,6 +21,14 @@
     <string name="action_delete">ลบ</string>
     <string name="action_remove">นำออก</string>
     <string name="action_add">ติดตั้ง</string>
+    <string name="action_install">ติดตั้ง</string>
+    <string name="action_continue_install">ติดตั้งต่อ</string>
+    <string name="action_install_all">ติดตั้งทั้งหมดที่ยังขาด</string>
+    <string name="tools_queued">อยู่ในคิว</string>
+    <string name="vm_stack_queued">ต่อคิวแล้ว: %1$s จะเริ่มต่อเมื่อตัวที่กำลังติดตั้งเสร็จ</string>
+    <string name="vm_stack_already_installed">ติดตั้ง %1$s ไว้แล้ว</string>
+    <string name="vm_all_stacks_installed">ติดตั้งเครื่องมือครบทุกตัวแล้ว</string>
+    <string name="vm_stack_resume_after_network">เน็ตกลับมาแล้ว · กด “ติดตั้งต่อ” เพื่อทำ %1$s ให้เสร็จ</string>
     <string name="action_edit">แก้ไข</string>
     <string name="action_close">ปิด</string>
     <string name="action_back">กลับ</string>

@@ -307,6 +307,31 @@ object DevStackInstallController {
     }
 }
 
+/**
+ * Remembers which toolchains were left half-installed (network drop, app killed, failed download),
+ * so the Tools screen offers "Continue install" instead of a fresh "Install" and the queue picks the
+ * work back up. Cleared as soon as that stack is finally installed.
+ */
+object DevStackResumeState {
+    private const val PREFS = "devstack-resume"
+    private const val KEY = "interrupted"
+
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun interrupted(context: Context): Set<DevStack> = prefs(context)
+        .getStringSet(KEY, emptySet())
+        .orEmpty()
+        .mapNotNull { name -> runCatching { DevStack.valueOf(name) }.getOrNull() }
+        .toSet()
+
+    fun setInterrupted(context: Context, stack: DevStack, interrupted: Boolean) {
+        val current = interrupted(context).toMutableSet()
+        val changed = if (interrupted) current.add(stack) else current.remove(stack)
+        if (!changed) return
+        prefs(context).edit().putStringSet(KEY, current.map { it.name }.toSet()).apply()
+    }
+}
+
 class RuntimeSetupService : Service() {
     private val serviceJob = SupervisorJob()
     private val scope = CoroutineScope(serviceJob + Dispatchers.IO)

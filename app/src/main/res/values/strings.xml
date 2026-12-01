@@ -20,6 +20,14 @@
     <string name="action_delete">Delete</string>
     <string name="action_remove">Remove</string>
     <string name="action_add">Install</string>
+    <string name="action_install">Install</string>
+    <string name="action_continue_install">Continue install</string>
+    <string name="action_install_all">Install all missing tools</string>
+    <string name="tools_queued">Queued</string>
+    <string name="vm_stack_queued">Queued: %1$s starts when the current install finishes</string>
+    <string name="vm_stack_already_installed">%1$s is already installed</string>
+    <string name="vm_all_stacks_installed">Every tool is already installed</string>
+    <string name="vm_stack_resume_after_network">Network is back · tap Continue install to finish %1$s</string>
     <string name="action_edit">Edit</string>
     <string name="action_close">Close</string>
     <string name="action_back">Back</string>

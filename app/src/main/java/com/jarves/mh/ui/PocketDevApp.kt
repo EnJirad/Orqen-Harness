@@ -3203,6 +3203,7 @@ private fun RootScreenHost(
                             onActivateApiKey = viewModel::activateApiKey,
                             onRemoveApiKey = viewModel::removeApiKey,
                             onInstallDevStack = viewModel::installDevStack,
+                            onInstallAllDevStacks = viewModel::installAllDevStacks,
                             onRemoveDevStack = viewModel::removeDevStack,
                             onSetAutoInstallMissingTools = viewModel::setAutoInstallMissingTools,
                             onSetKeepAliveInBackground = viewModel::setKeepAliveInBackground,

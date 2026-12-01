@@ -134,6 +134,7 @@ fun SettingsScreen(
     onActivateApiKey: (ProviderKind, String) -> List<ApiKeyInfo>,
     onRemoveApiKey: (ProviderKind, String) -> List<ApiKeyInfo>,
     onInstallDevStack: (DevStack) -> Unit = {},
+    onInstallAllDevStacks: () -> Unit = {},
     onRemoveDevStack: (DevStack) -> Unit = {},
     onSetAutoInstallMissingTools: (Boolean) -> Unit = {},
     onSetKeepAliveInBackground: (Boolean) -> Unit = {},
@@ -555,6 +556,15 @@ fun SettingsScreen(
                         }
                     }
                     Spacer(Modifier.height(8.dp))
+                    // Picks can be queued: the installer runs one toolchain at a time and starts the
+                    // next queued stack automatically, so the Owner can pick several at once.
+                    if (state.installedDevStacks.count { it != DevStack.WEB } < DevStack.entries.count { it != DevStack.WEB }) {
+                        OutlinedButton(
+                            onClick = { onInstallAllDevStacks() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(stringResource(R.string.action_install_all)) }
+                        Spacer(Modifier.height(6.dp))
+                    }
                     DevStack.entries.forEachIndexed { index, stack ->
                         val installed = stack in state.installedDevStacks
                         val installing = state.devStackInstalling == stack
@@ -572,7 +582,26 @@ fun SettingsScreen(
                                     onClick = { stackPendingRemoval = stack },
                                     enabled = state.devStackInstalling == null,
                                 ) { Text(stringResource(R.string.action_remove), color = MaterialTheme.colorScheme.error) }
-                                else -> OutlinedButton(onClick = { onInstallDevStack(stack) }, enabled = state.devStackInstalling == null) { Text(stringResource(R.string.action_add)) }
+                                else -> {
+                                    val queued = stack in state.devStackQueue
+                                    val resumable = stack in state.interruptedDevStacks
+                                    if (queued) {
+                                        Text(
+                                            stringResource(R.string.tools_queued),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = PocketOrange,
+                                        )
+                                    } else {
+                                        OutlinedButton(onClick = { onInstallDevStack(stack) }) {
+                                            Text(
+                                                stringResource(
+                                                    if (resumable) R.string.action_continue_install else R.string.action_install,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (installing) {

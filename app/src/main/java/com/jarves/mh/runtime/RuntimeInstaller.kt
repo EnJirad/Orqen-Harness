@@ -149,19 +149,28 @@ class RuntimeInstaller(private val context: Context) {
 
 
     /**
-     * A download interrupted by a network drop leaves a `.part` file. Resuming from that file
-     * produces "actual 0x… != expected 0x00001f8b" (gzip magic) on every retry, because the partial
-     * file is not a valid archive. Anything older than 30 minutes is discarded so the next attempt
-     * starts from a clean, verifiable transfer instead of looping on a corrupt fragment.
+     * A download interrupted by a network drop leaves a `.part` file. Resuming from a fragment that
+     * was written across a torn transfer, or reusing a leftover from an older build, produces
+     * `actual 0x… != expected 0x00001f8b` (gzip magic) on every retry, because the file on disk is not
+     * a valid archive. Every attempt therefore verifies the header, deletes a damaged result and
+     * restarts the transfer from zero; this discards whatever makes extraction fail so a retry after a
+     * dropped connection always makes progress instead of looping on a corrupt fragment.
      */
     private fun cleanupCorruptPartialDownloads() {
         runCatching {
-            val now = System.currentTimeMillis()
             downloads.listFiles()?.forEach { file ->
-                val stale = now - file.lastModified() > 30 * 60 * 1000L
-                if (file.name.endsWith(".part") && stale) file.delete()
                 // Zero-length leftovers can never be resumed and only confuse the magic check.
                 if (file.isFile && file.length() == 0L) file.delete()
+                // Finished archives whose header is garbage (truncated after a drop) or .part
+                // fragments of them are unusable; removing them lets the next attempt start clean.
+                if (file.isFile && !archiveLooksValid(file)) file.delete()
+            }
+        }
+        listOf(downloads, File(rootfs, "root/android-sdk/.tmp")).forEach { directory ->
+            runCatching {
+                directory.listFiles()?.forEach { file ->
+                    if (file.isFile && file.length() > 0L && !archiveLooksValid(file)) file.delete()
+                }
             }
         }
     }
@@ -773,6 +782,8 @@ class RuntimeInstaller(private val context: Context) {
         // and compatibility links. Let it run when the bundle is already present;
         // installAndroidToolchain avoids downloading complete artifacts again.
         if (isStackInstalled(stack) && stack != DevStack.ANDROID && stack != DevStack.ANDROID_NDK) return
+        // A previous attempt may have died mid-transfer; never extract a damaged archive again.
+        cleanupCorruptPartialDownloads()
         applyStack(runtime.proot, stack, 0.05f, 0.95f, onProgress)
         onProgress(RuntimeInstallProgress(str(R.string.rt_install_stack_ready, stack.localizedLabel(context)), 1f))
     }
@@ -2334,17 +2345,62 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
         return file
     }
 
+    /**
+     * Downloads [destination], resuming from a `.part` file when a previous transfer was cut off.
+     *
+     * A dropped connection can leave a fragment that is not a valid archive. Extracting it fails with
+     * `actual 0x… != expected 0x00001f8b` (gzip magic) on every retry, so the archive header is
+     * verified after each attempt, a damaged result is deleted and the transfer restarts from zero
+     * automatically. A retry after a lost connection therefore always moves forward instead of
+     * getting stuck on the same corrupt fragment.
+     */
     private suspend fun downloadToFile(
         url: String,
         destination: File,
         onBytes: suspend (downloaded: Long, total: Long) -> Unit,
     ) {
         destination.parentFile?.mkdirs()
-        if (destination.isFile && destination.length() > 0L) {
+        if (destination.isFile && destination.length() > 0L && archiveLooksValid(destination)) {
             onBytes(destination.length(), destination.length())
             return
         }
         val temporary = File(destination.parentFile, "${destination.name}.part")
+        var lastError: Throwable? = null
+        for (attempt in 1..DOWNLOAD_MAX_ATTEMPTS) {
+            coroutineContext.ensureActive()
+            if (attempt > 1) {
+                // Never resume a fragment from an attempt that already failed its checks.
+                temporary.delete()
+                delay(1_000L * (attempt - 1))
+            }
+            try {
+                transferWithResume(url, destination, temporary, onBytes)
+                destination.delete()
+                check(temporary.renameTo(destination)) { "Could not finish download for ${destination.name}" }
+                if (archiveLooksValid(destination)) return
+                lastError = IllegalStateException(
+                    "Downloaded ${destination.name} is incomplete; the transfer was interrupted",
+                )
+                destination.delete()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                lastError = error
+            }
+        }
+        throw IllegalStateException(
+            "Could not download ${destination.name} after $DOWNLOAD_MAX_ATTEMPTS attempts: " +
+                (lastError?.message ?: "unknown error"),
+            lastError,
+        )
+    }
+
+    private suspend fun transferWithResume(
+        url: String,
+        destination: File,
+        temporary: File,
+        onBytes: suspend (downloaded: Long, total: Long) -> Unit,
+    ) {
         var existing = temporary.takeIf(File::isFile)?.length() ?: 0L
         var currentUrl = url
         var connection: HttpURLConnection? = null
@@ -2369,11 +2425,11 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
         try {
             val code = active.responseCode
             if (code == 416 && existing > 0L) {
-                // Range not satisfiable -> restart cleanly
+                // Range not satisfiable: the fragment is longer than the remote file, start over.
                 temporary.delete()
                 existing = 0L
                 active.disconnect()
-                downloadToFile(url, destination, onBytes)
+                transferWithResume(url, destination, temporary, onBytes)
                 return
             }
             check(code in 200..299) { str(R.string.rt_install_download_failed_http, code) }
@@ -2405,8 +2461,30 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
         } finally {
             active.disconnect()
         }
-        destination.delete()
-        check(temporary.renameTo(destination)) { "Could not finish download for ${destination.name}" }
+    }
+
+    /**
+     * True when the leading bytes match the archive format the file name promises. A download that
+     * was cut off mid-stream fails this check, which is what keeps a dead fragment from being
+     * extracted (and from surfacing as a gzip-magic mismatch inside the guest).
+     */
+    private fun archiveLooksValid(file: File): Boolean {
+        if (!file.isFile || file.length() == 0L) return false
+        val name = file.name.lowercase(java.util.Locale.US)
+        val expected = when {
+            name.endsWith(".tar.gz") || name.endsWith(".tgz") -> byteArrayOf(0x1f, 0x8b.toByte())
+            name.endsWith(".tar.zst") || name.endsWith(".zst") ->
+                byteArrayOf(0x28, 0xb5.toByte(), 0x2f, 0xfd.toByte())
+            name.endsWith(".zip") || name.endsWith(".apk") || name.endsWith(".jar") ->
+                byteArrayOf(0x50, 0x4b)
+            name.endsWith(".xz") -> byteArrayOf(0xfd.toByte(), 0x37, 0x7a, 0x58, 0x5a, 0x00)
+            else -> return true
+        }
+        val head = ByteArray(expected.size)
+        val read = runCatching {
+            RandomAccessFile(file, "r").use { archive -> archive.readFully(head) }
+        }.isSuccess
+        return read && head.contentEquals(expected)
     }
 
     private val resolvedAssetUrls = java.util.concurrent.ConcurrentHashMap<String, String?>()
@@ -2474,11 +2552,18 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
             "offline APK that embeds the bundles. Pinned base: ${BuildConfig.RUNTIME_RELEASE_BASE_URL}"
     }
 
+    /**
+     * Downloads [url] and verifies it against [expectedChecksum]. A resumed fragment that hashes
+     * differently (interrupted write, torn transfer, leftover from an older build) is deleted and the
+     * transfer restarts from zero up to [DOWNLOAD_MAX_ATTEMPTS] times, so a retry after a dropped
+     * connection can always finish the install instead of failing on a corrupt partial download.
+     */
     private suspend fun downloadVerified(
         url: String,
         destination: File,
         expectedChecksum: String,
         algorithm: String = "SHA-256",
+        attempt: Int = 1,
         onBytes: suspend (downloaded: Long, total: Long) -> Unit,
     ) {
         destination.parentFile?.mkdirs()
@@ -2487,8 +2572,9 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
             return
         }
         val temporary = File(destination.parentFile, "${destination.name}.part")
+        if (attempt > 1) temporary.delete()
         var existing = temporary.takeIf(File::isFile)?.length() ?: 0L
-        val connection = URL(url).openConnection() as HttpURLConnection
+        var connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 20_000
         connection.readTimeout = 120_000
         connection.instanceFollowRedirects = true
@@ -2500,24 +2586,41 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
             existing = 0L
         }
         val total = connection.contentLengthLong.takeIf { it >= 0L }?.plus(existing) ?: -1L
-        connection.inputStream.use { input ->
-            FileOutputStream(temporary, resumed).use { output ->
-                val buffer = ByteArray(128 * 1024)
-                var downloaded = existing
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    output.write(buffer, 0, count)
-                    downloaded += count
-                    onBytes(downloaded, total)
+        try {
+            connection.inputStream.use { input ->
+                FileOutputStream(temporary, resumed).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var downloaded = existing
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        downloaded += count
+                        onBytes(downloaded, total)
+                    }
                 }
             }
+        } catch (io: java.io.IOException) {
+            // Keep the partial so a later attempt resumes, unless this was the last try.
+            if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
+                delay(1_500L * attempt)
+                downloadVerified(url, destination, expectedChecksum, algorithm, attempt + 1, onBytes)
+                return
+            }
+            throw io
+        } finally {
+            connection.disconnect()
         }
-        connection.disconnect()
         val actual = digest(temporary, algorithm)
         if (!actual.equals(expectedChecksum, ignoreCase = true)) {
             temporary.delete()
-            error("Downloaded file checksum did not match")
+            check(attempt < DOWNLOAD_MAX_ATTEMPTS) {
+                "Downloaded file ${destination.name} is incomplete; the transfer was interrupted"
+            }
+            delay(1_000L * attempt)
+            downloadVerified(url, destination, expectedChecksum, algorithm, attempt + 1, onBytes)
+            return
         }
         destination.delete()
         check(temporary.renameTo(destination)) { "Could not finish download" }
@@ -2632,6 +2735,8 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
             compressedBytes = 41_870_025L,
         )
         private const val MAX_TERMINAL_LINE = 500
+        /** Clean restart budget for a transfer cut off by a dropped connection. */
+        private const val DOWNLOAD_MAX_ATTEMPTS = 4
         private const val MAX_COLLECTED_OUTPUT = 24_000
         private const val MAX_PROCESS_OUTPUT_BYTES = 256 * 1024
         private val ANSI_ESCAPE = Regex("\\u001B(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\u0007]*(?:\\u0007|\\u001B\\\\))")

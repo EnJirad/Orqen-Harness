@@ -72,6 +72,7 @@ import com.jarves.mh.runtime.RuntimeInstallProgress
 import com.jarves.mh.runtime.RuntimeInstaller
 import com.jarves.mh.runtime.RuntimeSetupController
 import com.jarves.mh.runtime.DevStackInstallController
+import com.jarves.mh.runtime.DevStackResumeState
 import com.jarves.mh.runtime.RuntimeSetupService
 import com.jarves.mh.runtime.ToolInstallPermissionReceiver
 import com.jarves.mh.runtime.RuntimeSetupSnapshot
@@ -415,6 +416,10 @@ data class AppUiState(
     val devStackProgress: Float = 0f,
     val devStackBytes: Pair<Long, Long>? = null,
     val devStackBytesPerSecond: Long? = null,
+    /** Stacks whose last install was interrupted; the Tools screen offers "Continue install". */
+    val interruptedDevStacks: Set<DevStack> = emptySet(),
+    /** Stacks waiting for the background installer, in the order they will run. */
+    val devStackQueue: List<DevStack> = emptyList(),
     val autoInstallMissingTools: Boolean = false,
     val keepAliveInBackground: Boolean = true,
     /** Build Android APKs on GitHub Actions instead of on this phone. */
@@ -1233,6 +1238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { DevStack.valueOf(name) }.getOrNull()
             }.toSet() + DevStack.WEB,
             autoInstallMissingTools = preferences.autoInstallMissingTools,
+            interruptedDevStacks = com.jarves.mh.runtime.DevStackResumeState.interrupted(getApplication<Application>()),
             keepAliveInBackground = preferences.keepAliveInBackground,
             buildApkOnGitHub = preferences.buildApkOnGitHub,
             // Only people updating from an earlier version get the dialog; a new install has nothing "new".
@@ -1256,11 +1262,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch { initMultiAgentTeam() }
+        startNetworkRecoveryMonitor()
         viewModelScope.launch {
             var lastCompletedCounter = DevStackInstallController.snapshot.value.completedCounter
+            var lastActiveStack: DevStack? = null
             DevStackInstallController.snapshot.collect { snap ->
+                if (snap.activeStack != null) lastActiveStack = snap.activeStack
                 val justFinished = snap.completedCounter != lastCompletedCounter
                 if (justFinished) lastCompletedCounter = snap.completedCounter
+                val finishedStack = if (justFinished) lastActiveStack.also { lastActiveStack = null } else null
                 val refreshedStacks = if (justFinished) {
                     runCatching { withContext(Dispatchers.IO) { installer.installedStacks() } }.getOrNull()
                 } else null
@@ -1275,16 +1285,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else null,
                         devStackBytesPerSecond = snap.bytesPerSecond,
                         installedDevStacks = refreshedStacks ?: current.installedDevStacks,
+                        interruptedDevStacks = when {
+                            finishedStack == null -> current.interruptedDevStacks
+                            snap.lastOutcomeSuccess == true -> current.interruptedDevStacks - finishedStack
+                            else -> current.interruptedDevStacks + finishedStack
+                        },
+                        devStackQueue = devStackInstallQueue.toList(),
                         toastMessage = if (justFinished && !snap.lastOutcomeMessage.isNullOrBlank()) {
                             snap.lastOutcomeMessage
                         } else current.toastMessage,
                         androidHealthRunning = if (justFinished && pendingAndroidHealthRefreshAfterStack) false else current.androidHealthRunning,
                     )
                 }
+                if (finishedStack != null) {
+                    runCatching {
+                        com.jarves.mh.runtime.DevStackResumeState.setInterrupted(
+                            getApplication<Application>(),
+                            finishedStack,
+                            snap.lastOutcomeSuccess != true,
+                        )
+                    }
+                }
                 if (justFinished && pendingAndroidHealthRefreshAfterStack) {
                     pendingAndroidHealthRefreshAfterStack = false
                     refreshAndroidHealth()
                 }
+                // One installer runs at a time; start the next queued stack as soon as this one ends.
+                if (justFinished && snap.activeStack == null) drainDevStackQueue()
             }
         }
         viewModelScope.launch {
@@ -3874,6 +3901,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pendingAndroidHealthRefreshAfterStack: Boolean = false
 
+    /* ----------------------------------------------------------------- network recovery --- */
+
+    private var networkMonitorRegistered = false
+    private var networkMonitorCallback: ConnectivityManager.NetworkCallback? = null
+
+    /**
+     * Watches connectivity so the AI Team continues by itself once a dropped connection returns,
+     * instead of staying paused until the Owner presses Resume. Tool installs stay manual (they can
+     * be hundreds of megabytes); the Tools screen offers "Continue install" for those.
+     */
+    private fun startNetworkRecoveryMonitor() {
+        if (networkMonitorRegistered) return
+        val manager = runCatching {
+            getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        }.getOrNull() ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                resumeAfterNetworkReturned()
+            }
+        }
+        val registered = runCatching {
+            manager.registerNetworkCallback(
+                android.net.NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                callback,
+            )
+        }.isSuccess
+        if (registered) {
+            networkMonitorCallback = callback
+            networkMonitorRegistered = true
+        }
+    }
+
+    /** Network came back: pick the AI Team back up where the drop stopped it. */
+    private fun resumeAfterNetworkReturned() {
+        viewModelScope.launch {
+            // Let DNS, Wi-Fi re-association and captive portals settle before retrying.
+            delay(2_500L)
+            val state = _state.value
+            val interrupted = state.interruptedDevStacks - state.installedDevStacks
+            if (interrupted.isNotEmpty() && state.devStackInstalling == null) {
+                val label = interrupted.first().localizedLabel(getApplication())
+                _state.update { it.copy(toastMessage = str(R.string.vm_stack_resume_after_network, label)) }
+            }
+            if (!state.teamIsRunning && state.teamIsPaused && !state.isRunning) {
+                runCatching { resumeTeamWork() }
+            }
+        }
+    }
+
+
     fun setAutoInstallMissingTools(enabled: Boolean) {
         preferences.autoInstallMissingTools = enabled
         _state.update { it.copy(autoInstallMissingTools = enabled) }
@@ -3909,10 +3988,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Stacks waiting for the single background install worker, in the order they will run. */
+    private val devStackInstallQueue = ArrayDeque<DevStack>()
+    private var queuedAndroidHealthRefresh = false
+
     /** Installs one development stack on demand in a background Foreground Service (survives leaving the app). */
     fun installDevStack(stack: DevStack, refreshAndroidHealthAfter: Boolean = false) {
-        if (_state.value.devStackInstalling != null || DevStackInstallController.snapshot.value.activeStack != null) return
+        if (stack == DevStack.WEB) return
+        val current = _state.value
+        if (stack in current.installedDevStacks) {
+            _state.update {
+                it.copy(toastMessage = str(R.string.vm_stack_already_installed, stack.localizedLabel(getApplication())))
+            }
+            return
+        }
+        val busy = current.devStackInstalling != null || DevStackInstallController.snapshot.value.activeStack != null
+        if (busy || devStackInstallQueue.isNotEmpty()) {
+            // The installer handles one toolchain at a time; extra picks wait in the queue and start
+            // automatically, one after another, as soon as the current stack finishes.
+            if (devStackInstallQueue.contains(stack) || stack == current.devStackInstalling) return
+            devStackInstallQueue.addLast(stack)
+            if (refreshAndroidHealthAfter) queuedAndroidHealthRefresh = true
+            _state.update {
+                it.copy(
+                    devStackQueue = devStackInstallQueue.toList(),
+                    toastMessage = str(R.string.vm_stack_queued, stack.localizedLabel(getApplication())),
+                )
+            }
+            return
+        }
+        startDevStackInstall(stack, refreshAndroidHealthAfter)
+    }
+
+    /** Queues every toolchain that is not installed yet; they run one after another. */
+    fun installAllDevStacks() {
+        val missing = DevStack.entries.filter { it != DevStack.WEB && it !in _state.value.installedDevStacks }
+        if (missing.isEmpty()) {
+            _state.update { it.copy(toastMessage = str(R.string.vm_all_stacks_installed)) }
+            return
+        }
+        missing.forEach { installDevStack(it) }
+    }
+
+    private fun startDevStackInstall(stack: DevStack, refreshAndroidHealthAfter: Boolean) {
         pendingAndroidHealthRefreshAfterStack = refreshAndroidHealthAfter
+        // Marked before the work starts, so a killed app or a dropped connection still offers
+        // "Continue install" the next time this stack is opened.
+        runCatching { DevStackResumeState.setInterrupted(getApplication<Application>(), stack, true) }
         _state.update {
             it.copy(
                 devStackInstalling = stack,
@@ -3921,9 +4043,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 devStackProgress = 0.01f,
                 devStackBytes = null,
                 devStackBytesPerSecond = null,
+                interruptedDevStacks = it.interruptedDevStacks + stack,
             )
         }
         RuntimeSetupService.startInstallStack(getApplication(), stack)
+    }
+
+    /** Starts the next queued stack, skipping anything that finished in the meantime. */
+    private fun drainDevStackQueue() {
+        while (true) {
+            val next = devStackInstallQueue.removeFirstOrNull() ?: break
+            if (next == DevStack.WEB || next in _state.value.installedDevStacks) continue
+            val refresh = queuedAndroidHealthRefresh
+            queuedAndroidHealthRefresh = false
+            startDevStackInstall(next, refresh)
+            return
+        }
+        queuedAndroidHealthRefresh = false
+        _state.update { it.copy(devStackQueue = emptyList()) }
     }
 
     /** Removes an optional toolchain in a background Foreground Service after the Settings confirmation dialog. */
@@ -9770,6 +9907,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         userMessage: String,
         relayContextFromAgent: String?,
         onReplyPosted: ((String) -> Unit)?,
+        continuationAttempt: Int = 0,
+        continuationHint: String? = null,
     ) {
         val ownerName = effectiveOwnerName()
         val isBusyWorker = responder.isWorking && _state.value.teamIsRunning
@@ -9835,6 +9974,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("Current workspace files:")
                     appendLine(workspaceFileListingSummary(workspaceDir))
                     appendLine()
+                    if (!continuationHint.isNullOrBlank()) {
+                        appendLine("YOUR PREVIOUS MESSAGE (${continuationAttempt}) WAS INCOMPLETE:")
+                        appendLine("\"${continuationHint.take(500)}\"")
+                        appendLine("You only promised to check and then stopped, so $ownerName still has no answer.")
+                        appendLine("Now deliver the ACTUAL answer from what you already inspected: what is happening, why it is happening, and what you will do next. Do NOT promise to go check again.")
+                        appendLine()
+                    }
                     appendLine("$ownerName said: \"$userMessage\"")
                     appendLine("Reply naturally in the same language as $ownerName, addressing them as $ownerName, clearly helping refine their idea or answering their question concisely.")
                 }
@@ -9925,6 +10071,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     suggestedTaskPrompt = null,
                 )
                 onReplyPosted?.invoke(finalReply)
+                // The model sometimes stops right after "let me check", leaving the Owner without an
+                // answer. Keep the turn alive on its own (typing indicator stays up) instead of
+                // waiting for the Owner to ask again.
+                if (continuationAttempt < MAX_CHAT_CONTINUATIONS && promisesOnly(finalReply)) {
+                    viewModelScope.launch {
+                        delay(700L)
+                        launchConcurrentAgentChatTurn(
+                            project = project,
+                            responder = responder,
+                            enabledAgents = enabledAgents,
+                            userMessage = userMessage,
+                            relayContextFromAgent = relayContextFromAgent,
+                            onReplyPosted = onReplyPosted,
+                            continuationAttempt = continuationAttempt + 1,
+                            continuationHint = finalReply,
+                        )
+                    }
+                }
             } finally {
                 activeTeamChatJobs.remove(responder.config.slot)
                 activeTeamChatRequestIds.remove(responder.config.slot)
@@ -9947,8 +10111,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeTeamChatJobs[responder.config.slot] = job
     }
 
-    fun postTeamChatMessage(text: String, type: GroupMessageType = GroupMessageType.NORMAL, targetSlot: AgentSlot? = null) {
-        val projectId = _state.value.activeTeamProject?.id
+    /**
+     * Heuristic: the reply only promises to go and check instead of delivering an answer, which is
+     * the shape that leaves the Owner waiting for a message that never comes.
+     */
+    private fun promisesOnly(reply: String): Boolean {
+        val text = reply.trim()
+        if (text.isEmpty() || text.length > 700) return false
+        val lower = text.lowercase()
+        val markers = listOf(
+            "เดี๋ยว", "รอสักครู่", "รอแป๊บ", "กำลังตรวจสอบ", "กำลังหาข้อมูล", "จะกลับมาบอก",
+            "ไปตรวจสอบ", "จะไปดู", "ขอตรวจสอบ", "ตรวจสอบให้ก่อน", "ขอเวลา",
+            "let me check", "let me look", "let me investigate", "i'll check", "i will check",
+            "one moment", "give me a moment", "i'll get back", "i will get back",
+        )
+        if (markers.none { lower.contains(it) }) return false
+        // A reply that also asks the Owner something, or already lists concrete findings, is complete.
+        return !text.contains("?") && !lower.contains("next step") && !lower.contains("ขั้นตอนที่")
+    }
+
+    fun postTeamChatMessage(text: String, type: GroupMessageType = GroupMessageType.NORMAL, targetSlot: AgentSlot? = null) {        val projectId = _state.value.activeTeamProject?.id
         val ownerName = effectiveOwnerName()
 
         // STRICT MODE SEPARATION (Phase 3):
@@ -11029,6 +11211,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val DIAGNOSTICS_REFRESH_COOLDOWN_MS = 1_000L
         private const val RECENT_EXIT_CACHE_MS = 60_000L
         private const val MINIMUM_INITIALIZATION_SCREEN_MS = 3_000L
+        /** How many times one chat turn may continue itself after a bare "let me check" reply. */
+        private const val MAX_CHAT_CONTINUATIONS = 2
         private const val MAX_EDITABLE_FILE_BYTES = 512_000L
         private const val MAX_PROJECT_TERMINAL_HISTORY = 100
         private const val MAX_PROJECT_TERMINAL_OUTPUT = 200_000
