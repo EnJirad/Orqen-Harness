@@ -2468,24 +2468,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decis
      * was cut off mid-stream fails this check, which is what keeps a dead fragment from being
      * extracted (and from surfacing as a gzip-magic mismatch inside the guest).
      */
-    private fun archiveLooksValid(file: File): Boolean {
-        if (!file.isFile || file.length() == 0L) return false
-        val name = file.name.lowercase(java.util.Locale.US)
-        val expected = when {
-            name.endsWith(".tar.gz") || name.endsWith(".tgz") -> byteArrayOf(0x1f, 0x8b.toByte())
-            name.endsWith(".tar.zst") || name.endsWith(".zst") ->
-                byteArrayOf(0x28, 0xb5.toByte(), 0x2f, 0xfd.toByte())
-            name.endsWith(".zip") || name.endsWith(".apk") || name.endsWith(".jar") ->
-                byteArrayOf(0x50, 0x4b)
-            name.endsWith(".xz") -> byteArrayOf(0xfd.toByte(), 0x37, 0x7a, 0x58, 0x5a, 0x00)
-            else -> return true
-        }
-        val head = ByteArray(expected.size)
-        val read = runCatching {
-            RandomAccessFile(file, "r").use { archive -> archive.readFully(head) }
-        }.isSuccess
-        return read && head.contentEquals(expected)
-    }
+    private fun archiveLooksValid(file: File): Boolean = ArchiveHeaderValidator.looksValid(file)
 
     private val resolvedAssetUrls = java.util.concurrent.ConcurrentHashMap<String, String?>()
 

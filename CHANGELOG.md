@@ -2,6 +2,42 @@
 
 All notable changes to the ORQEN project are documented here.
 
+## [Unreleased] - 2026-12-01
+
+### Tool installs that survive a network drop
+- The installer now verifies the archive header of every finished transfer. A fragment left by a
+  dropped connection is deleted and the download restarts from zero (up to four attempts) instead of
+  failing forever with `actual 0x… != expected 0x00001f8b` (gzip magic).
+- `downloadVerified` retries cleanly on a checksum mismatch or a dropped connection, keeping the
+  partial file only for a genuine resume.
+- Damaged archives and zero-length leftovers are purged before extraction, so a broken `.part` from
+  an older build self-heals.
+- Extracted the header check into `ArchiveHeaderValidator` with regression tests.
+
+### Tools screen
+- Buttons read **Install** / **Continue install** (ติดตั้ง / ติดตั้งต่อ) instead of "Add"; the label
+  is driven by `DevStackResumeState`, so an interrupted stack is recognised across restarts.
+- Several toolchains can be picked at once: picks are queued (`devStackQueue`) and installed one
+  after another by the single background installer, with "Queued" shown on waiting rows.
+- Added **Install all missing tools**.
+
+### Network recovery
+- `MainViewModel` registers a `ConnectivityManager.NetworkCallback`; when the network returns the AI
+  Team resumes work that a drop paused, and the Tools screen offers to continue an interrupted
+  install.
+
+### Chat
+- When a reply only promises to "go and check" and then stops, the turn continues by itself (up to
+  two follow-ups) and is prompted to deliver the actual answer; the typing indicator stays up.
+  Implemented as the testable `ChatContinuationPolicy`.
+
+### Verification
+- `:app:testOnlineDebugUnitTest` — 587 tests, 0 failures, 0 errors, 0 skipped (68 suites).
+- `:app:assembleOnlineDebug` — APK produced at `app/build/outputs/apk/online/debug/app-online-debug.apk`
+  (sha256 `15944859a1c83d89183084d13f8d56c3d2491d4535bbbc2dc2696407f1aafeb8`).
+- Note: the native build needs the `third_party/proot` and `third_party/libandroid-shmem` submodules
+  initialised (`git submodule update --init --recursive`), which the CI workflow already does.
+
 ## [2.0.0] - 2026-11-24
 
 ### Brand & Identity

@@ -10074,7 +10074,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // The model sometimes stops right after "let me check", leaving the Owner without an
                 // answer. Keep the turn alive on its own (typing indicator stays up) instead of
                 // waiting for the Owner to ask again.
-                if (continuationAttempt < MAX_CHAT_CONTINUATIONS && promisesOnly(finalReply)) {
+                if (continuationAttempt < ChatContinuationPolicy.MAX_CONTINUATIONS &&
+                    ChatContinuationPolicy.promisesOnly(finalReply)) {
                     viewModelScope.launch {
                         delay(700L)
                         launchConcurrentAgentChatTurn(
@@ -10111,26 +10112,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeTeamChatJobs[responder.config.slot] = job
     }
 
-    /**
-     * Heuristic: the reply only promises to go and check instead of delivering an answer, which is
-     * the shape that leaves the Owner waiting for a message that never comes.
-     */
-    private fun promisesOnly(reply: String): Boolean {
-        val text = reply.trim()
-        if (text.isEmpty() || text.length > 700) return false
-        val lower = text.lowercase()
-        val markers = listOf(
-            "เดี๋ยว", "รอสักครู่", "รอแป๊บ", "กำลังตรวจสอบ", "กำลังหาข้อมูล", "จะกลับมาบอก",
-            "ไปตรวจสอบ", "จะไปดู", "ขอตรวจสอบ", "ตรวจสอบให้ก่อน", "ขอเวลา",
-            "let me check", "let me look", "let me investigate", "i'll check", "i will check",
-            "one moment", "give me a moment", "i'll get back", "i will get back",
-        )
-        if (markers.none { lower.contains(it) }) return false
-        // A reply that also asks the Owner something, or already lists concrete findings, is complete.
-        return !text.contains("?") && !lower.contains("next step") && !lower.contains("ขั้นตอนที่")
-    }
-
-    fun postTeamChatMessage(text: String, type: GroupMessageType = GroupMessageType.NORMAL, targetSlot: AgentSlot? = null) {        val projectId = _state.value.activeTeamProject?.id
+    fun postTeamChatMessage(text: String, type: GroupMessageType = GroupMessageType.NORMAL, targetSlot: AgentSlot? = null) {
+        val projectId = _state.value.activeTeamProject?.id
         val ownerName = effectiveOwnerName()
 
         // STRICT MODE SEPARATION (Phase 3):
@@ -11211,8 +11194,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val DIAGNOSTICS_REFRESH_COOLDOWN_MS = 1_000L
         private const val RECENT_EXIT_CACHE_MS = 60_000L
         private const val MINIMUM_INITIALIZATION_SCREEN_MS = 3_000L
-        /** How many times one chat turn may continue itself after a bare "let me check" reply. */
-        private const val MAX_CHAT_CONTINUATIONS = 2
         private const val MAX_EDITABLE_FILE_BYTES = 512_000L
         private const val MAX_PROJECT_TERMINAL_HISTORY = 100
         private const val MAX_PROJECT_TERMINAL_OUTPUT = 200_000

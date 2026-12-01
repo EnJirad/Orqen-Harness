@@ -1,70 +1,70 @@
-# Handoff — remaining Owner requests (not implemented yet)
+# Handoff — Owner requests status
 
-Everything below is **not done**. Each entry lists the exact code to touch so the next session can
-start immediately without re-auditing.
+All four Owner requests from the previous session are **implemented, compiled and unit-tested**
+(2026-12-01). This file replaces the earlier "not done yet" handoff.
 
-## 1. "Continue install" state for an interrupted tool stack
+## 1. "Continue install" for an interrupted tool stack — DONE
 
-Owner request: when an install was interrupted (network drop, app killed), the button must read
-"ติดตั้งต่อ" (continue) instead of "ติดตั้ง" (install), and pressing it must resume that stack.
+- `runtime/RuntimeSetupService.kt` → `DevStackResumeState` persists interrupted stacks in
+  `SharedPreferences("devstack-resume")`, restored in `MainViewModel.init`.
+- `ui/MainViewModel.kt` — `AppUiState.interruptedDevStacks` is marked when an install starts and
+  cleared only on success (`lastOutcomeSuccess`).
+- `ui/SettingsScreenModern.kt` — the button renders `action_install`, or `action_continue_install`
+  (ติดตั้งต่อ) when the stack is in `interruptedDevStacks`. The old "Add" label is gone.
 
-- `app/src/main/res/values-th/strings.xml`, `values/strings.xml` — add `action_continue_install`.
-- `ui/MainViewModel.kt` — `devStackInstalling` currently only holds the *active* stack. Add a
-  persisted map `stackInstallState: Map<DevStack, InstallState>` (NONE / PARTIAL / FAILED / DONE)
-  written when an install starts and when it fails, and restored on init.
-- `ui/SettingsScreenModern.kt:575` — the Add button renders `action_add`. Choose the label from
-  `stackInstallState`: DONE → hide, PARTIAL/FAILED → `action_continue_install`, else `action_add`.
+## 2. Install several stacks at once (queue) — DONE
 
-## 2. Install several stacks at once (queue)
+- `ui/MainViewModel.kt` — `devStackInstallQueue: ArrayDeque<DevStack>`; `installDevStack` enqueues
+  when the single installer is busy, `drainDevStackQueue()` starts the next stack when a run
+  finishes, `installAllDevStacks()` queues every missing stack.
+- `ui/SettingsScreenModern.kt` — the install button is enabled for every not-yet-installed stack;
+  queued rows show "Queued" (`tools_queued`).
 
-Owner request: allow selecting and starting multiple installs; they run one after another.
+## 3. Automatic resume when the network returns — DONE
 
-- `runtime/ToolInstallPermissionReceiver.kt` / `DevStackInstallController` — a single
-  `activeStack` currently blocks a second request (`enabled = state.devStackInstalling == null`).
-- Replace it with a FIFO queue: `pendingStacks: ArrayDeque<DevStack>`, a worker coroutine that pops
-  one item at a time, and a per-stack state map (see item 1).
-- `ui/SettingsScreenModern.kt:575` — enable the button for every not-yet-installed stack; show a
-  "queued" chip for stacks waiting in the queue.
+- `ui/MainViewModel.kt` — `startNetworkRecoveryMonitor()` registers a
+  `ConnectivityManager.NetworkCallback` in `init`; `resumeAfterNetworkReturned()` waits 2.5 s for
+  DNS/Wi-Fi to settle, then resumes paused AI Team work (`resumeTeamWork`) and advertises
+  "Continue install" for half-installed stacks.
+- Idempotent by construction: it only acts when `teamIsPaused && !teamIsRunning`, and recovery
+  itself still deduplicates by task id and honours `RecoveryPolicy.maxRecoveryAttempts`.
 
-## 3. Automatic agent resume when the network returns
+## 4. Chat turn continues by itself instead of stopping — DONE
 
-Owner request: after a connection drop, agents continue the work they were doing.
+- `ui/ChatContinuationPolicy.kt` — `promisesOnly()` (TH/EN) + `MAX_CONTINUATIONS = 2`.
+  A reply that asks the Owner a question or already lists findings is never continued.
+- `ui/MainViewModel.kt` — `launchConcurrentAgentChatTurn` re-invokes itself with a
+  "deliver the ACTUAL answer" hint while the typing indicator stays up.
 
-- `multiagent/recovery/ProcessRecoveryCoordinator.kt` and
-  `multiagent/engine/ExecutionRecoverySupervisor.kt` already own recovery; they are currently
-  triggered only by explicit retry / app restart.
-- Add a `ConnectivityManager.NetworkCallback` (registered from `MainViewModel.init`, unregistered in
-  `onCleared`) that calls the existing recovery entry point on `onAvailable`.
-- Must be idempotent: recovery already deduplicates by task id, keep that guard and cap attempts
-  with the existing `RecoveryPolicy.maxRecoveryAttempts`.
+## The original install failure — DONE
 
-## 4. Continuation turn when the model stops mid-answer
+`actual Oxffffc84c != expected 0x00001f8b` was the guest extracting a torn `.part` file.
+`runtime/ArchiveHeaderValidator.kt` now verifies the magic bytes of every finished transfer;
+`RuntimeInstaller.downloadToFile`/`downloadVerified` delete a damaged result and restart from zero
+(4 attempts), and `cleanupCorruptPartialDownloads()` self-heals leftovers from older builds.
 
-Owner request: if the model says "let me check…" and then stops, ORQEN should keep the conversation
-going by itself (and show a thinking indicator), instead of waiting for the Owner to prompt again.
+## Verification (this is the gate the previous session could not run)
 
-- `multiagent/engine/RuntimeStepExecutionAdapter.kt` — the loop ends when a reply contains no tool
-  call. Add a bounded continuation: if the step is not complete and the reply has no tool call and
-  no final answer marker, send one follow-up turn ("continue; give the final answer") up to
-  `maxContinuations = 2`.
-- `supervisor/AutonomousSupervisorEngine.kt` — surface a `THINKING` phase between the two turns so
-  the UI shows activity instead of appearing idle.
-- Guard against infinite loops: reuse `VerificationCycleBudget` style counters; never continue when
-  the previous two replies are identical.
+```
+:app:testOnlineDebugUnitTest   587 tests / 68 suites, 0 failures  (exit 0)
+:app:assembleOnlineDebug       BUILD SUCCESSFUL, APK 77 MB        (exit 0)
+```
 
-## What is already shipped (verified by CI)
+See `.ai/orqen-upgrade/test-results.md` for commands, durations and the APK hash.
 
-- Completion-driven builds/tests, no 15-minute kill (`VerificationLedger`, `run_command` timeout 0).
-- Review integrity: structured verdict + evidence gate; timeout/error never approve.
-- Tool-call parsing accepts `[TOOL_CALL name=… args=…]`, `[TOOL_CALL args=…]`, `[TOOL_CALL =…]`;
-  DSML markup and raw markers are stripped from the chat bubble.
-- `Build APK on GitHub` is exclusive: `BuildModePolicy` blocks local Gradle for agents.
-- CI workflow (`.github/workflows/android-build.yml`) builds + tests every push and uploads the APK.
-- Stable CI signing key committed at `ci/debug.keystore`, enforced by the workflow.
-- Corrupt partial runtime downloads are cleaned so a failed install can be retried.
+## Remaining gaps (not code defects)
+
+- Real-device checks: live network drop/reconnect, multi-stack queue against real downloads,
+  backup → restore. The queue and connectivity paths need an Android `Context`, so they have no
+  JVM unit test.
+- The native build requires the `third_party/proot` and `third_party/libandroid-shmem` submodules;
+  a fresh clone must run `git submodule update --init --recursive` (CI already does).
+- Previously shipped and still true: completion-driven builds, review-evidence gate, tolerant
+  tool-call parsing (DSML markup stripped), `BuildModePolicy` forcing GitHub Actions builds for
+  agents, stable CI signing key in `ci/debug.keystore`.
 
 ## Verification rules for the next session
 
-Run `./gradlew testOnlineDebugUnitTest assembleOnlineDebug` (or push and read the CI run) before
-claiming any of the four items complete. The last time a parser change was made without a test run,
-two existing suites broke.
+Run `gradle :app:testOnlineDebugUnitTest :app:assembleOnlineDebug` (or push and read the CI run)
+before claiming anything complete. A parser or UI change without a test run has broken suites
+before.

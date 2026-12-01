@@ -75,6 +75,12 @@ Legend: DONE (verified by execution) · CODE (written, not built) · PARTIAL · 
 
 ## Verification status
 
-- Syntax check (kotlinc parse) on every file touched this session: PASS, 0 syntax errors.
+- Syntax check (kotlinc parse) on every file touched earlier: PASS, 0 syntax errors.
 - Pure-logic engines executed on a JVM: ReviewProtocol 9/9, SIVE 45/45, ledger 15/15.
-- Full Gradle build / unit test suite / instrumentation: **not run** — no Android SDK on this device.
+- **Full gate run on 2026-12-01** (JDK 17, SDK 36, NDK 28, submodules initialised):
+  `:app:testOnlineDebugUnitTest` 587/587 pass (68 suites, exit 0);
+  `:app:assembleOnlineDebug` BUILD SUCCESSFUL (exit 0), APK 77 MB.
+  See `.ai/orqen-upgrade/test-results.md` for durations and the APK hash.
+- Owner requests (continue install, install queue, network resume, chat continuation): implemented
+  and covered by `ChatContinuationPolicyTest` + `ArchiveHeaderValidatorTest`.
+- Still device-only: live network drop/reconnect, real multi-stack downloads, backup restore.

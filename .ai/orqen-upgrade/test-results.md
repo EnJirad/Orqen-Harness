@@ -2,7 +2,37 @@
 
 Only runs that actually executed are listed here.
 
-## Executed on this device
+## Full Gradle gate — executed 2026-12-01 (ARM64 device/workspace, JDK 17, SDK 36, NDK 28)
+
+Command:
+
+```bash
+git submodule update --init --recursive   # proot + libandroid-shmem were missing, see note below
+gradle :app:testOnlineDebugUnitTest :app:assembleOnlineDebug
+```
+
+| Gate | Result | Exit | Duration |
+|---|---|---|---|
+| `:app:testOnlineDebugUnitTest` | **587 tests / 68 suites, 0 failures, 0 errors, 0 skipped** | 0 | 4m 29s (cold), 8m 21s (with rebuild) |
+| `:app:assembleOnlineDebug` | **BUILD SUCCESSFUL**, APK produced | 0 | 3m 04s |
+
+APK: `app/build/outputs/apk/online/debug/app-online-debug.apk` (77 MB, 291 entries,
+`lib/arm64-v8a/libproot.so`, `libprootloader.so`, `libtalloc.so`, `libandroid-shmem.so` present).
+sha256 `15944859a1c83d89183084d13f8d56c3d2491d4535bbbc2dc2696407f1aafeb8`.
+
+**Note on the first failed build:** CMake rejected the native build because `third_party/proot` and
+`third_party/libandroid-shmem` were empty (submodules not checked out) — not a code defect. After
+`git submodule update --init --recursive` the same command succeeded. CI already checks out with
+`submodules: recursive`.
+
+## New regression suites added with the 2026-12-01 fixes
+
+| Suite | Tests | Covers |
+|---|---|---|
+| `ChatContinuationPolicyTest` | 7 | "let me check" replies continue; questions/findings never do; length cap; 2-turn budget |
+| `ArchiveHeaderValidatorTest` | 7 | gzip/zstd/zip/xz magic, truncated file, empty file, unknown extension, case-insensitive suffix |
+
+## Earlier runs (kept for history)
 
 ### Pure-Kotlin engines (compiled with kotlinc, run on the JVM)
 
@@ -12,45 +42,21 @@ Only runs that actually executed are listed here.
 | `SiveVerification` + `SiveRuntime` (45 assertions) | 45/45 pass | 0 |
 | `VerificationLedger` + `ExecutionStallDetector` (15 assertions) | 15/15 pass | 0 |
 
-Coverage highlights: timeout cannot approve; error cannot approve; prose mention cannot approve;
-fenced block ignored; wrong commit rejected; missing evidence rejected; cache hit requires identical
-inputs; expired/external evidence never reused; artifact must match commit and checksum; long but
-progressing execution is never "stalled"; duplicate build prevented; cache hit rate computed.
+## Still not executed — needs a real device
 
-### Syntax verification (kotlinc parse, no classpath)
-
-| File | Syntax errors |
-|---|---|
-| `CodeAndMarkdownViewer.kt` | 0 |
-| `PocketDevApp.kt` | 0 |
-| `MainViewModel.kt` | 0 |
-| `AgentScreen.kt` | 0 |
-| `SettingsScreenModern.kt` | 0 |
-| `WorkspaceToolExecutor.kt` | 0 |
-| `RuntimeInstaller.kt` | 0 |
-| `AndroidBuildSupport.kt` | 0 |
-| `AutonomousSupervisorEngine.kt` | 0 |
-| `PersistentTaskOrchestrator.kt` | 0 |
-| `ResultVerifier.kt` | 0 |
-| `RuntimeStepExecutionAdapter.kt` | 0 |
-| `WebIntelligence.kt` | 0 |
-| `VerificationLedger.kt` | 0 |
-| Test sources (4 files) | 0 |
-
-## Not executed — requires a machine with the Android SDK
-
-- `./gradlew assembleDebug` (no APK produced in this environment)
-- `./gradlew testDebugUnitTest` (JUnit suites are written but never run)
 - Instrumentation / real-device workflows: long conversation, multi-agent swarm, large file open,
   background→foreground transitions, Git push, permission enforcement, notification behaviour,
   full backup → uninstall → reinstall → restore.
+- Live network drop → reconnect behaviour of the new `NetworkCallback` path (logic reviewed and
+  compiled, but only a device can exercise a real hand-off).
+- Multi-stack install queue against real release downloads (single-stack install path is covered by
+  the installer changes, but the queue has no JVM-level test because it depends on Android `Context`).
 
 ## How to run the real gate
 
 ```bash
-scripts/run-sive-unit-tests.sh          # SIVE unit suites
-./gradlew testDebugUnitTest             # full JVM unit tests
-./gradlew assembleDebug                 # build gate
+git submodule update --init --recursive
+gradle :app:testOnlineDebugUnitTest :app:assembleOnlineDebug
 ```
 
 Record the exit codes and durations in this file; do not claim a pass without them.
