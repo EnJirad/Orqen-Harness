@@ -1185,7 +1185,12 @@ object AgenticToolLoop {
     // Tolerant header: the tool name is optional. Models sometimes emit
     // [TOOL_CALL args={...}] with no name; the name is then inferred from the argument shape
     // instead of dumping the raw marker into the chat.
-    private val toolCallHeaderRegex = Regex("""\[\s*TOOL_CALL\b([^\]]*?)[=:]\s*""", setOf(RegexOption.IGNORE_CASE))
+    // Accepts the documented form, the attribute-less form and the "args=" form:
+    //   [TOOL_CALL name="read_file" args={...}]   [TOOL_CALL ={...}]   [TOOL_CALL args={...}]
+    private val toolCallHeaderRegex = Regex(
+        """\[\s*TOOL_CALL\s+(?:name=["']([^"']*)["']\s+args\s*=|args\s*=\s*|=\s*)""",
+        setOf(RegexOption.IGNORE_CASE),
+    )
     private val toolNameAttrRegex = Regex("""name\s*=\s*["']([^"']+)["']""", setOf(RegexOption.IGNORE_CASE))
 
     /**
