@@ -308,9 +308,17 @@ class RuntimeStepExecutionAdapter(
         val priorTestEvidence = runCatching {
             priorTestEvidenceLookup?.invoke(input.task.taskId, input.step.dependencies) ?: emptyList()
         }.getOrDefault(emptyList())
+        // A provider response can carry a terminal timeout/deadline error while still returning
+        // text that happens to contain an approval phrase. That run never completed, so the gate
+        // must see the timeout and refuse to approve it.
+        val reviewRunTimedOut = response.error?.category == ExecutionErrorCategory.TIMEOUT ||
+            combinedTestEvidence.any { it.timedOut } ||
+            combinedBuildEvidence.any { it.timedOut }
         val reviewDecision = parseReviewVerdict(
             requiresReview = input.step.requiresReview,
             outputText = finalOutputText,
+            timedOut = reviewRunTimedOut,
+            executionSucceeded = response.error == null,
             reviewedCommitSha = reviewedCommit,
             expectedCommitSha = reviewedCommit,
             evidenceReferences = buildList {
@@ -329,7 +337,8 @@ class RuntimeStepExecutionAdapter(
                             stepId = input.step.stepId,
                             command = ev.command,
                             exitCode = ev.exitCode,
-                            timedOut = false,
+                            // Carry the real flag: a deadline-killed run must not become evidence.
+                            timedOut = ev.timedOut,
                         ),
                     )
                 }
@@ -340,7 +349,7 @@ class RuntimeStepExecutionAdapter(
                             stepId = ev.stepId ?: "dependency",
                             command = ev.command,
                             exitCode = ev.exitCode,
-                            timedOut = false,
+                            timedOut = ev.timedOut,
                         ),
                     )
                 }

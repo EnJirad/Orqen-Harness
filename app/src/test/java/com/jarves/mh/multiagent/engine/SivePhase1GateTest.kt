@@ -422,4 +422,70 @@ class SivePhase1GateTest {
         assertFalse("the re-check limit must be enforced", second.allowed)
         assertTrue(second.reason.contains("re-check limit"))
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Timeout classification (Phase 1.3). A run killed by its own deadline never completed, so
+    // it can never contribute passing evidence — even if its captured exit code is 0.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aTimedOutTestRunIsNeverCountedAsPassingEvidence() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED")
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = parsed,
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "abc123",
+            expectedCommitSha = "abc123",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence(
+                    taskId = "t1",
+                    stepId = "tests",
+                    command = "./gradlew test",
+                    exitCode = 0,
+                    timedOut = true,
+                ),
+            ),
+        )
+        assertFalse(
+            "evidence from a deadline-killed run must never approve a review",
+            decision.approved,
+        )
+    }
+
+    @Test
+    fun aTimeoutOnTheReviewRunItselfOutranksAnyEvidence() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED")
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = parsed,
+            executionSucceeded = true,
+            timedOut = true,
+            reviewedCommitSha = "abc123",
+            expectedCommitSha = "abc123",
+            evidenceReferences = listOf("test:./gradlew test"),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "tests", "./gradlew test", exitCode = 0),
+            ),
+        )
+        assertFalse(decision.approved)
+        assertEquals(ReviewStatus.TIMEOUT, decision.status)
+    }
+
+    @Test
+    fun aPassingUntimedTestRunIsStillCredited() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED")
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = parsed,
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "abc123",
+            expectedCommitSha = "abc123",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "tests", "./gradlew test", exitCode = 0, timedOut = false),
+            ),
+        )
+        assertTrue("a real passing run must still approve", decision.approved)
+    }
 }

@@ -58,6 +58,11 @@ data class TestExecutionEvidence(
     val skippedCount: Int? = null,
     val artifactPath: String? = null,
     val artifactSizeBytes: Long = 0L,
+    /**
+     * True when the command was killed by its own deadline rather than run to completion.
+     * A timed-out run is never a pass, even if the captured exit code happens to be 0.
+     */
+    val timedOut: Boolean = false,
 )
 
 data class BuildVerificationEvidence(
@@ -68,6 +73,8 @@ data class BuildVerificationEvidence(
     val buildVariant: String,
     val success: Boolean,
     val errorSummary: String? = null,
+    /** True when the build was terminated by a deadline instead of finishing. */
+    val timedOut: Boolean = false,
 )
 
 data class CommandExecutionResult(
@@ -77,6 +84,12 @@ data class CommandExecutionResult(
     val stderr: String,
     val startedAtMs: Long,
     val completedAtMs: Long,
+    /**
+     * True only when the run was terminated by its own deadline ([timeoutMs]). A cancelled or
+     * crashed run is *not* a timeout. Callers use this to classify evidence; a timed-out command
+     * never counts as a pass regardless of the exit code it happened to carry.
+     */
+    val timedOut: Boolean = false,
 )
 
 /**
@@ -147,13 +160,24 @@ class ProotWorkspaceCommandRunner(
             runCatching { proc.destroy() }
             runCatching { if (proc.isAlive) proc.destroyForcibly() }
             val partialOut = runCatching { outFile.readTailText(16 * 1024) }.getOrDefault("")
+            // Distinguish "our deadline killed it" from "the caller cancelled us" and from
+            // "the process crashed". Only the first is a timeout; the others must propagate as
+            // cancellation or a genuine failure, never be disguised as evidence.
+            val causedByDeadline = err is kotlinx.coroutines.TimeoutCancellationException
             CommandExecutionResult(
                 command = command,
                 exitCode = -1,
                 stdout = SecretSanitizer.sanitize(partialOut),
-                stderr = SecretSanitizer.sanitize(err.message ?: err.javaClass.simpleName),
+                stderr = SecretSanitizer.sanitize(
+                    if (causedByDeadline) {
+                        "Command exceeded its ${timeoutMs / 1000}s deadline and was terminated. Partial output preserved."
+                    } else {
+                        err.message ?: err.javaClass.simpleName
+                    },
+                ),
                 startedAtMs = started,
                 completedAtMs = System.currentTimeMillis(),
+                timedOut = causedByDeadline,
             )
         } finally {
             runCatching { if (proc.isAlive) proc.destroyForcibly() }
@@ -772,18 +796,26 @@ class WorkspaceToolExecutor(
                         exitCode = res.exitCode,
                         stdout = res.stdout.take(12_000),
                         stderr = res.stderr.take(4_000),
-                        outcome = when (res.exitCode) {
-                            0 -> TestExecutionOutcome.TESTS_PASSED
-                            -1 -> TestExecutionOutcome.TESTS_ERROR
+                        // A deadline-killed run is never a pass: the suite did not reach its end,
+                        // so no exit code (even 0 from a partial report) proves the tests passed.
+                        outcome = when {
+                            res.timedOut -> TestExecutionOutcome.TESTS_ERROR
+                            res.exitCode == 0 -> TestExecutionOutcome.TESTS_PASSED
+                            res.exitCode == -1 -> TestExecutionOutcome.TESTS_ERROR
                             else -> TestExecutionOutcome.TESTS_FAILED
                         },
-                        summary = if (res.exitCode == 0) "Tests passed (exit 0): $cmd" else "Tests failed (exit ${res.exitCode}): $cmd",
+                        summary = when {
+                            res.timedOut -> "Tests timed out and were terminated; not a pass: $cmd"
+                            res.exitCode == 0 -> "Tests passed (exit 0): $cmd"
+                            else -> "Tests failed (exit ${res.exitCode}): $cmd"
+                        },
                         taskId = taskId,
                         stepId = stepId,
                         workingDir = workspaceDir.absolutePath,
                         passedCount = counts.first,
                         failedCount = counts.second,
                         skippedCount = counts.third,
+                        timedOut = res.timedOut,
                     )
                 } else null
                 val buildEv = if (isBuild) {
@@ -794,19 +826,32 @@ class WorkspaceToolExecutor(
                         apkPath = apk?.relativeTo(workspaceDir)?.path,
                         apkSizeBytes = apk?.length() ?: 0L,
                         buildVariant = "debug",
-                        success = res.exitCode == 0 && (apk == null || apk.length() > 0L),
-                        errorSummary = if (res.exitCode != 0) (res.stderr.ifBlank { res.stdout.takeLast(600) }) else null,
+                        success = !res.timedOut && res.exitCode == 0 && (apk == null || apk.length() > 0L),
+                        errorSummary = when {
+                            res.timedOut -> "Build timed out and was terminated; not a successful build."
+                            res.exitCode != 0 -> res.stderr.ifBlank { res.stdout.takeLast(600) }
+                            else -> null
+                        },
+                        timedOut = res.timedOut,
                     )
                 } else null
                 runCatching {
                     ledger?.record(
                         LedgerEntry(
                             key = ledger.entryKey(workspaceCommit, cmd),
-                            status = if (res.exitCode == 0) LedgerStatus.PASSED else LedgerStatus.FAILED,
+                            status = when {
+                                res.timedOut -> LedgerStatus.FAILED
+                                res.exitCode == 0 -> LedgerStatus.PASSED
+                                else -> LedgerStatus.FAILED
+                            },
                             exitCode = res.exitCode,
                             startedAtMillis = res.startedAtMs,
                             completedAtMillis = res.completedAtMs,
-                            summary = if (res.exitCode == 0) "exit 0" else "exit ${res.exitCode}",
+                            summary = when {
+                                res.timedOut -> "timed out; incomplete"
+                                res.exitCode == 0 -> "exit 0"
+                                else -> "exit ${res.exitCode}"
+                            },
                             executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}",
                         ),
                     )

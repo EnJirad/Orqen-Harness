@@ -522,3 +522,135 @@ object VerificationMetricsStore {
     /** Emits a bounded set of metric lines for the activity feed instead of persistent spam. */
     fun reportLine(taskId: String): String = "SIVE ${snapshot(taskId).summary()}"
 }
+
+/**
+ * SIVE Phase 4.4 — the observability record the UI renders.
+ *
+ * Every field here is a *recorded fact*: a stage that actually ran, a counter the engine actually
+ * incremented, or an operation whose state is genuinely known. There is deliberately no
+ * percentage-of-completion field: a verification cycle has no measurable total, so any such
+ * number would be fabricated. Callers that want progress use [CompletedStep] milestones, which
+ * only advance when a step really finished.
+ *
+ * The model is pure data so it can be asserted in the JVM harness; the composable that renders it
+ * stays a thin mapping.
+ */
+data class VerificationStatusReport(
+    val taskId: String,
+    /** Current stage label, e.g. "reviewing", "building", "testing", "diagnosing". Null = idle. */
+    val stage: String? = null,
+    val activeOperations: List<ActiveOperation> = emptyList(),
+    val completedMilestones: List<String> = emptyList(),
+    val pendingMilestones: List<String> = emptyList(),
+    val reviewStatus: ReviewStatus? = null,
+    val reviewDetail: String? = null,
+    val metrics: VerificationMetrics = VerificationMetrics(),
+    val evidenceComplete: Boolean = false,
+    val artifactStatus: StampedArtifactVerifier.Result? = null,
+    val lastFailureExplanation: String? = null,
+) {
+    /**
+     * Milestone progress is only meaningful when the plan is known. An empty plan reports
+     * "unknown" rather than 0%, and a plan with no finished step reports 0 — both are facts.
+     */
+    val milestoneProgress: Float?
+        get() {
+            val total = completedMilestones.size + pendingMilestones.size
+            if (total == 0) return null
+            return completedMilestones.size.toFloat() / total
+        }
+
+    /** True when everything the cycle planned has finished, so a final result may be emitted. */
+    val allMilestonesSettled: Boolean
+        get() = pendingMilestones.isEmpty() && completedMilestones.isNotEmpty()
+
+    /**
+     * A human-readable one-liner for the activity feed. Built from facts only; never asserts
+     * success that the evidence does not support.
+     */
+    fun headline(): String = buildString {
+        append(stage?.let { "Stage: $it" } ?: "Idle")
+        val review = reviewStatus
+        if (review != null) append(" | review: ${review.name}")
+        if (activeOperations.isNotEmpty()) append(" | active: ${activeOperations.size}")
+        milestoneProgress?.let { append(" | steps ${completedMilestones.size}/${completedMilestones.size + pendingMilestones.size}") }
+        append(" | evidence: ${if (evidenceComplete) "complete" else "incomplete"}")
+        artifactStatus?.let { append(" | artifact: ${it.status.name}") }
+    }
+}
+
+/** One operation that is genuinely running right now. */
+data class ActiveOperation(
+    val executionId: String,
+    val label: String,
+    val state: ExecutionState,
+    val startedAtMillis: Long,
+    val lastHeartbeatMillis: Long,
+    val stalled: Boolean = false,
+)
+
+/**
+ * SIVE Phase 4.3 — adaptive hints derived from *measured* history.
+ *
+ * These are advisory: the planner may use them to order work, but they can never remove a
+ * mandatory check. [basedOnSamples] is exposed so the UI can show how thin the evidence is.
+ */
+data class VerificationStrategyHint(
+    val suggestedLevel: VerificationLevel?,
+    val basedOnSamples: Int,
+    val measured: Boolean,
+    val rationale: String,
+)
+
+object VerificationStrategyAdvisor {
+    /**
+     * Below this many observations, history is too thin to justify changing strategy, so the
+     * caller is told to keep its risk-based default. Prevents "adapting" off one lucky run.
+     */
+    const val MIN_SAMPLES = 5
+
+    /**
+     * Recommend a level for the next cycle from prior outcomes.
+     *
+     * A cycle whose previous rounds needed repairs is *raised* to at least STANDARD; a clean
+     * history with enough samples may be lowered to FAST. Mandatory full checks are still the
+     * planner's call — this only steers the starting point.
+     */
+    fun recommend(
+        completedCycles: Int,
+        repairRoundsTotal: Int,
+        previousLevel: VerificationLevel?,
+        riskRequiresFull: Boolean,
+    ): VerificationStrategyHint {
+        if (riskRequiresFull) {
+            return VerificationStrategyHint(
+                suggestedLevel = VerificationLevel.FULL,
+                basedOnSamples = completedCycles,
+                measured = true,
+                rationale = "Change impact requires FULL verification; history cannot lower it.",
+            )
+        }
+        if (completedCycles < MIN_SAMPLES) {
+            return VerificationStrategyHint(
+                suggestedLevel = null,
+                basedOnSamples = completedCycles,
+                measured = false,
+                rationale = "Only $completedCycles completed cycle(s); need $MIN_SAMPLES before adapting. Keep risk-based default.",
+            )
+        }
+        val reworkRate = repairRoundsTotal.toDouble() / completedCycles
+        val suggested = when {
+            reworkRate >= 0.5 -> VerificationLevel.FULL
+            reworkRate >= 0.2 -> VerificationLevel.STANDARD
+            else -> VerificationLevel.FAST
+        }
+        return VerificationStrategyHint(
+            suggestedLevel = suggested,
+            basedOnSamples = completedCycles,
+            measured = true,
+            rationale = "Rework rate ${"%.0f".format(reworkRate * 100)}% over $completedCycles cycles" +
+                (previousLevel?.let { " (previous: ${it.name})" } ?: "") +
+                " -> ${suggested.name}.",
+        )
+    }
+}

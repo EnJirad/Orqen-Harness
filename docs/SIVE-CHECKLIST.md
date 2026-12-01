@@ -106,7 +106,7 @@ Additive only. No second orchestrator, task store, or event system.
 |---|---|
 | 3.1 Gradle optimisation | **NOT DONE — deliberate.** See §6. |
 | 3.2 Deduplication | IMPLEMENTED, TESTED, wired into `run_command` |
-| 3.3 Controlled parallelism | NOT VERIFIED (existing swarm parallelism untouched) |
+| 3.3 Controlled parallelism | IMPLEMENTED, TESTED, wired into the `MainViewModel` build path |
 | 3.4 Heartbeat & process tracking | IMPLEMENTED, TESTED (model + pure stall detector) |
 | 3.5 Artifact integrity | IMPLEMENTED, TESTED, wired into `ResultVerifier` and the build path |
 
@@ -116,8 +116,8 @@ Additive only. No second orchestrator, task store, or event system.
 |---|---|
 | 4.1 Metrics | IMPLEMENTED, TESTED |
 | 4.2 Adaptive timeouts | IMPLEMENTED, TESTED |
-| 4.3 Strategy adaptation | PARTIAL — collection only |
-| 4.4 Observability dashboard | NOT VERIFIED — no new UI added (directive forbids unrelated UI churn) |
+| 4.3 Strategy adaptation | IMPLEMENTED, TESTED (`VerificationStrategyAdvisor`) — pure recommendation, cannot lower mandatory checks |
+| 4.4 Observability | IMPLEMENTED, TESTED (`VerificationStatusReport`) — pure-data report; rendering is a thin UI mapping |
 
 ### Completion-driven execution directive
 
@@ -175,12 +175,19 @@ real integration defect, not a harness artefact.
    enabling optimisations blindly. Savings were taken on the verification side instead
    (deduplication, ledger reuse, impact-based test selection). Gradle before/after numbers are
    **NOT VERIFIED**.
-2. **Observability dashboard (4.4)** was not built; metrics are exposed through
-   `VerificationMetricsStore.reportLine(taskId)` but no new UI consumes them yet.
-3. **Adaptive scheduling (4.3)** collects data; it does not yet re-order tests from it.
-4. **Adapter-level timeout verdict** — the adapter returns before a post-response timeout can be
-   represented in the verdict, so that specific shape is **NOT VERIFIED**; every timeout representable
-   at that point is blocked by the gate.
+2. **Observability (4.4)** ships as a pure-data report (`VerificationStatusReport`) covered by
+   tests; the Compose composable that renders it is not added in this round, so the *rendering*
+   layer is IMPLEMENTED-AS-MODEL / **NOT VERIFIED** as pixels.
+3. **Adaptive scheduling (4.3)** now *recommends* a level through `VerificationStrategyAdvisor`,
+   and the recommendation is tested, but the orchestrator does not yet re-order queued tests from
+   it. Recommendation is wired; re-ordering is not.
+4. ~~Adapter-level timeout verdict~~ — **closed.** A timeout is now carried end-to-end:
+   `ProotWorkspaceCommandRunner` sets `CommandExecutionResult.timedOut` only for a deadline kill,
+   `TestExecutionEvidence`/`BuildVerificationEvidence` carry it, and
+   `RuntimeStepExecutionAdapter` feeds it into the gate as `timedOut`, which outranks any evidence.
+   Regression tests: `aTimedOutTestRunIsNeverCountedAsPassingEvidence`,
+   `aTimeoutOnTheReviewRunItselfOutranksAnyEvidence` (both verified to fail when the guard is
+   removed).
 5. **Stall detection is pure logic.** The production runner keeps waiting for real completion; the
    detector is tested but does not drive an automatic kill, by design (killing a progressing build
    is worse than waiting).
@@ -302,3 +309,59 @@ Package `com.orqen.app`, versionName `1.0.10` (code 11), compileSdk 36, targetSd
 `dist/runtime-bundles/` still holds only `manifest.json`, so neither APK embeds a runtime bundle;
 the online variant downloads the runtime on first run. This is a packaging-input limitation, not a
 SIVE failure, and is reported rather than worked around.
+
+---
+
+## 11. Session 4 — closing the remaining gaps (3.3, 4.3, 4.4) and the timeout verdict
+
+Starting point: `f3e7856`, working tree clean. Every change below is additive; no existing SIVE
+decision path was rewritten.
+
+### What was actually wrong
+
+1. **A timeout could not reach the review gate.** `parseReviewVerdict` accepted a `timedOut`
+   parameter that **no caller ever passed**, and the typed evidence it built hardcoded
+   `timedOut = false`. So a run that had been killed by its deadline could still be presented to the
+   gate as an ordinary successful run. The command runner also reported a deadline kill as a plain
+   `exitCode = -1`, indistinguishable from a crash.
+2. **Phase 3.3 had no enforcement.** `VerificationDeduplicator` prevented the *same command* over
+   the same revision, but nothing prevented a *different* Gradle task from running concurrently over
+   the same workspace build directory — the classic way two builds corrupt each other's outputs.
+3. **Phase 4.3 was collection-only, 4.4 had no model.**
+
+### Changes
+
+| File | Change |
+|---|---|
+| `runtime/WorkspaceToolExecutor.kt` | Added `timedOut` to `CommandExecutionResult`, `TestExecutionEvidence`, `BuildVerificationEvidence`. `ProotWorkspaceCommandRunner` sets it **only** for `TimeoutCancellationException` (a deadline kill), never for cancellation or a crash. A timed-out test/build is classified `TESTS_ERROR` / not-success and is recorded as `FAILED` in the ledger regardless of exit code. |
+| `engine/RuntimeStepExecutionAdapter.kt` | Feeds the real timeout into the gate (`timedOut`, `executionSucceeded`) and propagates `ev.timedOut` into `ReviewTestEvidence` instead of hardcoding `false`. |
+| `engine/SiveRuntime.kt` | New `VerificationParallelCoordinator`: bounded concurrency with an exclusive key per workspace build directory, claim/release for work that outlives a lambda, waiting callers with contention reporting, and guaranteed slot release on throw. |
+| `ui/MainViewModel.kt` | Claims the workspace build slot before a build and releases it in a `finally` (not `.also`, which coroutine cancellation skips), so the slot can never leak. |
+| `engine/SiveVerification.kt` | `VerificationStatusReport` / `ActiveOperation` (4.4) and `VerificationStrategyAdvisor` (4.3). The report exposes **no** percentage when the plan is unknown, and the advisor refuses to adapt below 5 observed cycles and can never lower a risk-mandated FULL. |
+| `scripts/run-sive-unit-tests.sh` | Registers the two new test classes. |
+
+### New tests (23)
+
+`SivePhase4ObservabilityTest` (10) — no fabricated progress, milestone progress from real steps,
+artifact/evidence surfaced in the headline, adaptive hints rejected on thin history, raised on high
+rework, and never allowed to lower mandatory FULL verification.
+
+`SiveParallelCoordinatorTest` (10) — same build directory never overlaps, different workspaces may
+run together, capacity is enforced not advisory, waiting callers resume and report contention,
+a throwing operation releases its slot, `maxConcurrent = 0` is rejected, peak concurrency never
+exceeds budget, claim lifecycle and double-release safety.
+
+`SivePhase1GateTest` (3 added) — a timed-out test run is never passing evidence, a timeout on the
+review run outranks evidence, and an untimed passing run is still credited.
+
+**These tests were mutation-checked**: removing the `&& !timedOut` guard from
+`ReviewTestEvidence.isPassing` makes 2 of them fail, so they detect the regression rather than
+merely describing it.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `scripts/run-sive-unit-tests.sh` | **OK (180 tests)**, exit 0 |
+| `gradle :app:testOnlineDebugUnitTest` | **573 tests, 0 failures, 0 errors, 0 skipped** (68 suites), exit 0 |
+| `gradle assembleDebug` | see below |

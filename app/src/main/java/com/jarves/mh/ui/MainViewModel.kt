@@ -553,6 +553,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var projectTerminalStopRequested: Boolean = false
     @Volatile private var androidBuildProcess: Process? = null
     @Volatile private var androidBuildStopRequested: Boolean = false
+
+    /**
+     * SIVE 3.3 — the exclusive workspace build slot held by the running build, if any. Kept as a
+     * field (not a lambda scope) because the build runs in its own coroutine and must release the
+     * slot in a `finally` even when it fails or is cancelled.
+     */
+    @Volatile private var androidBuildClaim:
+        com.jarves.mh.multiagent.engine.VerificationParallelCoordinator.Claim? = null
     @Volatile private var androidLogcatProcess: Process? = null
     private var androidLogcatJob: kotlinx.coroutines.Job? = null
     private var diagnosticsJob: kotlinx.coroutines.Job? = null
@@ -2331,6 +2339,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        // SIVE 3.3: the dedup key only stops the *same* command over the same revision. A
+        // different task (e.g. "clean" then "assembleDebug") over the same workspace would still
+        // corrupt shared build outputs, so it must also take the workspace's exclusive build slot.
+        val buildSlot = com.jarves.mh.multiagent.engine.VerificationParallelCoordinator.buildSlot(
+            projectWorkspaceRoot(project),
+        )
+        val buildClaim = com.jarves.mh.multiagent.engine.VerificationParallelCoordinator.shared
+            .tryClaim(buildSlot)
+        if (buildClaim == null) {
+            com.jarves.mh.multiagent.engine.VerificationDeduplicator.finish(dedupKey)
+            _state.update {
+                it.copy(toastMessage = "มี build อื่นทำงานบนโปรเจกต์นี้อยู่ — รอให้เสร็จก่อน")
+            }
+            return
+        }
+        // Released in the build coroutine's finally, whether it succeeds, fails or is cancelled.
+        androidBuildClaim = buildClaim
         _state.update {
             it.copy(
                 androidBuildRunning = true,
@@ -2353,217 +2378,228 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var buildWorkspace: File? = null
             var finalOutput = ""
             var finalExitCode = -1
-            runCatching {
-                // GitHub Actions mode: build in CI, download the APK, then reuse the exact same
-                // success path (state, install-and-run, record) as a local build.
-                if (_state.value.buildApkOnGitHub && task != "clean") {
-                    val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
-                    val ciApk = ciWorkspace?.let { buildApkViaGitHub(it, task) }
-                    if (ciApk != null) {
-                        finalExitCode = 0
-                        finalOutput = "Built on GitHub Actions"
-                        return@runCatching ciApk
-                    }
-                }
-                val installed = installer.installedRuntime()
-                installer.ensureArm64NdkAndCmakeShims(installed.rootfs)
-                val workspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
-                    ?: error(str(R.string.vm_no_android_project))
-                buildWorkspace = workspace
-                if (task != "clean" &&
-                    ToolInstallPermissionReceiver.projectNeedsNativeNdk(workspace) &&
-                    !installer.isStackInstalled(DevStack.ANDROID_NDK)
-                ) {
-                    val autoStarted = ToolInstallPermissionReceiver.requestOrAutoInstallTool(
-                        context = getApplication(),
-                        stack = DevStack.ANDROID_NDK,
-                    )
-                    error(
-                        if (autoStarted) {
-                            "Android NDK & CMake is installing in the background. Retry build once ready."
-                        } else {
-                            "Project requires Android NDK & CMake. Tap Allow on the Android notification to install in background."
-                        },
-                    )
-                }
-                val resolvedTask = if (task == "assembleDebug") resolveDebugAssembleTask(workspace) else task
-                val tryOfflineFirst = task != "clean" && findDebugApk(workspace) != null
-
-                suspend fun runSingleGradleAttempt(offline: Boolean): Pair<Int, String> {
-                    val command = androidGradleShellCommand(
-                        root = workspace,
-                        task = resolvedTask,
-                        offline = offline,
-                        timeoutMinutes = if (offline) 8 else 15,
-                    )
-                    _state.update { current ->
-                        val header = if (offline || current.androidBuildLog.isBlank()) {
-                            "$ $command\n"
-                        } else {
-                            "${current.androidBuildLog}\n--- Offline cache miss, retrying online ---\n$ $command\n"
+            // SIVE 3.3: the exclusive build slot must be freed on every exit path, including
+            // coroutine cancellation (which skips `.also { }`), so `finally` owns the release.
+            try {
+                runCatching {
+                    // GitHub Actions mode: build in CI, download the APK, then reuse the exact same
+                    // success path (state, install-and-run, record) as a local build.
+                    if (_state.value.buildApkOnGitHub && task != "clean") {
+                        val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
+                        val ciApk = ciWorkspace?.let { buildApkViaGitHub(it, task) }
+                        if (ciApk != null) {
+                            finalExitCode = 0
+                            finalOutput = "Built on GitHub Actions"
+                            return@runCatching ciApk
                         }
-                        current.copy(
-                            androidBuildPhase = AndroidBuildPhase.BUILDING,
-                            androidBuildStage = AndroidBuildStage.RESOLVING,
-                            androidBuildMessage = if (task == "clean") str(R.string.an_cleaning_project) else str(R.string.an_running_assemble),
-                            androidBuildLog = header.takeLast(MAX_ANDROID_BUILD_LOG),
+                    }
+                    val installed = installer.installedRuntime()
+                    installer.ensureArm64NdkAndCmakeShims(installed.rootfs)
+                    val workspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
+                        ?: error(str(R.string.vm_no_android_project))
+                    buildWorkspace = workspace
+                    if (task != "clean" &&
+                        ToolInstallPermissionReceiver.projectNeedsNativeNdk(workspace) &&
+                        !installer.isStackInstalled(DevStack.ANDROID_NDK)
+                    ) {
+                        val autoStarted = ToolInstallPermissionReceiver.requestOrAutoInstallTool(
+                            context = getApplication(),
+                            stack = DevStack.ANDROID_NDK,
+                        )
+                        error(
+                            if (autoStarted) {
+                                "Android NDK & CMake is installing in the background. Retry build once ready."
+                            } else {
+                                "Project requires Android NDK & CMake. Tap Allow on the Android notification to install in background."
+                            },
                         )
                     }
-                    val process = installer.process(
-                        installed.proot, installed.rootfs, workspace, emptyMap(),
-                        listOf("/usr/bin/bash", "-lc", command),
-                        projectGuestRoot(project),
-                    )
-                    androidBuildProcess = process
-                    RuntimeTaskController.stopAction = ::cancelAndroidBuild
-                    val native = process as? NativeSpawnProcess ?: error(str(R.string.an_unsupported_build_process))
-                    var offset = 0L
-                    var pendingChunk = StringBuilder()
-                    var lastUiFlushMs = 0L
-                    while (process.isAlive || native.outputFile.length() > offset) {
-                        val available = native.outputFile.length() - offset
-                        if (available <= 0L) {
-                            if (pendingChunk.isNotEmpty()) {
-                                val flushText = pendingChunk.toString()
-                                pendingChunk.setLength(0)
-                                _state.update { current ->
-                                    val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
-                                    current.copy(
-                                        androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
-                                        androidBuildStage = nextStage,
-                                        androidBuildMessage = androidStageMessage(nextStage),
-                                    )
-                                }
-                            }
-                            Thread.sleep(100)
-                            continue
-                        }
-                        val bytes = ByteArray(minOf(available, 16L * 1024).toInt())
-                        val count = RandomAccessFile(native.outputFile, "r").use { file ->
-                            file.seek(offset)
-                            file.read(bytes)
-                        }
-                        if (count > 0) {
-                            offset += count
-                            pendingChunk.append(sanitizeTerminalOutput(bytes.decodeToString(0, count)))
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiFlushMs >= 150L) {
-                                lastUiFlushMs = now
-                                val flushText = pendingChunk.toString()
-                                pendingChunk.setLength(0)
-                                _state.update { current ->
-                                    val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
-                                    current.copy(
-                                        androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
-                                        androidBuildStage = nextStage,
-                                        androidBuildMessage = androidStageMessage(nextStage),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (pendingChunk.isNotEmpty()) {
-                        val flushText = pendingChunk.toString()
+                    val resolvedTask = if (task == "assembleDebug") resolveDebugAssembleTask(workspace) else task
+                    val tryOfflineFirst = task != "clean" && findDebugApk(workspace) != null
+
+                    suspend fun runSingleGradleAttempt(offline: Boolean): Pair<Int, String> {
+                        val command = androidGradleShellCommand(
+                            root = workspace,
+                            task = resolvedTask,
+                            offline = offline,
+                            timeoutMinutes = if (offline) 8 else 15,
+                        )
                         _state.update { current ->
-                            val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
+                            val header = if (offline || current.androidBuildLog.isBlank()) {
+                                "$ $command\n"
+                            } else {
+                                "${current.androidBuildLog}\n--- Offline cache miss, retrying online ---\n$ $command\n"
+                            }
                             current.copy(
-                                androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
-                                androidBuildStage = nextStage,
-                                androidBuildMessage = androidStageMessage(nextStage),
+                                androidBuildPhase = AndroidBuildPhase.BUILDING,
+                                androidBuildStage = AndroidBuildStage.RESOLVING,
+                                androidBuildMessage = if (task == "clean") str(R.string.an_cleaning_project) else str(R.string.an_running_assemble),
+                                androidBuildLog = header.takeLast(MAX_ANDROID_BUILD_LOG),
                             )
                         }
+                        val process = installer.process(
+                            installed.proot, installed.rootfs, workspace, emptyMap(),
+                            listOf("/usr/bin/bash", "-lc", command),
+                            projectGuestRoot(project),
+                        )
+                        androidBuildProcess = process
+                        RuntimeTaskController.stopAction = ::cancelAndroidBuild
+                        val native = process as? NativeSpawnProcess ?: error(str(R.string.an_unsupported_build_process))
+                        var offset = 0L
+                        var pendingChunk = StringBuilder()
+                        var lastUiFlushMs = 0L
+                        while (process.isAlive || native.outputFile.length() > offset) {
+                            val available = native.outputFile.length() - offset
+                            if (available <= 0L) {
+                                if (pendingChunk.isNotEmpty()) {
+                                    val flushText = pendingChunk.toString()
+                                    pendingChunk.setLength(0)
+                                    _state.update { current ->
+                                        val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
+                                        current.copy(
+                                            androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
+                                            androidBuildStage = nextStage,
+                                            androidBuildMessage = androidStageMessage(nextStage),
+                                        )
+                                    }
+                                }
+                                Thread.sleep(100)
+                                continue
+                            }
+                            val bytes = ByteArray(minOf(available, 16L * 1024).toInt())
+                            val count = RandomAccessFile(native.outputFile, "r").use { file ->
+                                file.seek(offset)
+                                file.read(bytes)
+                            }
+                            if (count > 0) {
+                                offset += count
+                                pendingChunk.append(sanitizeTerminalOutput(bytes.decodeToString(0, count)))
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiFlushMs >= 150L) {
+                                    lastUiFlushMs = now
+                                    val flushText = pendingChunk.toString()
+                                    pendingChunk.setLength(0)
+                                    _state.update { current ->
+                                        val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
+                                        current.copy(
+                                            androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
+                                            androidBuildStage = nextStage,
+                                            androidBuildMessage = androidStageMessage(nextStage),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (pendingChunk.isNotEmpty()) {
+                            val flushText = pendingChunk.toString()
+                            _state.update { current ->
+                                val nextStage = inferAndroidBuildStage(flushText, current.androidBuildStage)
+                                current.copy(
+                                    androidBuildLog = (current.androidBuildLog + flushText).takeLast(MAX_ANDROID_BUILD_LOG),
+                                    androidBuildStage = nextStage,
+                                    androidBuildMessage = androidStageMessage(nextStage),
+                                )
+                            }
+                        }
+                        val code = process.waitFor()
+                        val output = sanitizeTerminalOutput(native.outputFile.readTailText(MAX_PROCESS_OUTPUT_BYTES))
+                        return code to output
                     }
-                    val code = process.waitFor()
-                    val output = sanitizeTerminalOutput(native.outputFile.readTailText(MAX_PROCESS_OUTPUT_BYTES))
-                    return code to output
-                }
 
-                var (exitCode, buildOutput) = runSingleGradleAttempt(offline = tryOfflineFirst)
-                if (exitCode != 0 && !androidBuildStopRequested && tryOfflineFirst && isMissingCachedDependencyError(buildOutput)) {
-                    val retryResult = runSingleGradleAttempt(offline = false)
-                    exitCode = retryResult.first
-                    buildOutput = retryResult.second
-                }
-                finalExitCode = exitCode
-                finalOutput = buildOutput
-                if (androidBuildStopRequested) throw java.util.concurrent.CancellationException("Build cancelled")
-                check(exitCode == 0) {
-                    diagnoseAndroidBuildFailure(buildOutput, exitCode)
-                }
-                if (task == "clean") null else {
-                    _state.update { it.copy(androidBuildStage = AndroidBuildStage.FINDING_APK, androidBuildMessage = str(R.string.an_finding_apk)) }
-                    val builtApk = findDebugApk(workspace) ?: error(str(R.string.an_no_debug_apk_found))
-                    publishCanonicalDebugApk(workspace, builtApk)
-                }
-            }.onSuccess { apk ->
-                val shouldInstallAndRun = apk != null && action == AndroidAction.BUILD_AND_RUN
-                val message = if (apk == null) str(R.string.an_project_cleaned) else str(R.string.an_debug_apk_built)
-                val buildCompletedAt = System.currentTimeMillis()
-                withContext(Dispatchers.Main) {
-                    _state.update { current ->
-                        val duration = (buildCompletedAt - startedAt).coerceAtLeast(1L)
-                        val recentDurations = if (apk != null) {
-                            (current.androidBuildRecentDurationsMillis + duration).takeLast(5)
-                        } else current.androidBuildRecentDurationsMillis
-                        current.copy(
-                            androidBuildRunning = shouldInstallAndRun,
-                            androidBuildPhase = AndroidBuildPhase.SUCCEEDED,
-                            androidBuildStage = if (shouldInstallAndRun) AndroidBuildStage.INSTALLING else AndroidBuildStage.COMPLETE,
-                            androidBuildMessage = message,
-                            androidBuildIssues = emptyList(),
-                            androidBuildFinishedAtMillis = buildCompletedAt,
-                            androidBuildApkPath = apk?.absolutePath,
-                            androidBuildApkSizeBytes = apk?.length(),
-                            androidBuildRecentDurationsMillis = recentDurations,
-                            toastMessage = message,
-                        )
+                    var (exitCode, buildOutput) = runSingleGradleAttempt(offline = tryOfflineFirst)
+                    if (exitCode != 0 && !androidBuildStopRequested && tryOfflineFirst && isMissingCachedDependencyError(buildOutput)) {
+                        val retryResult = runSingleGradleAttempt(offline = false)
+                        exitCode = retryResult.first
+                        buildOutput = retryResult.second
                     }
-                    saveAndroidBuildRecord(project.id)
-                    refreshAndroidApkInfo()
-                }
-                finishAndroidBuildForegroundService(project, message, failed = false)
-                if (shouldInstallAndRun) beginAndroidInstall(apk!!, launch = true, action = action)
-            }.onFailure { error ->
-                val cancelled = error is java.util.concurrent.CancellationException || androidBuildStopRequested
-                val message = if (cancelled) str(R.string.an_build_cancelled) else error.message?.let { localizedAndroidBuildText(AppStrings.context(getApplication()), it) } ?: str(R.string.an_could_not_build_apk)
-                val issues = if (cancelled) emptyList() else buildWorkspace?.let {
-                    parseAndroidBuildIssues(finalOutput.ifBlank { message }, it, finalExitCode)
-                }.orEmpty().ifEmpty { listOf(AndroidBuildIssue(title = str(R.string.android_build_failed_title), detail = message)) }
-                withContext(Dispatchers.Main) {
-                    _state.update {
-                        it.copy(
-                            androidBuildRunning = false,
-                            androidBuildPhase = if (cancelled) AndroidBuildPhase.CANCELLED else AndroidBuildPhase.FAILED,
-                            androidBuildStage = if (cancelled) AndroidBuildStage.CANCELLED else AndroidBuildStage.FAILED,
-                            androidBuildMessage = message,
-                            androidBuildIssues = issues,
-                            androidBuildFinishedAtMillis = System.currentTimeMillis(),
-                            toastMessage = message,
-                        )
+                    finalExitCode = exitCode
+                    finalOutput = buildOutput
+                    if (androidBuildStopRequested) throw java.util.concurrent.CancellationException("Build cancelled")
+                    check(exitCode == 0) {
+                        diagnoseAndroidBuildFailure(buildOutput, exitCode)
                     }
-                    saveAndroidBuildRecord(project.id)
-                }
-                finishAndroidBuildForegroundService(project, message, failed = !cancelled, cancelled = cancelled)
-            }.also {
-                runCatching {
-                    val elapsed = System.currentTimeMillis() - startedAt
-                    com.jarves.mh.multiagent.engine.VerificationMetricsStore.record("android:${project.id}") { m ->
-                        m.copy(totalDurationMs = m.totalDurationMs + elapsed, buildDurationMs = m.buildDurationMs + elapsed)
+                    if (task == "clean") null else {
+                        _state.update { it.copy(androidBuildStage = AndroidBuildStage.FINDING_APK, androidBuildMessage = str(R.string.an_finding_apk)) }
+                        val builtApk = findDebugApk(workspace) ?: error(str(R.string.an_no_debug_apk_found))
+                        publishCanonicalDebugApk(workspace, builtApk)
                     }
-                }
-                com.jarves.mh.multiagent.engine.VerificationDeduplicator.finish(dedupKey)
-                androidBuildProcess = null
-                androidBuildStopRequested = false
-                RuntimeTaskController.stopAction = null
-                steeringToFollowUp = false
-                if (pendingFollowUps.isNotEmpty()) {
-                    viewModelScope.launch {
-                        delay(150)
-                        if (!_state.value.isRunning && !_state.value.androidBuildRunning && !_state.value.projectTerminalRunning) {
-                            startNextFollowUp()
+                }.onSuccess { apk ->
+                    val shouldInstallAndRun = apk != null && action == AndroidAction.BUILD_AND_RUN
+                    val message = if (apk == null) str(R.string.an_project_cleaned) else str(R.string.an_debug_apk_built)
+                    val buildCompletedAt = System.currentTimeMillis()
+                    withContext(Dispatchers.Main) {
+                        _state.update { current ->
+                            val duration = (buildCompletedAt - startedAt).coerceAtLeast(1L)
+                            val recentDurations = if (apk != null) {
+                                (current.androidBuildRecentDurationsMillis + duration).takeLast(5)
+                            } else current.androidBuildRecentDurationsMillis
+                            current.copy(
+                                androidBuildRunning = shouldInstallAndRun,
+                                androidBuildPhase = AndroidBuildPhase.SUCCEEDED,
+                                androidBuildStage = if (shouldInstallAndRun) AndroidBuildStage.INSTALLING else AndroidBuildStage.COMPLETE,
+                                androidBuildMessage = message,
+                                androidBuildIssues = emptyList(),
+                                androidBuildFinishedAtMillis = buildCompletedAt,
+                                androidBuildApkPath = apk?.absolutePath,
+                                androidBuildApkSizeBytes = apk?.length(),
+                                androidBuildRecentDurationsMillis = recentDurations,
+                                toastMessage = message,
+                            )
+                        }
+                        saveAndroidBuildRecord(project.id)
+                        refreshAndroidApkInfo()
+                    }
+                    finishAndroidBuildForegroundService(project, message, failed = false)
+                    if (shouldInstallAndRun) beginAndroidInstall(apk!!, launch = true, action = action)
+                }.onFailure { error ->
+                    val cancelled = error is java.util.concurrent.CancellationException || androidBuildStopRequested
+                    val message = if (cancelled) str(R.string.an_build_cancelled) else error.message?.let { localizedAndroidBuildText(AppStrings.context(getApplication()), it) } ?: str(R.string.an_could_not_build_apk)
+                    val issues = if (cancelled) emptyList() else buildWorkspace?.let {
+                        parseAndroidBuildIssues(finalOutput.ifBlank { message }, it, finalExitCode)
+                    }.orEmpty().ifEmpty { listOf(AndroidBuildIssue(title = str(R.string.android_build_failed_title), detail = message)) }
+                    withContext(Dispatchers.Main) {
+                        _state.update {
+                            it.copy(
+                                androidBuildRunning = false,
+                                androidBuildPhase = if (cancelled) AndroidBuildPhase.CANCELLED else AndroidBuildPhase.FAILED,
+                                androidBuildStage = if (cancelled) AndroidBuildStage.CANCELLED else AndroidBuildStage.FAILED,
+                                androidBuildMessage = message,
+                                androidBuildIssues = issues,
+                                androidBuildFinishedAtMillis = System.currentTimeMillis(),
+                                toastMessage = message,
+                            )
+                        }
+                        saveAndroidBuildRecord(project.id)
+                    }
+                    finishAndroidBuildForegroundService(project, message, failed = !cancelled, cancelled = cancelled)
+                }.also {
+                    runCatching {
+                        val elapsed = System.currentTimeMillis() - startedAt
+                        com.jarves.mh.multiagent.engine.VerificationMetricsStore.record("android:${project.id}") { m ->
+                            m.copy(totalDurationMs = m.totalDurationMs + elapsed, buildDurationMs = m.buildDurationMs + elapsed)
+                        }
+                    }
+                    androidBuildProcess = null
+                    androidBuildStopRequested = false
+                    RuntimeTaskController.stopAction = null
+                    steeringToFollowUp = false
+                    if (pendingFollowUps.isNotEmpty()) {
+                        viewModelScope.launch {
+                            delay(150)
+                            if (!_state.value.isRunning && !_state.value.androidBuildRunning && !_state.value.projectTerminalRunning) {
+                                startNextFollowUp()
+                            }
                         }
                     }
                 }
+            } finally {
+                // Runs on success, failure, early return AND cancellation: the build guards must
+                // never leak, or every later build on this project would be refused forever.
+                com.jarves.mh.multiagent.engine.VerificationDeduplicator.finish(dedupKey)
+                androidBuildClaim?.let {
+                    com.jarves.mh.multiagent.engine.VerificationParallelCoordinator.shared.release(it)
+                }
+                androidBuildClaim = null
             }
         }
     }
