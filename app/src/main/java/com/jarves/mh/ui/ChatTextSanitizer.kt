@@ -25,6 +25,29 @@ package com.jarves.mh.ui
 object ChatTextSanitizer {
 
     private const val TOOL_ID = "[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*"
+    /**
+     * Raw tool markers must never reach the Owner. A model that drops the `name="…"` attribute
+     * used to have its whole `[TOOL_CALL args={…}]` block rendered as chat text.
+     */
+    private val RAW_TOOL_BLOCK = Regex(
+        """\[(?:TOOL_CALL|TOOL_RESULT)\b[^\]]*(?:\{[^}]*\})?[^\]]*\]""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+
+    /** Removes raw tool markers (and any trailing dangling text they leave) from displayed text. */
+    fun stripRawToolMarkers(text: String): String {
+        if (!text.contains("[TOOL_CALL", ignoreCase = true) && !text.contains("[TOOL_RESULT", ignoreCase = true)) {
+            return text
+        }
+        return RAW_TOOL_BLOCK.replace(text, " ")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+    }
+
 
     /** Whole lines that are nothing but tool/file-work narration. */
     private val TOOL_CHATTER_LINE = Regex(

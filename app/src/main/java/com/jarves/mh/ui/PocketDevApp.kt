@@ -7977,7 +7977,7 @@ private fun MessageBubble(message: ChatMessage, onRunInTerminal: (String) -> Uni
                         )
                     } else {
                         MarkdownText(
-                            markdown = renderedText,
+                            markdown = ChatTextSanitizer.stripRawToolMarkers(renderedText),
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
                             color = MaterialTheme.colorScheme.onSurface,
                             onRunCode = onRunInTerminal,

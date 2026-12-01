@@ -98,6 +98,25 @@ data class CommandExecutionResult(
  * In JVM unit/integration tests, backed by a real local shell runner or controlled test runner.
  */
 fun interface WorkspaceCommandRunner {
+
+    /** Infers the intended tool from the argument keys when the model omits the name. */
+    private fun inferToolName(argsJson: String): String {
+        val keys = Regex("""["']([A-Za-z_]+)["']\s*:""").findAll(argsJson).map { it.groupValues[1] }.toSet()
+        return when {
+            "command" in keys -> "run_command"
+            "url" in keys && "limit" in keys -> "web_extract_links"
+            "url" in keys -> "web_read_page"
+            "query" in keys && "limit" in keys && "start_line" !in keys -> "web_search"
+            "query" in keys -> "search_files"
+            "max_depth" in keys -> "list_dir"
+            "old_string" in keys || "target" in keys || "replacement" in keys -> "edit_file"
+            "content" in keys && "path" in keys -> "write_file"
+            "start_line" in keys || "end_line" in keys -> "read_file"
+            "path" in keys -> "read_file"
+            else -> ""
+        }
+    }
+
     suspend fun run(
         workspaceDir: File,
         projectSlug: String,
@@ -1146,7 +1165,11 @@ data class AgenticLoopResult(
  * loop as Single Project CLI agents.
  */
 object AgenticToolLoop {
-    private val toolCallHeaderRegex = Regex("""\[TOOL_CALL\s+name="([^"]+)"\s+args=""")
+    // Tolerant header: the tool name is optional. Models sometimes emit
+    // [TOOL_CALL args={...}] with no name; the name is then inferred from the argument shape
+    // instead of dumping the raw marker into the chat.
+    private val toolCallHeaderRegex = Regex("""\[TOOL_CALL\b([^\]]*?)args\s*=\s*""", setOf(RegexOption.IGNORE_CASE))
+    private val toolNameAttrRegex = Regex("""name\s*=\s*["']([^"']+)["']""", setOf(RegexOption.IGNORE_CASE))
 
     /**
      * Parses `[TOOL_CALL name="..." args={...}]` blocks supporting multi-line JSON objects
@@ -1157,7 +1180,9 @@ object AgenticToolLoop {
         var searchFrom = 0
         while (results.size < maxCalls && searchFrom < text.length) {
             val match = toolCallHeaderRegex.find(text, searchFrom) ?: break
-            val toolName = match.groupValues[1].trim()
+            val attributes = match.groupValues[1]
+            var toolName = toolNameAttrRegex.find(attributes)?.groupValues?.get(1)?.trim()
+                ?: attributes.trim().trim('"', '\'', ' ').takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_]+")) }.orEmpty()
             val jsonStart = match.range.last + 1
             if (jsonStart >= text.length || text[jsonStart] != '{') {
                 searchFrom = match.range.last + 1
@@ -1194,6 +1219,7 @@ object AgenticToolLoop {
             }
             if (jsonEnd > jsonStart) {
                 val argsJson = text.substring(jsonStart, jsonEnd + 1)
+                if (toolName.isBlank()) toolName = inferToolName(argsJson)
                 results.add(toolName to argsJson)
                 searchFrom = jsonEnd + 1
             } else {
