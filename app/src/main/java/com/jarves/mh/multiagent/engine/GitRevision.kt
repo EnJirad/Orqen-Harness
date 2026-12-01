@@ -38,6 +38,29 @@ object GitRevision {
         return status.lineSequence().any { it.isNotBlank() }
     }
 
+    /**
+     * A deterministic stand-in revision for a workspace with no git metadata.
+     *
+     * A non-git workspace has no commit, but it is not an *unresolvable* target: reviews of the same
+     * unchanged content must still agree with each other and must still be invalidated when the
+     * content changes. Hashing the content-derived fingerprint gives a stable identity for the
+     * working tree, which lets the review gate keep its guarantees instead of deadlocking every
+     * review into an endless reject/repair loop on a legitimate project.
+     */
+    fun syntheticCommitSha(fingerprint: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("orqen-worktree:$fingerprint".toByteArray(Charsets.UTF_8))
+        return "wt-" + digest.joinToString("") { "%02x".format(it) }.take(40)
+    }
+
+    /**
+     * The revision to verify a workspace against: its HEAD when it is a git checkout, otherwise a
+     * synthetic content fingerprint. Null only when neither can be established, which callers must
+     * treat as a failure rather than an approval.
+     */
+    fun resolveVerificationTarget(workspaceDir: File, fingerprint: String): String? =
+        readHeadCommit(workspaceDir) ?: syntheticCommitSha(fingerprint)
+
     fun shortSha(sha: String?): String {
         val clean = sha?.trim().orEmpty()
         return if (clean.length <= 7) clean else clean.take(7)

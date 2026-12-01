@@ -207,7 +207,18 @@ data class ReviewTestEvidence(
  * Timeout, error, malformed output, missing evidence and commit mismatch all fail closed.
  */
 object ReviewEvidenceGate {
-    data class Decision(val approved: Boolean, val status: ReviewStatus, val reason: String?)
+    data class Decision(
+        val approved: Boolean,
+        val status: ReviewStatus,
+        val reason: String?,
+        /**
+         * True when the rejection is caused by the reviewer's verdict or by evidence the reviewer
+         * could still produce on another attempt. False when the failure is structural — the
+         * verification target itself cannot be established — because no amount of developer rework
+         * can change that, and cycling developer steps against it would loop forever.
+         */
+        val repairable: Boolean = true,
+    )
 
     fun evaluate(
         parsed: ParsedReview,
@@ -281,10 +292,13 @@ object ReviewEvidenceGate {
         }
         if (reviewedCommitSha.isNullOrBlank() || expectedCommitSha.isNullOrBlank()) {
             // Fail closed: an approval that cannot be tied to a revision is not evidence of anything.
+            // This is not repairable by the developer: the defect is in the verification target,
+            // not in the code under review.
             return Decision(
                 false,
                 ReviewStatus.NEEDS_INFO,
                 "Approval requires a reviewed commit and a verification target commit; one of them is missing.",
+                repairable = false,
             )
         }
         if (!reviewedCommitSha.equals(expectedCommitSha, ignoreCase = true)) {

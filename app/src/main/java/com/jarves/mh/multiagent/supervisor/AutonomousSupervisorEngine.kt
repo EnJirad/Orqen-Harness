@@ -918,7 +918,18 @@ class AutonomousSupervisorEngine(
                                     val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
                                     val changed = (out.modifiedFiles + checkpointManager.diffSnapshots(beforeSnap, afterSnap)).distinct()
                                     val verOutcome = out.verificationSpec?.let { ResultVerifier.verify(workspaceDir, out.summary, it) }
-                                    val passed = out.success && (verOutcome == null || verOutcome.passed)
+                                    // A review step that rejected the work must not be recorded as a
+                                    // completed parallel step: doing so silently discards the rejection
+                                    // (no dev fix, no re-review, no REVISION_REQUESTED audit entry) and
+                                    // lets the task complete on work the reviewer refused.
+                                    // Test evidence takes precedence over the verdict: a reviewer that ran
+                                    // the suite and recorded a failure has produced a test failure, which
+                                    // must drive the fix-and-retest path rather than a "review again" loop.
+                                    val hasFailingTest = out.testEvidence.any {
+                                        it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
+                                    }
+                                    val reviewRejected = runStep.requiresReview && !out.reviewApproved && !hasFailingTest
+                                    val passed = out.success && !reviewRejected && (verOutcome == null || verOutcome.passed)
                                     persistStepVerificationEvidence(taskId, runStep, out, changed)
                                     if (passed) {
                                         val cp = checkpointManager.buildCheckpoint(taskId, runStep.stepId, workspaceDir, changed, out.summary)
@@ -960,6 +971,122 @@ class AutonomousSupervisorEngine(
                                                 totalSteps = allSteps.size,
                                             ),
                                         )
+                                    } else if (reviewRejected) {
+                                        // A reviewer's rejection is a verdict about the work, not a
+                                        // provider failure. Re-running the reviewer on another model
+                                        // would silently replace the rejection with a fresh (possibly
+                                        // approving) answer, so the verdict is persisted and the step is
+                                        // left READY for the sequential path below, which schedules the
+                                        // developer fix + re-review and records REVISION_REQUESTED.
+                                        taskStore.upsertStep(
+                                            runStep.copy(
+                                                status = StepStatus.READY,
+                                                outputSummary = "REVIEW_REJECTED: ${out.reviewFeedback ?: out.summary}",
+                                                completedAt = nowProvider(),
+                                            ),
+                                        )
+                                    } else if (hasFailingTest) {
+                                        // Real failing test evidence is a code defect, not a provider
+                                        // failure. Rotating models would re-run the reviewer against the
+                                        // same broken code and never schedule the fix, so the developer
+                                        // fix + retest steps are created directly, mirroring the
+                                        // sequential path and recording TEST_FAILED for the audit trail.
+                                        parallelRecoveryMutex.withLock {
+                                            if (changed.isNotEmpty()) {
+                                                val partialCp = checkpointManager.buildCheckpoint(
+                                                    taskId = taskId,
+                                                    stepId = runStep.stepId,
+                                                    workspaceDir = workspaceDir,
+                                                    modifiedFiles = changed,
+                                                    contextSummary = "Partial progress preserved before test-failure repair: ${changed.joinToString()}",
+                                                )
+                                                taskStore.insertCheckpoint(partialCp)
+                                            }
+                                            val lastTestEv = out.testEvidence.lastOrNull()
+                                            val detailedFailure = buildString {
+                                                appendLine("Fix test failures reported by ${prof.displayName} on '${runStep.title}':")
+                                                if (lastTestEv != null) {
+                                                    appendLine("Command: ${lastTestEv.command}")
+                                                    appendLine("Exit code: ${lastTestEv.exitCode}")
+                                                    if (lastTestEv.stderr.isNotBlank()) appendLine("STDERR: ${lastTestEv.stderr.take(600)}")
+                                                    if (lastTestEv.stdout.isNotBlank()) appendLine("STDOUT: ${lastTestEv.stdout.take(600)}")
+                                                } else {
+                                                    appendLine(verOutcome?.details ?: out.summary.take(500))
+                                                }
+                                            }.trim()
+                                            val nextSeq = (taskStore.listStepsForTask(taskId).maxOfOrNull { it.sequenceNumber } ?: runStep.sequenceNumber) + 1
+                                            val leaderForFix = teamProfiles.firstOrNull {
+                                                "lead" in it.capabilities || "architect" in it.capabilities
+                                            }?.agentId
+                                            val fixAgent = capabilityResolver.selectBestAgent(
+                                                candidates = teamProfiles,
+                                                requiredCapabilities = setOf("code"),
+                                                excludeAgentIds = setOfNotNull(prof.agentId, leaderForFix),
+                                            ) ?: capabilityResolver.selectBestAgent(
+                                                candidates = teamProfiles,
+                                                requiredCapabilities = setOf("code"),
+                                                excludeAgentIds = setOf(prof.agentId),
+                                            ) ?: prof
+                                            val fixStep = TaskStepEntity(
+                                                taskId = taskId,
+                                                sequenceNumber = nextSeq,
+                                                title = "Fix failing tests: ${runStep.title}",
+                                                description = detailedFailure,
+                                                assignedAgentId = fixAgent.agentId,
+                                                status = StepStatus.READY,
+                                                dependencies = listOf(runStep.stepId),
+                                                targetFiles = runStep.targetFiles,
+                                                requiresReview = false,
+                                                partId = runStep.partId,
+                                            )
+                                            val retestStep = TaskStepEntity(
+                                                taskId = taskId,
+                                                sequenceNumber = nextSeq + 1,
+                                                title = "Re-run verification tests",
+                                                description = "Run REAL tests via run_command and verify exit code 0 for ${task.title}",
+                                                assignedAgentId = prof.agentId,
+                                                status = StepStatus.PENDING,
+                                                dependencies = listOf(fixStep.stepId),
+                                                targetFiles = runStep.targetFiles,
+                                                requiresReview = runStep.requiresReview,
+                                                partId = runStep.partId,
+                                            )
+                                            recoveryEngine.recordDecision(
+                                                SupervisorDecisionRecord(
+                                                    taskId = taskId,
+                                                    stepId = runStep.stepId,
+                                                    agentId = fixAgent.agentId,
+                                                    executionId = execId,
+                                                    decisionType = SupervisorDecisionType.TEST_FAILED,
+                                                    reason = "Automated tests failed on '${runStep.title}'; scheduling automatic fix & retest.",
+                                                    evidence = out.summary.take(240),
+                                                    actionTaken = "Assign fix step to ${fixAgent.agentId} and re-run verification",
+                                                    result = "SCHEDULED",
+                                                ),
+                                            )
+                                            communicationManager.sendDirect(
+                                                taskId = taskId,
+                                                fromAgentId = prof.agentId,
+                                                toAgentId = fixAgent.agentId,
+                                                type = AgentMessageKind.CHANGE_REQUEST,
+                                                content = detailedFailure,
+                                                relatedStepId = runStep.stepId,
+                                            )
+                                            taskStore.runInTransaction {
+                                                taskStore.upsertStep(
+                                                    runStep.copy(
+                                                        status = StepStatus.COMPLETED,
+                                                        outputSummary = "TESTS_FAILED: ${out.summary}",
+                                                        completedAt = nowProvider(),
+                                                    ),
+                                                )
+                                                taskStore.updateExecution(
+                                                    execRec.copy(executionStatus = "TESTS_FAILED", completedAt = nowProvider()),
+                                                )
+                                                taskStore.upsertStep(fixStep)
+                                                taskStore.upsertStep(retestStep)
+                                            }
+                                        }
                                     } else {
                                         parallelRecoveryMutex.withLock {
                                             if (changed.isNotEmpty()) {
@@ -1063,7 +1190,15 @@ class AutonomousSupervisorEngine(
                     continue
                 }
 
-                val nextStep = runnableSteps.firstOrNull()
+                // A review step that a parallel worker already rejected must not be re-run: asking the
+                // reviewer again lets a later "approved" answer silently erase the rejection. Its
+                // persisted verdict is delivered to the sequential rejection path, which schedules the
+                // developer fix and records REVISION_REQUESTED. It is preferred over any other runnable
+                // step so the rejection is resolved before the batch moves on.
+                val persistedRejection = runnableSteps.firstOrNull {
+                    it.requiresReview && it.outputSummary.orEmpty().startsWith("REVIEW_REJECTED:")
+                }
+                val nextStep = persistedRejection ?: runnableSteps.firstOrNull()
 
                 if (nextStep == null) {
                     // All currently planned steps finished -> run Independent Completion Verifier!
@@ -1362,18 +1497,33 @@ class AutonomousSupervisorEngine(
 
                 val stepExecStartMs = nowProvider()
                 val accessibleImages = TaskAttachmentCodec.resolveAccessibleFiles(task.taskMemory, workspaceDir)
+                // A verdict already produced by a parallel worker is delivered, not re-asked. Asking
+                // the reviewer again would let a later approval erase a recorded rejection.
+                val persistedReviewVerdict = runningStep
+                    .takeIf { it.requiresReview }
+                    ?.outputSummary
+                    ?.takeIf { it.startsWith("REVIEW_REJECTED:") }
                 val output = try {
-                    adapter.executeStep(
-                        StepExecutionInput(
-                            task = task,
-                            step = runningStep,
-                            agent = AgentProfileMapper.toDynamicProfile(agentProfile),
-                            workspaceDir = workspaceDir,
-                            compactContext = compactContext,
-                            latestCheckpoint = latestCheckpoint,
-                            imageFiles = accessibleImages,
-                        ),
-                    )
+                    if (persistedReviewVerdict != null) {
+                        StepExecutionOutput(
+                            success = true,
+                            summary = persistedReviewVerdict,
+                            reviewApproved = false,
+                            reviewFeedback = persistedReviewVerdict.removePrefix("REVIEW_REJECTED:").trim(),
+                        )
+                    } else {
+                        adapter.executeStep(
+                            StepExecutionInput(
+                                task = task,
+                                step = runningStep,
+                                agent = AgentProfileMapper.toDynamicProfile(agentProfile),
+                                workspaceDir = workspaceDir,
+                                compactContext = compactContext,
+                                latestCheckpoint = latestCheckpoint,
+                                imageFiles = accessibleImages,
+                            ),
+                        )
+                    }
                 } catch (cancel: CancellationException) {
                     assignmentLedger.releaseActive(assignmentEnvelope.assignmentId)
                     healthMonitor.recordEvent(
@@ -1440,7 +1590,15 @@ class AutonomousSupervisorEngine(
 
                 // P0 Fix: Explicit REVIEW_REJECTED must always route to the Developer fix + Re-Review
                 // cycle even if tests failed or were not yet passing (verificationFailed == true).
-                val isExplicitReviewRejection = output.success && runningStep.requiresReview && !output.reviewApproved
+                // A reviewer that ran the tests and recorded a FAILING result has produced a test
+                // failure, not a review verdict: the evidence must drive the fix-and-retest path below.
+                // Treating it as a review rejection would hide the real failing test behind a "please
+                // review differently" loop that can never make the suite pass.
+                val hasFailingTestEvidence = output.testEvidence.any {
+                    it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
+                }
+                val isExplicitReviewRejection = output.success && runningStep.requiresReview &&
+                    !output.reviewApproved && !hasFailingTestEvidence
                 if (output.success && (!verificationFailed || isExplicitReviewRejection)) {
                     assignmentLedger.validateAndComplete(
                         assignmentId = assignmentEnvelope.assignmentId,
@@ -1464,6 +1622,61 @@ class AutonomousSupervisorEngine(
 
                     // Handle Reviewer Rejection -> schedule corrective Dev fix + Re-Review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
+                        // A reviewer that says "approved" but supplies no real test evidence is not a
+                        // code defect: there is nothing for the developer to fix. Scheduling a dev
+                        // repair round would find no file to change, waste the entire repair budget
+                        // and end with a misleading "repair round limit reached" explanation. The
+                        // truthful diagnosis is that verification evidence is missing.
+                        val missingEvidenceReason = missingTestEvidenceReason(verificationOutcome, output.summary)
+                        if (missingEvidenceReason != null) {
+                            val evidenceRecheck = verificationCycle.beginEvidenceRecheck()
+                            if (!evidenceRecheck.allowed) {
+                                taskStore.upsertStep(
+                                    runningStep.copy(
+                                        status = StepStatus.BLOCKED,
+                                        outputSummary = "MISSING_TEST_EVIDENCE: $missingEvidenceReason",
+                                        completedAt = nowProvider(),
+                                    ),
+                                )
+                                return blockTask(task, "$missingEvidenceReason Escalated: ${evidenceRecheck.reason}")
+                            }
+                            val nextSeq = (allSteps.maxOfOrNull { it.sequenceNumber } ?: 0) + 1
+                            val recheckStep = TaskStepEntity(
+                                taskId = taskId,
+                                sequenceNumber = nextSeq,
+                                title = "Run real verification tests: ${runningStep.title}",
+                                description = "The previous review approved the work but produced no real test " +
+                                    "execution evidence. Run the actual test command and report its exit code. " +
+                                    "Prose 'TESTS_PASSED' is never accepted as proof.",
+                                assignedAgentId = agentProfile.agentId,
+                                status = StepStatus.PENDING,
+                                dependencies = listOf(runningStep.stepId),
+                                targetFiles = runningStep.targetFiles,
+                                requiresReview = runningStep.requiresReview,
+                                partId = runningStep.partId,
+                            )
+                            taskStore.runInTransaction {
+                                taskStore.upsertStep(
+                                    runningStep.copy(
+                                        status = StepStatus.COMPLETED,
+                                        outputSummary = "MISSING_TEST_EVIDENCE: $missingEvidenceReason",
+                                        completedAt = nowProvider(),
+                                    ),
+                                )
+                                taskStore.updateExecution(execRecord.copy(executionStatus = "MISSING_TEST_EVIDENCE", completedAt = nowProvider()))
+                                taskStore.upsertStep(recheckStep)
+                                taskStore.insertTaskEvent(
+                                    TaskEventEntity(
+                                        taskId = taskId,
+                                        stepId = runningStep.stepId,
+                                        eventType = "VERIFICATION_EVIDENCE_MISSING",
+                                        eventPayload = missingEvidenceReason,
+                                    ),
+                                )
+                            }
+                            retryGate.release(retryScopeKey)
+                            continue
+                        }
                         val finding = ActionableFinding(
                             summary = (output.reviewFeedback ?: output.summary).take(600),
                             file = runningStep.targetFiles.firstOrNull(),
@@ -2554,6 +2767,29 @@ class AutonomousSupervisorEngine(
         if (plan.preservedModifiedFiles.isNotEmpty()) {
             appendLine("PRESERVED MODIFIED FILES (inspect diff before overlapping edits): ${plan.preservedModifiedFiles.joinToString(", ")}")
         }
+    }
+
+    /**
+     * Returns a human-readable reason when a review step failed *only* because the reviewer claimed
+     * approval while supplying no real test evidence — or null when the failure is something a
+     * developer repair could actually address.
+     *
+     * Two conditions must both hold, so a legitimate rejection is never mislabelled:
+     *  - the reviewer's own verdict was an approval (re-parsed from the raw output), and
+     *  - the verification failure is the missing-evidence verdict from [ResultVerifier].
+     *
+     * In that case there is no code defect to fix: the defect is that verification was never
+     * performed. Sending the developer on a repair round would find nothing to change, exhaust the
+     * repair budget, and report a misleading "repair round limit reached" instead of the truth.
+     */
+    private fun missingTestEvidenceReason(outcome: VerificationOutcome?, reviewerOutput: String): String? {
+        if (outcome == null || outcome.mode != VerificationMode.TEST_VERIFICATION) return null
+        val details = outcome.details.orEmpty()
+        val isMissingEvidence = details.contains("no real TestExecutionEvidence", ignoreCase = true) &&
+            !details.contains("Test execution failed", ignoreCase = true)
+        if (!isMissingEvidence) return null
+        if (!ReviewProtocol.parse(reviewerOutput).approved) return null
+        return "Verification evidence missing: ${details.trim()}"
     }
 
     private fun blockTask(task: TaskEntity, reason: String): TaskEntity {

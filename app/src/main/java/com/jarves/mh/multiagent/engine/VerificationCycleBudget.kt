@@ -45,6 +45,12 @@ data class VerificationBudget(
     val maxDurationMs: Long = 60 * 60 * 1000L,
     /** Maximum number of *additional* steps the cycle may create. */
     val maxTaskExpansion: Int = 6,
+    /**
+     * Verification-only re-checks allowed when a reviewer approved without producing real test
+     * evidence. This is not a repair round: no developer step is created, so it is bounded
+     * separately to keep "approve without evidence" from retrying forever.
+     */
+    val maxEvidenceRechecks: Int = 1,
 )
 
 enum class BudgetVerdict { CONTINUE, ESCALATE }
@@ -69,6 +75,7 @@ data class VerificationCycleSnapshot(
     val remainingRepairRounds: Int,
     val remainingReviewAttempts: Int,
     val remainingExpansion: Int,
+    val evidenceRechecks: Int = 0,
 ) {
     fun summary(): String =
         "reviews=$reviewAttempts/${budget.maxReviewAttempts} " +
@@ -85,6 +92,7 @@ class VerificationCycleBudget(
     private var rejectedReviews = 0
     private var repairRounds = 0
     private var expandedSteps = 0
+    private var evidenceRechecks = 0
     private var lastFindings: List<ActionableFinding> = emptyList()
     private val repairedSignatures = linkedSetOf<String>()
 
@@ -101,6 +109,7 @@ class VerificationCycleBudget(
             remainingRepairRounds = (budget.maxRepairRounds - repairRounds).coerceAtLeast(0),
             remainingReviewAttempts = (budget.maxReviewAttempts - reviewAttempts).coerceAtLeast(0),
             remainingExpansion = (budget.maxTaskExpansion - expandedSteps).coerceAtLeast(0),
+            evidenceRechecks = evidenceRechecks,
         )
     }
 
@@ -197,6 +206,31 @@ class VerificationCycleBudget(
             "Repair round $repairRounds/${budget.maxRepairRounds} for ${pending.size} finding(s)" +
                 if (repeated > 0) " ($repeated still unresolved from the previous round)." else ".",
             findingsToRepair = pending,
+        )
+    }
+
+    /**
+     * Reserves a verification-only re-check (no developer repair step).
+     *
+     * Used when a review asserted approval but carried no real test evidence. Re-sending the work to
+     * the developer would be wrong twice over: there is no finding to fix, and the repair budget
+     * would be spent on something the developer cannot change. A bounded re-check that only asks for
+     * the missing evidence is the honest response.
+     */
+    @Synchronized
+    fun beginEvidenceRecheck(nowMillis: Long = System.currentTimeMillis()): BudgetDecision {
+        canContinue(nowMillis).takeIf { !it.allowed }?.let { return it }
+        if (evidenceRechecks >= budget.maxEvidenceRechecks) {
+            return BudgetDecision(
+                BudgetVerdict.ESCALATE,
+                "Verification re-check limit reached ($evidenceRechecks/${budget.maxEvidenceRechecks}); " +
+                    "the reviewer keeps approving without real test evidence.",
+            )
+        }
+        evidenceRechecks += 1
+        return BudgetDecision(
+            BudgetVerdict.CONTINUE,
+            "Verification re-check $evidenceRechecks/${budget.maxEvidenceRechecks} scheduled to collect real test evidence.",
         )
     }
 

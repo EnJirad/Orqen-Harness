@@ -10,7 +10,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.Circle
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -293,12 +298,15 @@ fun SyntaxHighlightedCodeView(
 
 private sealed class MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock()
-    data class Bullet(val prefix: String, val text: String) : MdBlock()
+    data class Bullet(val prefix: String, val text: String, val marker: ListMarker = ListMarker.NONE) : MdBlock()
     data class Quote(val text: String) : MdBlock()
     data class CodeBlock(val lang: String, val code: String) : MdBlock()
     data class Paragraph(val text: String) : MdBlock()
     data object Divider : MdBlock()
 }
+
+/** Checkbox state a bullet carries; rendered as a Material icon instead of an emoji glyph. */
+private enum class ListMarker { NONE, UNCHECKED, CHECKED }
 
 private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     val blocks = mutableListOf<MdBlock>()
@@ -355,13 +363,13 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             }
             BULLET_REGEX.matches(trimmed) -> {
                 val body = trimmed.drop(2).trim()
-                val check = when {
-                    body.startsWith("[ ] ") -> "☐"
-                    body.startsWith("[x] ", ignoreCase = true) -> "☑"
-                    else -> null
+                val marker = when {
+                    body.startsWith("[ ] ") -> ListMarker.UNCHECKED
+                    body.startsWith("[x] ", ignoreCase = true) -> ListMarker.CHECKED
+                    else -> ListMarker.NONE
                 }
-                val clean = if (check != null) body.substring(4).trim() else body
-                blocks += MdBlock.Bullet(check ?: "•", clean)
+                val clean = if (marker != ListMarker.NONE) body.substring(4).trim() else body
+                blocks += MdBlock.Bullet("", clean, marker)
                 i++
             }
             NUMBERED_REGEX.matches(trimmed) -> {
@@ -530,12 +538,35 @@ fun FormattedMarkdownDocumentView(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
-                                Text(
-                                    text = block.prefix,
-                                    color = primaryColor,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                )
+                                when (block.marker) {
+                                    ListMarker.UNCHECKED -> Icon(
+                                        imageVector = Icons.Filled.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = primaryColor,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    ListMarker.CHECKED -> Icon(
+                                        imageVector = Icons.Filled.CheckBox,
+                                        contentDescription = null,
+                                        tint = primaryColor,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    ListMarker.NONE -> if (block.prefix.isNotBlank()) {
+                                        Text(
+                                            text = block.prefix,
+                                            color = primaryColor,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.Circle,
+                                            contentDescription = null,
+                                            tint = primaryColor,
+                                            modifier = Modifier.size(6.dp),
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg),
                                     fontSize = 13.sp,

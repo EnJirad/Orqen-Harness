@@ -456,7 +456,13 @@ class AutonomousPlatformLifecycleTest {
             object : StepExecutionAdapter {
                 override suspend fun executeStep(input: StepExecutionInput): StepExecutionOutput {
                     order.add("${input.agent.agentId}:${input.step.stepId}")
-                    return StepExecutionOutput(success = true, summary = "Done by ${input.agent.name}")
+                    // A review step only completes when the reviewer approves it; a stub that never
+                    // approves would (correctly) trigger bounded repair rounds and escalation.
+                    return StepExecutionOutput(
+                        success = true,
+                        summary = "Done by ${input.agent.name}",
+                        reviewApproved = input.step.requiresReview,
+                    )
                 }
             },
         )

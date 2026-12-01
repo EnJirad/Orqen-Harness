@@ -3,6 +3,7 @@ package com.jarves.mh.multiagent.engine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -347,5 +348,78 @@ class SivePhase1GateTest {
         )
         assertNotEquals(first.signature, other.signature)
         assertTrue(guard.decide(other, sourceChanged = false).allow)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Regression: a workspace with no git metadata must not deadlock every review
+    // ---------------------------------------------------------------------------------------
+    @Test
+    fun aWorkspaceWithoutGitMetadataStillProducesAConcreteVerificationTarget() {
+        // Observed defect: readHeadCommit() returned null for a non-git workspace, so every review
+        // was rejected for "missing commit" and the repair loop spun to its limit. A content-derived
+        // identity keeps the guarantee (a concrete revision) without inventing a fake commit.
+        val dir = kotlin.io.path.createTempDirectory("orqen-wt").toFile()
+        try {
+            assertNull("a real git workspace resolves to HEAD", GitRevision.readHeadCommit(dir))
+            val sha = GitRevision.resolveVerificationTarget(dir, "App.kt:10:1000")
+            assertTrue("a non-git workspace must still resolve to a target", sha != null && sha.isNotBlank())
+            assertEquals(
+                "the same content must resolve to the same identity",
+                sha,
+                GitRevision.resolveVerificationTarget(dir, "App.kt:10:1000"),
+            )
+            assertNotEquals(
+                "a content change must change the identity",
+                sha,
+                GitRevision.resolveVerificationTarget(dir, "App.kt:11:2000"),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aMissingVerificationTargetIsNotRepairableByDeveloperRework() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = null,
+            expectedCommitSha = "abc1234",
+            evidenceReferences = listOf("test:./gradlew test"),
+        )
+        assertFalse(decision.approved)
+        assertFalse(
+            "no amount of developer rework can supply a missing revision; the loop must escalate instead",
+            decision.repairable,
+        )
+    }
+
+    @Test
+    fun aGenuineRejectionStaysRepairable() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_REJECTED: missing null check"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "abc1234",
+            expectedCommitSha = "abc1234",
+            evidenceReferences = listOf("test:./gradlew test"),
+        )
+        assertFalse(decision.approved)
+        assertTrue("a real finding is exactly what a repair round exists for", decision.repairable)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 1.5 — "approved without evidence" is bounded, and is not charged as a repair round
+    // ---------------------------------------------------------------------------------------
+    @Test
+    fun evidenceRechecksAreBoundedAndDoNotConsumeRepairRounds() {
+        val cycle = VerificationCycleBudget(VerificationBudget(maxEvidenceRechecks = 1))
+        val first = cycle.beginEvidenceRecheck()
+        assertTrue("the first re-check must be allowed", first.allowed)
+        assertEquals("a re-check must not be charged as a developer repair round", 0, cycle.snapshot().repairRounds)
+        val second = cycle.beginEvidenceRecheck()
+        assertFalse("the re-check limit must be enforced", second.allowed)
+        assertTrue(second.reason.contains("re-check limit"))
     }
 }

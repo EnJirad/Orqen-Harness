@@ -86,6 +86,11 @@ data class StepExecutionOutput(
     val error: ClassifiedError? = null,
     val reviewApproved: Boolean = false,
     val reviewFeedback: String? = null,
+    /**
+     * True when the review rejection is structural (no verification target could be established)
+     * rather than a defect in the work. Such a rejection must not spawn repair rounds.
+     */
+    val reviewUnrepairable: Boolean = false,
     val verificationSpec: VerificationSpec? = null,
     val spawnedFollowUpSteps: List<TaskStepEntity> = emptyList(),
     val toolEvidence: List<com.jarves.mh.runtime.ToolExecutionEvidence> = emptyList(),
@@ -604,6 +609,25 @@ class PersistentTaskOrchestrator(
 
                     // Quality Gate: if reviewer rejected the work, schedule a corrective dev step + re-review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
+                        // A structural review failure (the verification target cannot be established)
+                        // can never be fixed by developer rework. Scheduling repair rounds against it
+                        // would burn the whole budget and end in a misleading "repair round limit
+                        // reached" message, so escalate immediately with the real reason.
+                        if (output.reviewUnrepairable) {
+                            // Release the in-flight claim before escalating: holding it would make a
+                            // later resume report "duplicate retry" instead of the real reason.
+                            retryGate.release(retryScopeKey)
+                            store.upsertStep(
+                                runningStep.copy(
+                                    status = StepStatus.BLOCKED,
+                                    outputSummary = "REJECTED: ${output.reviewFeedback ?: output.summary}",
+                                ),
+                            )
+                            return markBlocked(
+                                task,
+                                "Review cannot be satisfied by rework: ${output.reviewFeedback ?: output.summary}",
+                            )
+                        }
                         // SIVE Phase 1.5: reserve the budget FIRST and only schedule the corrective
                         // steps once the cycle controller has approved the round. Reserving after the
                         // steps were created would leave an orphan repair step behind on escalation.
@@ -709,10 +733,18 @@ class PersistentTaskOrchestrator(
                                 ),
                             )
                         }
+                        // The scheduled fix + re-review steps are themselves the in-flight marker,
+                        // so the concurrency claim is released here. Holding it would refuse the next
+                        // legitimate rejection with a misleading "duplicate retry" block.
+                        retryGate.release(retryScopeKey)
                         continue
                     }
 
-                    if (runningStep.requiresReview && output.reviewApproved) {
+                    if (runningStep.requiresReview) {
+                        // Releasing on approval is not enough: when the repair path above already
+                        // scheduled fix + re-review steps, those steps are the in-flight marker. A
+                        // claim held across them would refuse the *next* legitimate rejection with a
+                        // misleading "duplicate retry" block.
                         retryGate.release(retryScopeKey)
                     }
 

@@ -292,14 +292,23 @@ class RuntimeStepExecutionAdapter(
             }
         }
 
-        val reviewedCommit = runCatching { GitRevision.readHeadCommit(input.workspaceDir) }.getOrNull()
+        // The revision under review. A git checkout resolves to HEAD; a workspace without git
+        // metadata resolves to a synthetic content identity, so reviews still require a concrete
+        // target instead of deadlocking on "no commit". Only a workspace whose identity cannot be
+        // established at all yields null, which the gate treats as structural (non-repairable).
+        val reviewedCommit = runCatching {
+            GitRevision.resolveVerificationTarget(
+                workspaceDir = input.workspaceDir,
+                fingerprint = workspaceFingerprint(input.workspaceDir, combinedModifiedFiles),
+            )
+        }.getOrNull()
         // Evidence from the implementation step this review step guards (dependency steps that
         // actually passed). Without it a correct "approved, tests already ran in the dev step"
         // review would fail the gate purely because it ran no tests itself.
         val priorTestEvidence = runCatching {
             priorTestEvidenceLookup?.invoke(input.task.taskId, input.step.dependencies) ?: emptyList()
         }.getOrDefault(emptyList())
-        val (reviewApproved, reviewFeedback) = parseReviewVerdict(
+        val reviewDecision = parseReviewVerdict(
             requiresReview = input.step.requiresReview,
             outputText = finalOutputText,
             reviewedCommitSha = reviewedCommit,
@@ -351,8 +360,9 @@ class RuntimeStepExecutionAdapter(
             inputTokens = response.usage.inputTokens,
             outputTokens = response.usage.outputTokens,
             actualCostUsd = response.usage.costUsd ?: 0.0,
-            reviewApproved = reviewApproved,
-            reviewFeedback = reviewFeedback,
+            reviewApproved = reviewDecision.approved,
+            reviewFeedback = reviewDecision.reason,
+            reviewUnrepairable = !reviewDecision.repairable,
             verificationSpec = verificationSpec,
             toolEvidence = combinedToolEvidence,
             testEvidence = combinedTestEvidence,
@@ -451,8 +461,8 @@ class RuntimeStepExecutionAdapter(
         reviewedCommitSha: String? = null,
         expectedCommitSha: String? = null,
         typedEvidence: List<ReviewTestEvidence> = emptyList(),
-    ): Pair<Boolean, String?> {
-        if (!requiresReview) return true to null
+    ): ReviewEvidenceGate.Decision {
+        if (!requiresReview) return ReviewEvidenceGate.Decision(true, ReviewStatus.APPROVED, null)
         // Structured protocol: approval must be an explicit standalone verdict (or a typed
         // `{"status":"APPROVED"}` block) that also passes the evidence gate. A timeout, an error,
         // an empty answer or a mention of the phrase inside prose can never approve. The execution
@@ -468,7 +478,21 @@ class RuntimeStepExecutionAdapter(
             evidenceReferences = evidenceReferences,
             typedPassingEvidence = typedEvidence,
         )
-        return decision.approved to decision.reason
+        return decision
+    }
+
+    /**
+     * Content identity of a non-git workspace: the set of changed files plus their byte sizes and
+     * modification times. Cheap enough to compute on every review, and it changes whenever the
+     * developer actually edits something, so a synthetic revision is invalidated by real rework
+     * instead of accepting stale work forever.
+     */
+    private fun workspaceFingerprint(workspaceDir: java.io.File, modifiedFiles: List<String>): String {
+        val entries = modifiedFiles.distinct().sorted().joinToString("|") { relative ->
+            val file = runCatching { java.io.File(workspaceDir, relative) }.getOrNull()
+            "$relative:${file?.length() ?: -1L}:${file?.lastModified() ?: -1L}"
+        }
+        return if (entries.isBlank()) "empty:${workspaceDir.absolutePath}" else entries
     }
 
     private fun buildVerificationSpec(

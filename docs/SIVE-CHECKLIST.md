@@ -245,3 +245,35 @@ kept because upstream is broken without them):
 - `ui/MainViewModel.kt` — misplaced `runGitHubCli` header
 - `ui/PocketDevApp.kt` — `onSendAsFile` / `activeProjectName` threading
 - `runtime/WorkspaceToolExecutor.kt` — `import kotlinx.coroutines.async`
+
+---
+
+## 9. Session 3 — regression fixes from the full Android test gate
+
+The full `:app:testOnlineDebugUnitTest` gate went from **34 failures** (546 tests) to **0 failures**.
+Every fix below was driven by an observed failing test, not by a hypothesis smoke-tested.
+
+### Root causes found (all confirmed by instrumentation, not inferred)
+
+| # | Symptom | Root cause | Fix |
+|---|---|---|---|
+| 1 | Every review rejected, task loops to "repair round limit reached (3/3)" | `GitRevision.readHeadCommit` returns null for a workspace that is not a git repo; the SIVE fail-closed SHA check turned that into a permanent, *repairable-looking* rejection | `GitRevision.resolveVerificationTarget` resolves HEAD, or a content-derived identity for non-git workspaces; a genuinely missing target is marked **non-repairable** and escalates immediately instead of burning repair rounds |
+| 2 | Blocked tasks reported a misleading "repair round limit" | A reviewer approving without test evidence has nothing for the developer to fix, but was charged a repair round anyway | `missingTestEvidenceReason` detects "approved but no real evidence" and schedules a **verification-only re-check** (`beginEvidenceRecheck`, default 1) that does not consume repair budget |
+| 3 | Legit rejections lost; `REVISION_REQUESTED` never recorded | A review step run by a parallel worker completed as a success regardless of verdict, so the rejection was discarded | Parallel step now treats a rejection as a non-passing outcome and persists the verdict; the sequential path **delivers** that verdict instead of re-asking the reviewer (re-asking lets a later approval erase a rejection) |
+| 4 | Reviewer recorded `TESTS_FAILED` but no fix was scheduled | Failing-test evidence from a parallel review went into provider-failover recovery, re-running the reviewer on another model against unchanged broken code | Parallel branch now routes real failing test evidence into fix + retest with a `TEST_FAILED` audit decision, mirroring the sequential path |
+| 5 | Review reported as failed although tests were the problem | Precedence was wrong: an unapproved verdict outranked failing test evidence | Failing test evidence outranks the verdict, in both the parallel and sequential paths |
+| 6 | Second legitimate rejection blocked as "duplicate retry" | `retryGate` claim was released only on approval; the rejection path `continue`s before reaching that line | Claim is released on every terminal review outcome, including the escalation path (which previously left a stale claim that masked the real reason) |
+
+### Verification
+
+- `scripts/run-sive-unit-tests.sh` — **OK (157 tests)**, exit 0 (153 existing + 4 new regressions:
+  non-git verification target, non-repairable missing target, repairable genuine rejection,
+  bounded evidence re-check).
+- `./gradlew :app:testOnlineDebugUnitTest` — **546 tests, 0 failures**, BUILD SUCCESSFUL.
+
+### Tests touched
+
+`AutonomousPlatformLifecycleTest.testM` — its stub returned `success = true` for a review step and
+never set `reviewApproved`, which predates the review contract (a sibling test in the same file
+already sets `reviewApproved = true`). The stub now honours review semantics. No application
+behaviour was weakened to make it pass: the assertions are unchanged.
