@@ -64,6 +64,16 @@ object GitHubActionsWorkflow {
                   - name: Make gradlew executable
                     run: chmod +x ./gradlew || true
 
+                  - name: Install the pinned debug signing key
+                    run: |
+                      if [ -f ci/debug.keystore ]; then
+                        mkdir -p "$HOME/.android"
+                        cp ci/debug.keystore "$HOME/.android/debug.keystore"
+                        echo "Using the project's pinned debug key."
+                      else
+                        echo "::warning::No ci/debug.keystore committed; this build will use a new key."
+                      fi
+
                   - name: Build debug APK
                     run: ./gradlew $assembleTask --no-daemon --stacktrace
 
@@ -118,6 +128,7 @@ class GitHubApkBuildService(
             runCatching { workflowFile.writeText(desired) }
                 .onFailure { return GitHubApkBuildResult(error = "Cannot write workflow file: ${it.message}") }
         }
+        ensurePinnedDebugKey(workspace)
 
         val branch = currentBranch(workspace)
         val pushScript = buildString {
@@ -213,6 +224,20 @@ class GitHubApkBuildService(
             append("-f content='$encoded' -f branch='$branch' ").append("\${SHA:+-f sha=\$SHA}\n")
         }
         shell.run(workspace, GUEST_WORKSPACE, script)
+    }
+
+    /**
+     * Writes the pinned debug signing key into the project once. Every later CI build reuses it, so
+     * APKs keep one signature and can install over each other.
+     */
+    private fun ensurePinnedDebugKey(workspace: File) {
+        runCatching {
+            val target = File(workspace, "ci/debug.keystore")
+            if (target.isFile && target.length() > 0L) return
+            target.parentFile?.mkdirs()
+            val bytes = java.util.Base64.getDecoder().decode(CiDebugKey.BASE64)
+            target.writeBytes(bytes)
+        }
     }
 
     private suspend fun downloadApk(

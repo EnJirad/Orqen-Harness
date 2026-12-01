@@ -2350,7 +2350,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     toastMessage = if (autoStarted) {
                         "Installing Android toolchain in background..."
                     } else {
-                        str(R.string.vm_android_tools_missing)
+                        str(R.string.vm_android_tools_missing) +
+                            "\nหากเครื่องนี้บิลด์ไม่ได้ เปิด “บิลด์ APK บน GitHub” ในหน้าตั้งค่าเพื่อบิลด์บน GitHub Actions"
                     },
                 )
             }
@@ -2424,16 +2425,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // coroutine cancellation (which skips `.also { }`), so `finally` owns the release.
             try {
                 runCatching {
-                    // GitHub Actions mode: build in CI, download the APK, then reuse the exact same
-                    // success path (state, install-and-run, record) as a local build.
+                    // GitHub Actions mode is exclusive: when the Owner enabled it, this build runs
+                    // in CI or it fails. It must never silently fall back to the phone toolchain.
                     if (_state.value.buildApkOnGitHub && task != "clean") {
                         val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
-                        val ciApk = ciWorkspace?.let { buildApkViaGitHub(it, task) }
-                        if (ciApk != null) {
-                            finalExitCode = 0
-                            finalOutput = "Built on GitHub Actions"
-                            return@runCatching ciApk
-                        }
+                            ?: error("No Gradle project found for the GitHub Actions build")
+                        val ciApk = buildApkViaGitHub(ciWorkspace, task)
+                            ?: error(
+                                "GitHub Actions build failed. 'Build APK on GitHub' is enabled, so the " +
+                                    "on-device toolchain was not used. Check the Actions log, then retry " +
+                                    "or turn the setting off to build locally.",
+                            )
+                        finalExitCode = 0
+                        finalOutput = "Built on GitHub Actions"
+                        return@runCatching ciApk
                     }
                     val installed = installer.installedRuntime()
                     installer.ensureArm64NdkAndCmakeShims(installed.rootfs)
@@ -9298,8 +9303,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return@withContext publishCanonicalApk(existingApk)
         }
 
-        // Build on GitHub Actions when the Owner enabled it. Any failure falls through to the
-        // local PRoot toolchain below, so a broken CI setup never blocks the deliverable.
+        // GitHub Actions mode is exclusive. A CI failure is reported as a build failure; it never
+        // silently continues with the local PRoot toolchain.
         if (_state.value.buildApkOnGitHub) {
             withContext(Dispatchers.Main.immediate) {
                 appendAgentLiveLog(
@@ -9311,9 +9316,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (ciApk != null) {
                 return@withContext publishCanonicalApk(ciApk)
             }
-            withContext(Dispatchers.Main.immediate) {
-                appendAgentLiveLog(AgentSlot.AGENT_1, "GitHub build unavailable - building locally.")
+            val message = if (isThaiUiLanguage()) {
+                "บิลด์บน GitHub Actions ไม่สำเร็จ และโหมดนี้ไม่บิลด์บนเครื่อง ปิดสวิตช์ “บิลด์ APK บน GitHub” เพื่อสลับมาบิลด์ในเครื่อง"
+            } else {
+                "GitHub Actions build failed. This mode never builds on the device; turn off 'Build APK on GitHub' to build locally."
             }
+            return@withContext TeamApkBuildResult(buildError = message)
         }
 
         val isThai = isThaiUiLanguage()
