@@ -67,8 +67,8 @@ object GitHubActionsWorkflow {
                   - name: Install the pinned debug signing key
                     run: |
                       if [ -f ci/debug.keystore ]; then
-                        mkdir -p "$HOME/.android"
-                        cp ci/debug.keystore "$HOME/.android/debug.keystore"
+                        mkdir -p "${'$'}HOME/.android"
+                        cp ci/debug.keystore "${'$'}HOME/.android/debug.keystore"
                         echo "Using the project's pinned debug key."
                       else
                         echo "::warning::No ci/debug.keystore committed; this build will use a new key."
