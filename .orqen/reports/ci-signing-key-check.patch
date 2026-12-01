@@ -1,0 +1,54 @@
+commit f3ed0827b2ebb152528cb2c3e56e4200a0495b38
+Author: ORQEN <orqen@users.noreply.github.com>
+Date:   Tue Dec 1 16:08:18 2026 +0000
+
+    fix(1.0.12): launch crash, pinned signing key, and agent evidence correctness
+    
+    The app closed immediately on every launch. MainViewModel's init collectors run
+    synchronously during construction (MainScope.immediate + StateFlow), but two fields they
+    read were declared far below init, so they were still null and .toList() threw NPE on every
+    cold start. Both are now declared above init. AppStartupTest (Robolectric) proves a real
+    MainViewModel constructs and MainActivity reaches its first frame.
+    
+    Signing: the debug certificate is pinned by SHA-256 in CiDebugKey, in app/build.gradle.kts
+    (validateSigningCiDebug) and in the CI workflow. CI refuses to build when the keystore is
+    missing instead of letting AGP generate a new key, and the generated project workflow installs
+    the embedded key without overwriting a project's own.
+    
+    Agent runtime: supervised steps no longer read the prompt->response cache (it could replay a
+    previous step's answer and tool evidence); the verification ledger is keyed on commit + dirty
+    worktree fingerprint + command, so a FAIL then edit then re-run can no longer reuse an old
+    PASS; tool results keep both ends when truncated (8 KB, tail preserved); the tool prompt only
+    advertises capabilities that exist in the session.
+    
+    Tests: 610 tests / 75 suites, 0 failures. 23 new tests.
+
+diff --git a/.github/workflows/android-build.yml b/.github/workflows/android-build.yml
+index 8e7bcf8..e4ee2e2 100644
+--- a/.github/workflows/android-build.yml
++++ b/.github/workflows/android-build.yml
+@@ -42,12 +42,23 @@ jobs:
+           distribution: temurin
+           java-version: '17'
+ 
+-      - name: Verify the pinned debug key exists
++      - name: Verify the pinned debug signing key
+         run: |
++          set -euo pipefail
+           if [ ! -f ci/debug.keystore ]; then
+             echo "::error::ci/debug.keystore is missing. Every build would get a new signature and require an uninstall."
+             exit 1
+           fi
++          # The certificate SHA-256 is the identity Android compares on install. It must never change,
++          # otherwise the new APK cannot update the installed ORQEN ("App not installed").
++          EXPECTED="F506E213145A52D321DC89CC9BFDC02C6A7B99F8A3BA37E2DC4A97A6DEB26C7C"
++          ACTUAL=$(keytool -list -v -keystore ci/debug.keystore -storepass orqen-debug -alias orqen-debug \
++            | awk -F': ' '/SHA256:/{print $2; exit}' | tr -d ':' | tr 'a-f' 'A-F')
++          echo "pinned key SHA-256: $ACTUAL"
++          if [ "$ACTUAL" != "$EXPECTED" ]; then
++            echo "::error::ci/debug.keystore is not the pinned ORQEN signing key (expected $EXPECTED)."
++            exit 1
++          fi
+           ls -l ci/debug.keystore
+ 
+       - name: Install Android toolchain

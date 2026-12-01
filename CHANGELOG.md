@@ -2,6 +2,39 @@
 
 All notable changes to the ORQEN project are documented here.
 
+## [1.0.12] - 2026-12-01
+
+### Fixed: the app closed immediately on every launch (1.0.11 regression)
+- `MainViewModel`'s `init` block starts its collectors on `Dispatchers.Main.immediate`, and
+  `StateFlow.collect` emits the current value synchronously — so that code runs *during construction*,
+  while Kotlin is still initialising fields in declaration order. Two fields it read,
+  `devStackInstallQueue` and `pendingAndroidHealthRefreshAfterStack`, were declared far below the
+  `init` block and were therefore still `null`, so `devStackInstallQueue.toList()` threw
+  `NullPointerException: Parameter specified as non-null is null: … toList` on every cold start.
+- Both fields are now declared **above** `init`, with a comment explaining the ordering constraint so
+  it cannot silently regress.
+- `AppStartupTest` (Robolectric) constructs the real `MainViewModel` and launches `MainActivity` on an
+  Android runtime, so a launch crash is caught in CI instead of on the phone.
+
+### Signing: every build uses the original key, or it fails
+- The debug signing certificate is pinned by SHA-256
+  (`F5:06:E2:…:DE:B2:6C:7C`) in `CiDebugKey`, in `app/build.gradle.kts` and in the CI workflow.
+- `validateSigningCiDebug` now fails the build if `ci/debug.keystore` is not that exact certificate,
+  and the build refuses to run on CI when the keystore is missing — previously AGP would silently
+  generate a brand-new debug key, producing an APK that cannot install over the existing app.
+- The workflow generated for ORQEN projects installs the embedded pinned key instead of warning,
+  and never overwrites a key the project already tracks (that key is the project's update identity).
+
+### Agent runtime correctness
+- Supervised agent steps no longer read from the prompt→response cache, which could replay a
+  previous step's answer, file list and tool evidence as a fresh result.
+- The verification ledger is keyed on **commit + working-tree fingerprint + command** instead of the
+  commit alone, so uncommitted edits invalidate old test evidence instead of a stale PASS being reused.
+- Tool results now keep **both ends** when truncated (8 KB budget instead of 1.6 KB head-only), so the
+  `BUILD FAILED` / failing-test part of a log reaches the agent.
+- The tool prompt only advertises capabilities that exist in the current session (web tools, MCP,
+  shell), instead of inviting calls that always fail.
+
 ## [1.0.11] - 2026-12-01
 
 ### Tool installs that survive a network drop

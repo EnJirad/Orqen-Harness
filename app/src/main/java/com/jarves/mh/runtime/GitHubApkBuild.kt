@@ -66,13 +66,32 @@ object GitHubActionsWorkflow {
 
                   - name: Install the pinned debug signing key
                     run: |
-                      if [ -f ci/debug.keystore ]; then
-                        mkdir -p "${'$'}HOME/.android"
-                        cp ci/debug.keystore "${'$'}HOME/.android/debug.keystore"
-                        echo "Using the project's pinned debug key."
+                      set -euo pipefail
+                      mkdir -p ci "${'$'}HOME/.android"
+                      # Rule: a build must be signed with the SAME certificate as the previous build of
+                      # the same app, otherwise Android refuses the update ("App not installed").
+                      #
+                      #  * The project already tracks ci/debug.keystore -> use it untouched. It is that
+                      #    project's update identity; replacing it would break every installed copy.
+                      #  * The project has no key -> install ORQEN's pinned, embedded key and prove it
+                      #    decodes to the exact expected certificate. Never let a runner invent a key.
+                      if [ -s ci/debug.keystore ]; then
+                        echo "Using the project's existing signing key (unchanged)."
                       else
-                        echo "::warning::No ci/debug.keystore committed; this build will use a new key."
+                        echo "${CiDebugKey.BASE64}" | base64 -d > ci/debug.keystore
+                        EXPECTED="${CiDebugKey.CERT_SHA256.replace(":", "")}"
+                        ACTUAL=$(keytool -list -v -keystore ci/debug.keystore \
+                          -storepass ${CiDebugKey.PASSWORD} -alias ${CiDebugKey.ALIAS} \
+                          | awk -F': ' '/SHA256:/{print ${'$'}2; exit}' | tr -d ':' | tr 'a-f' 'A-F')
+                        echo "installed ORQEN pinned key SHA-256: ${'$'}ACTUAL"
+                        if [ "${'$'}ACTUAL" != "${'$'}EXPECTED" ]; then
+                          echo "::error::The embedded ORQEN signing key does not match ${'$'}EXPECTED."
+                          exit 1
+                        fi
                       fi
+                      # AGP also reads ~/.android/debug.keystore, so keep both paths identical and
+                      # remove any random key a previous runner may have generated.
+                      cp -f ci/debug.keystore "${'$'}HOME/.android/debug.keystore"
 
                   - name: Build debug APK
                     run: ./gradlew $assembleTask --no-daemon --stacktrace

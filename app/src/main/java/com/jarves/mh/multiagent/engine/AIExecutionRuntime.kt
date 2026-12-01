@@ -88,6 +88,16 @@ class TeamAgentRunnerRuntimeAdapter(
     private val allowSandboxedCliTools: Boolean = false,
     private val fileLockManager: com.jarves.mh.multiagent.locks.FileLockManager? = null,
     private val mcpToolInvoker: (suspend (agentId: String, workspaceId: String, taskId: String?, toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
+    /**
+     * Supervised steps must never be answered from [TeamAgentRunner]'s prompt→response cache.
+     *
+     * That cache is keyed on `prompt + workspace file signature` only, so in an execution loop it
+     * can replay the result of a *previous* step (a completed edit, its `toolEvidence` and its
+     * `modifiedFiles`) as if this step had just produced it. The agent then reports work it did not
+     * do, and the verification gate receives evidence for a different revision. Correctness beats
+     * the token saving, so it is off by default and only the caller that genuinely wants it enables it.
+     */
+    private val enableResponseCache: Boolean = false,
 ) : AIExecutionRuntime {
     override suspend fun execute(
         request: RuntimeExecutionRequest,
@@ -112,7 +122,7 @@ class TeamAgentRunnerRuntimeAdapter(
             projectSlug = request.projectSlug,
             prompt = request.prompt,
             useIsolatedAgyHome = request.useIsolatedAgyHome,
-            enableCache = true,
+            enableCache = enableResponseCache,
             allowSkipPermissions = effectiveSkipPerms,
             imageFiles = request.imageFiles,
             knownAgyModels = request.knownAgyModels,

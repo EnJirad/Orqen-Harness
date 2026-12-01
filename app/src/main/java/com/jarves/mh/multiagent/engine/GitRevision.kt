@@ -103,6 +103,84 @@ object GitRevision {
         }.getOrNull()
     }
 
+    /**
+     * The revision a verification result actually belongs to: HEAD **plus** the identity of any
+     * uncommitted content on top of it.
+     *
+     * Why the dirty part is required: the ledger used to key only on the commit SHA. An agent would
+     * edit files (HEAD unchanged), run the tests (FAIL), fix the code (HEAD still unchanged) and then
+     * re-run the same command — the ledger returned the earlier record for that identical key, so a
+     * stale PASS could be reported for a tree that had never passed. Folding the working-tree
+     * fingerprint into the key invalidates evidence exactly when the bytes under test change.
+     *
+     * The format stays prefixed with the commit so [VerificationLedger.invalidateOtherCommits] keeps
+     * working: `<sha>` when clean, `<sha>+dirty:<hash>` when the tree has local changes, and
+     * `dirty:<hash>` when there is no usable commit at all.
+     *
+     * [statusRunner] and [fileSignature] are injectable so this is provable on a plain JVM without
+     * a git binary or real files.
+     */
+    fun worktreeRevision(
+        workspaceDir: File,
+        commitSha: String?,
+        statusRunner: GitRunner = { dir, args -> runGit(dir, args, 15L) },
+        fileSignature: (File) -> String = ::defaultFileSignature,
+    ): String {
+        val dirtySignature = dirtyFingerprint(
+            statusRunner(workspaceDir, listOf("status", "--porcelain")),
+            workspaceDir,
+            fileSignature,
+        )
+        return when {
+            dirtySignature.isNullOrEmpty() && !commitSha.isNullOrBlank() -> commitSha.trim()
+            dirtySignature.isNullOrEmpty() -> "no-commit"
+            commitSha.isNullOrBlank() -> "dirty:$dirtySignature"
+            else -> "${commitSha.trim()}+dirty:$dirtySignature"
+        }
+    }
+
+    /**
+     * Identity of an uncommitted working tree, or null when `git status --porcelain` is empty.
+     *
+     * The status text alone lists *which* paths changed but not *what* they contain, so editing the
+     * same file twice would look identical and a stale PASS could survive the second edit. Each
+     * listed path is therefore also stamped with its size and modification time, which is the same
+     * cheap content-identity idea `RuntimeStepExecutionAdapter.workspaceFingerprint` already uses.
+     * The number of stat calls is bounded so a huge dirty tree cannot stall the agent loop.
+     */
+    fun dirtyFingerprint(
+        statusOutput: String?,
+        workspaceDir: File,
+        fileSignature: (File) -> String = ::defaultFileSignature,
+    ): String? {
+        val status = statusOutput?.trim().orEmpty()
+        if (status.isEmpty()) return null
+        val paths = status.lineSequence()
+            .mapNotNull { line ->
+                val trimmed = line.trim()
+                if (trimmed.length < 4) return@mapNotNull null
+                // Porcelain: XY + space + path (a rename is "old -> new"; the new path is what exists).
+                trimmed.drop(3).trim().substringAfter("->").trim()
+            }
+            .filter { it.isNotEmpty() }
+            .take(MAX_FINGERPRINT_PATHS)
+            .sorted()
+        val stamped = paths.joinToString("|") { relative ->
+            val file = runCatching { File(workspaceDir, relative) }.getOrNull()
+            "$relative:${if (file == null) "?" else fileSignature(file)}"
+        }
+        return "wt-" + java.security.MessageDigest.getInstance("SHA-256")
+            .digest("orqen-dirty:$status\n$stamped".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(20)
+    }
+
+    /** Cheap content proxy: two different edits almost always change one of these. */
+    private fun defaultFileSignature(file: File): String =
+        "${file.length()}:${file.lastModified()}"
+
+    private const val MAX_FINGERPRINT_PATHS = 200
+
     private fun runGit(workspaceDir: File, arguments: List<String>, timeoutSeconds: Long): String? = runCatching {
         if (!File(workspaceDir, ".git").exists()) return null
         val process = ProcessBuilder(listOf("git", "-C", workspaceDir.absolutePath) + arguments)

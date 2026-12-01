@@ -1260,6 +1260,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(backupFeatureSeen = true) }
     }
 
+    /*
+     * Declared before `init` on purpose. `viewModelScope` uses Dispatchers.Main.immediate and
+     * `StateFlow.collect` emits its current value synchronously, so the collectors below run
+     * *during construction*, while Kotlin is still initialising fields in declaration order.
+     * Any field these collectors read must therefore be declared above the init block, otherwise
+     * it is still null and `toList()` throws NullPointerException on every cold start.
+     * Regression guard: AppStartupTest#viewModelConstructsOnColdStart.
+     */
+    /** Stacks waiting for the single background install worker, in the order they will run. */
+    private val devStackInstallQueue = ArrayDeque<DevStack>()
+    private var pendingAndroidHealthRefreshAfterStack: Boolean = false
+
     init {
         viewModelScope.launch { initMultiAgentTeam() }
         startNetworkRecoveryMonitor()
@@ -2398,11 +2410,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         androidBuildStopRequested = false
         // SIVE dedup: one Gradle build per (workspace, task, revision). Two agents asking for the
         // same build of unchanged sources used to launch two full builds in parallel.
+        // The revision is HEAD + working tree: `.git/HEAD` alone reads "ref: refs/heads/main" on every
+        // commit of the branch, which made two different source states share one dedup key.
+        val buildWorkspaceRoot = projectWorkspaceRoot(project)
         val dedupKey = com.jarves.mh.multiagent.engine.VerificationDeduplicator.key(
-            projectWorkspaceRoot(project),
+            buildWorkspaceRoot,
             task,
             runCatching {
-                File(projectWorkspaceRoot(project), ".git/HEAD").takeIf { it.isFile }?.readText()?.trim()
+                com.jarves.mh.multiagent.engine.GitRevision.worktreeRevision(
+                    buildWorkspaceRoot,
+                    com.jarves.mh.multiagent.engine.GitRevision.readHeadCommit(buildWorkspaceRoot),
+                )
             }.getOrNull(),
         )
         if (!com.jarves.mh.multiagent.engine.VerificationDeduplicator.tryBegin(dedupKey)) {
@@ -3899,7 +3917,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(selectedDevStacks = updated) }
     }
 
-    private var pendingAndroidHealthRefreshAfterStack: Boolean = false
 
     /* ----------------------------------------------------------------- network recovery --- */
 
@@ -4003,8 +4020,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Stacks waiting for the single background install worker, in the order they will run. */
-    private val devStackInstallQueue = ArrayDeque<DevStack>()
     private var queuedAndroidHealthRefresh = false
 
     /** Installs one development stack on demand in a background Foreground Service (survives leaving the app). */

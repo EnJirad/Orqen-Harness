@@ -619,6 +619,9 @@ class TeamAgentRunner(
                     WorkspaceToolExecutor.toolPromptInstructions(
                         allowShell = hasLinuxRuntime,
                         readOnly = readOnlyTools,
+                        // Only advertise what this session can actually execute (audit RC12).
+                        webEnabled = WebIntelligenceProvider.peek() != null,
+                        mcpEnabled = mcpToolInvoker != null,
                     ),
                 )
             } else {
