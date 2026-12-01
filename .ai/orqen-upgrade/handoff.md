@@ -1,50 +1,70 @@
-# ORQEN Upgrade v3.0 — Handoff
+# Handoff — remaining Owner requests (not implemented yet)
 
-## Where things stand
+Everything below is **not done**. Each entry lists the exact code to touch so the next session can
+start immediately without re-auditing.
 
-Base SHA for this pass: `c0f9592`. The repository already contains the SIVE verification work
-(ReviewProtocol, SiveVerification, SiveRuntime, VerificationLedger, FailureDiagnosis, GitRevision,
-RetryController, VerificationCycleBudget) plus the chat/runtime fixes from earlier sessions.
+## 1. "Continue install" state for an interrupted tool stack
 
-This pass added the Phase 0 deliverables in `.ai/orqen-upgrade/` and the active-project chip in the
-chat header. No other code was changed, because the remaining items are UI/state work that cannot
-be compiled or executed on this device.
+Owner request: when an install was interrupted (network drop, app killed), the button must read
+"ติดตั้งต่อ" (continue) instead of "ติดตั้ง" (install), and pressing it must resume that stack.
 
-## Read these first
+- `app/src/main/res/values-th/strings.xml`, `values/strings.xml` — add `action_continue_install`.
+- `ui/MainViewModel.kt` — `devStackInstalling` currently only holds the *active* stack. Add a
+  persisted map `stackInstallState: Map<DevStack, InstallState>` (NONE / PARTIAL / FAILED / DONE)
+  written when an install starts and when it fails, and restored on init.
+- `ui/SettingsScreenModern.kt:575` — the Add button renders `action_add`. Choose the label from
+  `stackInstallState`: DONE → hide, PARTIAL/FAILED → `action_continue_install`, else `action_add`.
 
-1. `.ai/orqen-upgrade/implementation-plan.md` — audit, real gaps, sequencing, guardrails.
-2. `.ai/orqen-upgrade/progress.md` — per-phase state (DONE / CODE / TODO).
-3. `.ai/orqen-upgrade/known-issues.md` — root causes already fixed + open risks.
-4. `.ai/orqen-upgrade/test-results.md` — what was actually executed.
-5. `docs/SIVE-CHECKLIST.md` — verification engine detail.
+## 2. Install several stacks at once (queue)
 
-## Exact places to touch next
+Owner request: allow selecting and starting multiple installs; they run one after another.
 
-| Feature | File(s) | Notes |
-|---|---|---|
-| Streaming batching | `ui/MainViewModel.kt` (`RuntimeEvent.AssistantDelta`) | Buffer deltas ~60 ms; flush before any non-delta event so message finalisation cannot race |
-| Plan button | `ui/PocketDevApp.kt` (`ChatTab` tab row), `MultiPartPlanManager` | Read-only; no second plan store |
-| Manager status | `multiagent/ui/ManagerWorkspaceScreen.kt` + supervisor snapshots | Bind to real events, not a UI copy |
-| Git dialog | `multiagent/ui/CentralGroupChatScreen.kt`, `multiagent/git/GitCoordinator.kt` | `git status --porcelain`, `git diff <path>`, `git add <paths>` only |
-| Permission modes | `runtime/SharedAgentExecutionEngine.kt`, `runtime/WorkspaceToolExecutor.kt` | One decision function in front of `executeTool`; must not be UI-only |
-| Resume button | `ui/MainViewModel.kt` task state + `PocketDevApp.kt` home action | Derive from persisted task, never from last chat text |
-| Notifications | `runtime/RuntimeExecutionService.kt` | Drive from real task events; keep the ongoing channel |
-| Backup scopes | `backup/BackupManager.kt`, `BackupRestoreUi.kt` | Keep `.mhbackup` compatibility; add manifest + scopes |
+- `runtime/ToolInstallPermissionReceiver.kt` / `DevStackInstallController` — a single
+  `activeStack` currently blocks a second request (`enabled = state.devStackInstalling == null`).
+- Replace it with a FIFO queue: `pendingStacks: ArrayDeque<DevStack>`, a worker coroutine that pops
+  one item at a time, and a per-stack state map (see item 1).
+- `ui/SettingsScreenModern.kt:575` — enable the button for every not-yet-installed stack; show a
+  "queued" chip for stacks waiting in the queue.
 
-## Non-negotiables carried from the spec
+## 3. Automatic agent resume when the network returns
 
-- Preserve the existing ORQEN UI; do not port AndroidHarness screens.
-- No duplicate engines, databases, plan stores or backup systems.
-- No UI-only permission enforcement.
-- No fabricated token usage, progress or Git state.
-- No unencrypted backups.
-- No destructive git operation without showing the exact file list.
+Owner request: after a connection drop, agents continue the work they were doing.
 
-## First command in the next session
+- `multiagent/recovery/ProcessRecoveryCoordinator.kt` and
+  `multiagent/engine/ExecutionRecoverySupervisor.kt` already own recovery; they are currently
+  triggered only by explicit retry / app restart.
+- Add a `ConnectivityManager.NetworkCallback` (registered from `MainViewModel.init`, unregistered in
+  `onCleared`) that calls the existing recovery entry point on `onAvailable`.
+- Must be idempotent: recovery already deduplicates by task id, keep that guard and cap attempts
+  with the existing `RecoveryPolicy.maxRecoveryAttempts`.
 
-```bash
-git fetch origin main && git status --short && git rev-parse HEAD
-```
+## 4. Continuation turn when the model stops mid-answer
 
-Then run the real gate (`scripts/run-sive-unit-tests.sh`, `./gradlew testDebugUnitTest`,
-`./gradlew assembleDebug`) before writing new code, so the starting point is known-good.
+Owner request: if the model says "let me check…" and then stops, ORQEN should keep the conversation
+going by itself (and show a thinking indicator), instead of waiting for the Owner to prompt again.
+
+- `multiagent/engine/RuntimeStepExecutionAdapter.kt` — the loop ends when a reply contains no tool
+  call. Add a bounded continuation: if the step is not complete and the reply has no tool call and
+  no final answer marker, send one follow-up turn ("continue; give the final answer") up to
+  `maxContinuations = 2`.
+- `supervisor/AutonomousSupervisorEngine.kt` — surface a `THINKING` phase between the two turns so
+  the UI shows activity instead of appearing idle.
+- Guard against infinite loops: reuse `VerificationCycleBudget` style counters; never continue when
+  the previous two replies are identical.
+
+## What is already shipped (verified by CI)
+
+- Completion-driven builds/tests, no 15-minute kill (`VerificationLedger`, `run_command` timeout 0).
+- Review integrity: structured verdict + evidence gate; timeout/error never approve.
+- Tool-call parsing accepts `[TOOL_CALL name=… args=…]`, `[TOOL_CALL args=…]`, `[TOOL_CALL =…]`;
+  DSML markup and raw markers are stripped from the chat bubble.
+- `Build APK on GitHub` is exclusive: `BuildModePolicy` blocks local Gradle for agents.
+- CI workflow (`.github/workflows/android-build.yml`) builds + tests every push and uploads the APK.
+- Stable CI signing key committed at `ci/debug.keystore`, enforced by the workflow.
+- Corrupt partial runtime downloads are cleaned so a failed install can be retried.
+
+## Verification rules for the next session
+
+Run `./gradlew testOnlineDebugUnitTest assembleOnlineDebug` (or push and read the CI run) before
+claiming any of the four items complete. The last time a parser change was made without a test run,
+two existing suites broke.
