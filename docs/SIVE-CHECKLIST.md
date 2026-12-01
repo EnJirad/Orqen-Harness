@@ -364,4 +364,19 @@ merely describing it.
 |---|---|
 | `scripts/run-sive-unit-tests.sh` | **OK (180 tests)**, exit 0 |
 | `gradle :app:testOnlineDebugUnitTest` | **573 tests, 0 failures, 0 errors, 0 skipped** (68 suites), exit 0 |
-| `gradle assembleDebug` | see below |
+| `gradle assembleDebug` | **BUILD SUCCESSFUL in 19m 14s**, 80/80 tasks executed (forced `--rerun-tasks`) |
+
+Both gates were re-run with `--rerun-tasks` against the committed source at
+`654967c10e6d80a014843daa215b5d2196eece8b` (clean tree), so an `UP-TO-DATE` no-op cannot be
+mistaken for a passing run.
+
+### Artifacts, produced from `654967c` by a full 80/80-task build
+
+| Variant | Size | SHA-256 |
+|---|---|---|
+| `app-online-debug.apk` | 73,734,159 B | `20fc059f366917d8414bf2054b5df0e385228bfa7ed2548b4631dab684f76608` |
+| `app-offline-debug.apk` | 73,733,695 B | `7bc8489ea33264a3244d5ae2c300158155f9d37f1227072c5eeadd87d072baaa` |
+
+`com.orqen.app` · versionName `1.0.10` (code 11) · compileSdk 36 · targetSdk 28 · `arm64-v8a` ·
+debug-signed (`CN=Android Debug`, SHA-256 `bb368daa7f259373ed092517c25434af0080984c85b0f18e072d7625c0bf4698`).
+All 7 native libraries present.
