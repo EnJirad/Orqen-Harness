@@ -99,24 +99,6 @@ data class CommandExecutionResult(
  */
 fun interface WorkspaceCommandRunner {
 
-    /** Infers the intended tool from the argument keys when the model omits the name. */
-    private fun inferToolName(argsJson: String): String {
-        val keys = Regex("""["']([A-Za-z_]+)["']\s*:""").findAll(argsJson).map { it.groupValues[1] }.toSet()
-        return when {
-            "command" in keys -> "run_command"
-            "url" in keys && "limit" in keys -> "web_extract_links"
-            "url" in keys -> "web_read_page"
-            "query" in keys && "limit" in keys && "start_line" !in keys -> "web_search"
-            "query" in keys -> "search_files"
-            "max_depth" in keys -> "list_dir"
-            "old_string" in keys || "target" in keys || "replacement" in keys -> "edit_file"
-            "content" in keys && "path" in keys -> "write_file"
-            "start_line" in keys || "end_line" in keys -> "read_file"
-            "path" in keys -> "read_file"
-            else -> ""
-        }
-    }
-
     suspend fun run(
         workspaceDir: File,
         projectSlug: String,
@@ -1165,6 +1147,23 @@ data class AgenticLoopResult(
  * loop as Single Project CLI agents.
  */
 object AgenticToolLoop {
+    /** Infers the intended tool from the argument keys when the model omits the name. */
+    private fun inferToolName(argsJson: String): String {
+        val keys = Regex("""["']([A-Za-z_]+)["']\s*:""").findAll(argsJson).map { it.groupValues[1] }.toSet()
+        return when {
+            "command" in keys -> "run_command"
+            "url" in keys && "limit" in keys -> "web_extract_links"
+            "url" in keys -> "web_read_page"
+            "query" in keys && "limit" in keys && "start_line" !in keys -> "web_search"
+            "query" in keys -> "search_files"
+            "max_depth" in keys -> "list_dir"
+            "old_string" in keys || "target" in keys || "replacement" in keys -> "edit_file"
+            "content" in keys && "path" in keys -> "write_file"
+            "start_line" in keys || "end_line" in keys -> "read_file"
+            "path" in keys -> "read_file"
+            else -> ""
+        }
+    }
     // Tolerant header: the tool name is optional. Models sometimes emit
     // [TOOL_CALL args={...}] with no name; the name is then inferred from the argument shape
     // instead of dumping the raw marker into the chat.
