@@ -886,6 +886,7 @@ class AutonomousSupervisorEngine(
                                             teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                                                 .map(AgentProfileMapper::toDynamicProfile)
                                         },
+                                        priorTestEvidenceLookup = ::priorPassingTestEvidence,
                                         onProgress = { _, _, _, prog ->
                                             onStepLifecycleUpdate(
                                                 StepLifecycleUpdate(
@@ -1314,6 +1315,7 @@ class AutonomousSupervisorEngine(
                         teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                             .map(AgentProfileMapper::toDynamicProfile)
                     },
+                    priorTestEvidenceLookup = ::priorPassingTestEvidence,
                     onProgress = { tid, sid, aid, prog ->
                         val (evType, toolName, cleanDetails) = when {
                             prog.startsWith("TOOL_STARTED:") -> {
@@ -1578,6 +1580,10 @@ class AutonomousSupervisorEngine(
                                 totalSteps = allSteps.size + 2,
                             ),
                         )
+                        // The scheduled fix + re-review steps are themselves the in-flight marker, so
+                        // the concurrency claim is released here. Holding it would refuse every later
+                        // rejection as a "duplicate" and block the task for the wrong reason.
+                        retryGate.release(retryScopeKey)
                         continue
                     }
 
@@ -2283,6 +2289,49 @@ class AutonomousSupervisorEngine(
             if (!buildVerify.passed) gaps.add(buildVerify.details)
         }
         return gaps
+    }
+
+    /**
+     * SIVE: returns the persisted, passing test evidence of the dependency steps a review step
+     * guards. A review step legitimately runs no tests of its own — the tests belong to the
+     * implementation step it reviews — so without this a correct approval would be rejected purely
+     * for lacking evidence. Only evidence that really ran and exited 0 is returned.
+     */
+    private fun priorPassingTestEvidence(
+        taskId: String,
+        dependencyStepIds: List<String>,
+    ): List<com.jarves.mh.runtime.TestExecutionEvidence> {
+        if (dependencyStepIds.isEmpty()) return emptyList()
+        val wanted = dependencyStepIds.toSet()
+        return runCatching {
+            taskStore.listVerificationEvidenceForTask(taskId)
+                .asSequence()
+                .filter { it.evidenceType == "TEST" }
+                .filter { it.stepId in wanted }
+                .filter { it.exitCode == 0 }
+                .map { ev ->
+                    com.jarves.mh.runtime.TestExecutionEvidence(
+                        command = ev.command,
+                        startedAtMs = ev.timestampMs,
+                        completedAtMs = ev.timestampMs,
+                        // Filtered above to exitCode == 0; a null exit code is UNKNOWN, never a pass.
+                        exitCode = ev.exitCode ?: -1,
+                        stdout = ev.stdout,
+                        stderr = ev.stderr,
+                        outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
+                        summary = "Persisted evidence from step ${ev.stepId}",
+                        taskId = ev.taskId,
+                        stepId = ev.stepId,
+                        workingDir = ev.workingDir,
+                        passedCount = ev.passedCount,
+                        failedCount = ev.failedCount,
+                        skippedCount = ev.skippedCount,
+                        artifactPath = ev.artifactPath,
+                        artifactSizeBytes = ev.artifactSizeBytes,
+                    )
+                }
+                .toList()
+        }.getOrDefault(emptyList())
     }
 
     private fun persistStepVerificationEvidence(

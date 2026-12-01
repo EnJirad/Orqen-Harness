@@ -136,6 +136,53 @@ class ReviewProtocolTest {
         assertEquals(ReviewStatus.NEEDS_INFO, decision.status)
     }
 
+    // --- Real reviewer phrasing: the verdict must start a sentence, not merely appear in prose ---
+
+    @Test
+    fun verdictAfterASummarySentenceIsAnApproval() {
+        val parsed = ReviewProtocol.parse("Verified Calculator.kt logic and tests. REVIEW_APPROVED TESTS_PASSED")
+        assertTrue("a sentence-initial verdict is a real approval", parsed.approved)
+        assertFalse(parsed.blocked)
+    }
+
+    @Test
+    fun verdictOnItsOwnLineWithExtraTokenIsAnApproval() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED\nTESTS_PASSED")
+        assertTrue(parsed.approved)
+    }
+
+    @Test
+    fun verdictInsideASentenceIsStillNotAnApproval() {
+        val parsed = ReviewProtocol.parse("The reviewer said REVIEW_APPROVED would be needed later.")
+        assertFalse(parsed.approved)
+        assertTrue(parsed.blocked)
+    }
+
+    @Test
+    fun sentenceInitialVerdictFollowedByAConditionalIsNotAnApproval() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED is not needed because the tests fail.")
+        assertFalse("a conditional tail must not approve", parsed.approved)
+        assertTrue(parsed.blocked)
+    }
+
+    @Test
+    fun tokenPrefixDoesNotCountAsTheVerdict() {
+        val parsed = ReviewProtocol.parse("REVIEW_APPROVED_PENDING")
+        assertFalse("REVIEW_APPROVED_PENDING is not the verdict token", parsed.approved)
+        assertTrue(parsed.blocked)
+    }
+
+    @Test
+    fun verdictInTheEchoedPromptIsStillNotAnApproval() {
+        val echo = """
+            ## REQUIRED OUTPUT FORMAT
+            Finish your answer with REVIEW_APPROVED if the work is correct.
+            (Model output begins)
+            REVIEW_APPROVED
+        """.trimIndent()
+        assertFalse("the echoed prompt section is stripped before scanning", ReviewProtocol.parse(echo).approved)
+    }
+
     @Test
     fun validApprovalPasses() {
         val decision = ReviewEvidenceGate.evaluate(
@@ -148,5 +195,100 @@ class ReviewProtocolTest {
         )
         assertTrue(decision.approved)
         assertEquals(ReviewStatus.APPROVED, decision.status)
+    }
+    // --- Typed evidence: prose cannot fabricate a passing test ---
+
+    @Test
+    fun typedPassingEvidenceSatisfiesTheGate() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "aaaa1111",
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "s-dev", "gradlew test", exitCode = 0),
+            ),
+        )
+        assertTrue("a real passing test record is valid evidence", decision.approved)
+    }
+
+    @Test
+    fun typedFailingEvidenceIsNotEvidence() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "aaaa1111",
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "s-dev", "gradlew test", exitCode = 1),
+            ),
+        )
+        assertFalse("a non-zero exit code is never evidence of a pass", decision.approved)
+        assertEquals(ReviewStatus.NEEDS_INFO, decision.status)
+    }
+
+    @Test
+    fun typedTimedOutEvidenceIsNotEvidence() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "aaaa1111",
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "s-dev", "gradlew test", exitCode = 0, timedOut = true),
+            ),
+        )
+        assertFalse("an evidence record that timed out is not a pass", decision.approved)
+    }
+
+    @Test
+    fun duplicateReferenceStringsCountOnce() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = "aaaa1111",
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = listOf("test:x", "test:x"),
+            requiredEvidenceCount = 2,
+        )
+        assertFalse("the same reference listed twice is still one proof", decision.approved)
+    }
+
+    @Test
+    fun missingCommitIdentityFailsClosed() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = false,
+            reviewedCommitSha = null,
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = listOf("test:x"),
+        )
+        assertFalse("an approval that cannot be tied to a revision is not evidence", decision.approved)
+        assertEquals(ReviewStatus.NEEDS_INFO, decision.status)
+    }
+
+    @Test
+    fun timeoutStillWinsOverTypedEvidence() {
+        val decision = ReviewEvidenceGate.evaluate(
+            parsed = ReviewProtocol.parse("REVIEW_APPROVED"),
+            executionSucceeded = true,
+            timedOut = true,
+            reviewedCommitSha = "aaaa1111",
+            expectedCommitSha = "aaaa1111",
+            evidenceReferences = emptyList(),
+            typedPassingEvidence = listOf(
+                ReviewTestEvidence("t1", "s-dev", "gradlew test", exitCode = 0),
+            ),
+        )
+        assertFalse(decision.approved)
+        assertEquals(ReviewStatus.TIMEOUT, decision.status)
     }
 }

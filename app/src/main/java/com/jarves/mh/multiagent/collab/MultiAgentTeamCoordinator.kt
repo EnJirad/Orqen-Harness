@@ -141,7 +141,47 @@ class MultiAgentTeamCoordinator(
         providerConfigResolver = providerConfigResolver,
         communicationManager = communicationManager,
         stepTimeoutMs = stepTimeoutMs,
+        priorTestEvidenceLookup = ::priorPassingTestEvidence,
     )
+
+    /**
+     * SIVE: persisted passing test evidence for the dependency steps a review step guards, so a
+     * review that legitimately runs no tests of its own can still be approved on real evidence.
+     */
+    private fun priorPassingTestEvidence(
+        taskId: String,
+        dependencyStepIds: List<String>,
+    ): List<com.jarves.mh.runtime.TestExecutionEvidence> {
+        if (dependencyStepIds.isEmpty()) return emptyList()
+        val wanted = dependencyStepIds.toSet()
+        return runCatching {
+            taskStore.listVerificationEvidenceForTask(taskId)
+                .asSequence()
+                .filter { it.evidenceType == "TEST" && it.stepId in wanted && it.exitCode == 0 }
+                .map { ev ->
+                    com.jarves.mh.runtime.TestExecutionEvidence(
+                        command = ev.command,
+                        startedAtMs = ev.timestampMs,
+                        completedAtMs = ev.timestampMs,
+                        // Filtered above to exitCode == 0; a null exit code is UNKNOWN, never a pass.
+                        exitCode = ev.exitCode ?: -1,
+                        stdout = ev.stdout,
+                        stderr = ev.stderr,
+                        outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
+                        summary = "Persisted evidence from step ${ev.stepId}",
+                        taskId = ev.taskId,
+                        stepId = ev.stepId,
+                        workingDir = ev.workingDir,
+                        passedCount = ev.passedCount,
+                        failedCount = ev.failedCount,
+                        skippedCount = ev.skippedCount,
+                        artifactPath = ev.artifactPath,
+                        artifactSizeBytes = ev.artifactSizeBytes,
+                    )
+                }
+                .toList()
+        }.getOrDefault(emptyList())
+    }
 
     val orchestrator: PersistentTaskOrchestrator = PersistentTaskOrchestrator(
         store = taskStore,

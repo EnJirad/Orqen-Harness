@@ -38,6 +38,11 @@ class RuntimeStepExecutionAdapter(
     private val mcpManager: com.jarves.mh.mcp.McpConnectionManager? = null,
     private val teamRosterProvider: () -> List<DynamicAgentProfile> = { emptyList() },
     private val sessionManager: com.jarves.mh.runtime.AgentSessionManager? = null,
+    /**
+     * Returns the persisted passing test evidence of the steps this step depends on. Supplied by
+     * the caller so this adapter stays storage-agnostic.
+     */
+    private val priorTestEvidenceLookup: ((taskId: String, dependencyStepIds: List<String>) -> List<com.jarves.mh.runtime.TestExecutionEvidence>)? = null,
     private val onProgress: suspend (taskId: String, stepId: String, agentId: String, progress: String) -> Unit = { _, _, _, _ -> },
 ) : StepExecutionAdapter {
 
@@ -288,6 +293,12 @@ class RuntimeStepExecutionAdapter(
         }
 
         val reviewedCommit = runCatching { GitRevision.readHeadCommit(input.workspaceDir) }.getOrNull()
+        // Evidence from the implementation step this review step guards (dependency steps that
+        // actually passed). Without it a correct "approved, tests already ran in the dev step"
+        // review would fail the gate purely because it ran no tests itself.
+        val priorTestEvidence = runCatching {
+            priorTestEvidenceLookup?.invoke(input.task.taskId, input.step.dependencies) ?: emptyList()
+        }.getOrDefault(emptyList())
         val (reviewApproved, reviewFeedback) = parseReviewVerdict(
             requiresReview = input.step.requiresReview,
             outputText = finalOutputText,
@@ -298,6 +309,31 @@ class RuntimeStepExecutionAdapter(
                 combinedBuildEvidence.forEach { add("build:${it.command}") }
                 combinedToolEvidence.forEach { ev ->
                     add("tool:${ev.toolName}${ev.targetPath?.let { p -> ":$p" }.orEmpty()}")
+                }
+            },
+            // Typed evidence only. Prose cannot conjure an exit code.
+            typedEvidence = buildList {
+                combinedTestEvidence.forEach { ev ->
+                    add(
+                        ReviewTestEvidence(
+                            taskId = input.task.taskId,
+                            stepId = input.step.stepId,
+                            command = ev.command,
+                            exitCode = ev.exitCode,
+                            timedOut = false,
+                        ),
+                    )
+                }
+                priorTestEvidence.forEach { ev ->
+                    add(
+                        ReviewTestEvidence(
+                            taskId = ev.taskId ?: input.task.taskId,
+                            stepId = ev.stepId ?: "dependency",
+                            command = ev.command,
+                            exitCode = ev.exitCode,
+                            timedOut = false,
+                        ),
+                    )
                 }
             },
         )
@@ -414,6 +450,7 @@ class RuntimeStepExecutionAdapter(
         timedOut: Boolean = false,
         reviewedCommitSha: String? = null,
         expectedCommitSha: String? = null,
+        typedEvidence: List<ReviewTestEvidence> = emptyList(),
     ): Pair<Boolean, String?> {
         if (!requiresReview) return true to null
         // Structured protocol: approval must be an explicit standalone verdict (or a typed
@@ -429,6 +466,7 @@ class RuntimeStepExecutionAdapter(
             reviewedCommitSha = reviewedCommitSha,
             expectedCommitSha = expectedCommitSha,
             evidenceReferences = evidenceReferences,
+            typedPassingEvidence = typedEvidence,
         )
         return decision.approved to decision.reason
     }

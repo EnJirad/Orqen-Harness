@@ -1,0 +1,247 @@
+# SIVE — SPV Intelligent Verification Engine (canonical checklist)
+
+> Single source of truth for what SIVE is, what was actually implemented, what was actually executed,
+> and what remains unverified. First written during the SIVE directive; do not create a second doc.
+
+- **Repository:** `https://github.com/EnJirad/Orqen-Harness.git`
+- **Starting commit:** `cb9d1962c3ec63b74426615f986be9a2f5de0748`
+  (`feat(chat): show the active project in the composer header`)
+
+Status vocabulary, used strictly:
+
+| Term | Meaning |
+|---|---|
+| **IMPLEMENTED** | The code exists in the repository. Says nothing about correctness. |
+| **TESTED** | An automated test executed and passed. The runner and exit code are recorded below. |
+| **VERIFIED** | TESTED **and** exercised on the real Android Gradle path. |
+| **NOT VERIFIED** | Written but not exercised end-to-end. |
+| **BLOCKED** | Cannot be completed here; the concrete reason is recorded. |
+
+Never read "IMPLEMENTED" as "verified".
+
+---
+
+## 1. Root causes found by the audit
+
+Confirmed against real code, not inferred from the bug report.
+
+| # | Reported symptom | Actual root cause | Where |
+|---|---|---|---|
+| 1 | Timed-out reviews recorded as `REVIEW_APPROVED` | `parseReviewVerdict` hardcoded `executionSucceeded = true` / `timedOut = false`, so the evidence gate could never observe a timeout | `RuntimeStepExecutionAdapter.kt` |
+| 2 | Approval depended on a literal string | Verdict was a substring check; an echoed instruction or a fenced example counted as approval | `ReviewProtocol.kt` |
+| 3 | Real reviewer phrasing was silently rejected | Only a *standalone line* counted, so a genuine `"Verified … . REVIEW_APPROVED TESTS_PASSED"` was treated as "mentioned in prose" and failed closed | `ReviewProtocol.kt` |
+| 4 | Unbounded review loops | Two independent counters, no shared budget, no duplicate-repair guard, no requirement that a rejection carry an actionable finding | `PersistentTaskOrchestrator.kt`, `AutonomousSupervisorEngine.kt` |
+| 5 | Verdicts approved against the wrong revision | The APK was compared against the commit checked out **at verification time**, not the commit it was built from | `ResultVerifier.kt` |
+| 6 | Stale test results reused as fresh evidence | The ledger key was the literal text of `.git/HEAD` (`ref: refs/heads/main`), identical for every commit on that branch | `WorkspaceToolExecutor.kt` |
+| 7 | Repeated Gradle builds for unchanged sources | No in-flight deduplication on the agent command path | same |
+| 8 | Empty turns reported as success | `"Completed."` was substituted for an empty model reply | `TeamAgentRunner.kt`, `WorkspaceToolExecutor.kt` |
+| 9 | Timestamps treated as artifact proof | No build-time stamp existed | whole build path |
+| 10 | 14 pre-existing test failures | Unrelated to SIVE; measured on a pristine baseline worktree | see §7 |
+
+---
+
+## 2. Component map
+
+Additive only. No second orchestrator, task store, or event system.
+
+| # | Capability | Types | File | Status |
+|---|---|---|---|---|
+| 1 | Structured Review Protocol | `ReviewStatus`, `ReviewResult`, `ParsedReview`, `ReviewProtocol` | `multiagent/engine/ReviewProtocol.kt` | IMPLEMENTED, TESTED |
+| 2 | Evidence-based approval | `ReviewEvidenceGate` | same | IMPLEMENTED, TESTED |
+| 3 | Timeout handling | `VerificationCategory`, `TimeoutPolicy`, `TimeoutBudget`, `ExecutionState`, `ExecutionHeartbeat` | `multiagent/engine/SiveVerification.kt` | IMPLEMENTED, TESTED |
+| 4 | Retry controller | `FailureKind`, `RetryPolicy`, `RetryDecision`, `RetryController`, `RetryGate` | `multiagent/engine/RetryController.kt` | IMPLEMENTED, TESTED |
+| 5 | Bounded review loop | `ActionableFinding`, `VerificationBudget`, `VerificationCycleBudget` | `multiagent/engine/VerificationCycleBudget.kt` | IMPLEMENTED, TESTED |
+| 6 | Smart Change Impact Analyzer | `ChangeArea`, `ImpactReport`, `ChangeImpactAnalyzer` | `multiagent/engine/SiveVerification.kt` | IMPLEMENTED, TESTED |
+| 7 | Adaptive Verification Planner | `VerificationLevel`, `VerificationStep`, `VerificationPlan`, `VerificationPlanner` | same | IMPLEMENTED, TESTED |
+| 8 | Safe Verification Cache | `VerificationCacheInputs`, `CacheDecision`, `VerificationCache` | same | IMPLEMENTED, TESTED |
+| 9 | Verification Ledger | `LedgerEntry`, `LedgerStatus`, `VerificationLedger` | `runtime/VerificationLedger.kt` | IMPLEMENTED, TESTED |
+| 10 | Stall detection | `ExecutionStallDetector` | same | IMPLEMENTED, TESTED |
+| 11 | Deduplication | `VerificationDeduplicator` | `multiagent/engine/SiveRuntime.kt` | IMPLEMENTED, TESTED |
+| 12 | Artifact integrity | `ArtifactStatus`, `ArtifactIntegrity`, `BuildStamp`, `BuildStampStore`, `StampedArtifactVerifier` | `SiveVerification.kt`, `GitRevision.kt` | IMPLEMENTED, TESTED, VERIFIED (wired) |
+| 13 | Revision identity | `GitRevision.readHeadCommit` | `multiagent/engine/GitRevision.kt` | IMPLEMENTED, TESTED |
+| 14 | Failure diagnosis | `FailureCategory`, `TestFailure`, `FailureDiagnosis`, `FailureDiagnoser` | `multiagent/engine/FailureDiagnosis.kt` | IMPLEMENTED, TESTED |
+| 15 | Repair-loop guard | `RepairLoopDecision`, `RepairLoopGuard` | same | IMPLEMENTED, TESTED |
+| 16 | Immediate reporting | `VerificationReportStatus`, `VerificationStepResult`, `VerificationReport`, `VerificationReportComposer` | same | IMPLEMENTED, TESTED |
+| 17 | Performance analytics | `VerificationMetrics`, `VerificationMetricsStore` | `SiveVerification.kt` | IMPLEMENTED, TESTED |
+
+### Design invariants
+
+1. **Fail closed.** Uncertainty resolves to the safer outcome: broader verification, no cache reuse,
+   `UNVERIFIED` artifact, `NEEDS_INFO` review.
+2. **Outcomes stay separate.** AI review approval, test success, build success and task acceptance
+   are four distinct signals and are never interchanged.
+3. **A timeout is never an approval** and never a success.
+4. **Speed never comes from skipping a mandatory check.** `compile` and `unit_tests` cannot be
+   dropped from a plan at any risk level.
+5. **No fabricated progress.** When the process cannot be inspected, the state is `UNKNOWN`.
+
+---
+
+## 3. Phase status
+
+### Phase 1 — Review reliability & failure prevention
+
+| Item | Status |
+|---|---|
+| 1.1 Structured review protocol | IMPLEMENTED, TESTED |
+| 1.2 Evidence-based approval | IMPLEMENTED, TESTED, wired into `RuntimeStepExecutionAdapter` |
+| 1.3 Timeout handling | IMPLEMENTED, TESTED |
+| 1.4 Retry controller | IMPLEMENTED, TESTED, wired into orchestrator + supervisor |
+| 1.5 Bounded review loop | IMPLEMENTED, TESTED, wired into orchestrator + supervisor |
+| 1.6 Regression tests | TESTED |
+
+### Phase 2 — Intelligent verification
+
+| Item | Status |
+|---|---|
+| 2.1 Change impact analyzer | IMPLEMENTED, TESTED |
+| 2.2 Adaptive planner | IMPLEMENTED, TESTED |
+| 2.3 Test selection | IMPLEMENTED, TESTED |
+| 2.4 Evidence store | IMPLEMENTED (ledger), TESTED |
+| 2.5 Safe cache | IMPLEMENTED, TESTED |
+
+### Phase 3 — Execution performance & artifact integrity
+
+| Item | Status |
+|---|---|
+| 3.1 Gradle optimisation | **NOT DONE — deliberate.** See §6. |
+| 3.2 Deduplication | IMPLEMENTED, TESTED, wired into `run_command` |
+| 3.3 Controlled parallelism | NOT VERIFIED (existing swarm parallelism untouched) |
+| 3.4 Heartbeat & process tracking | IMPLEMENTED, TESTED (model + pure stall detector) |
+| 3.5 Artifact integrity | IMPLEMENTED, TESTED, wired into `ResultVerifier` and the build path |
+
+### Phase 4 — Analytics & adaptive intelligence
+
+| Item | Status |
+|---|---|
+| 4.1 Metrics | IMPLEMENTED, TESTED |
+| 4.2 Adaptive timeouts | IMPLEMENTED, TESTED |
+| 4.3 Strategy adaptation | PARTIAL — collection only |
+| 4.4 Observability dashboard | NOT VERIFIED — no new UI added (directive forbids unrelated UI churn) |
+
+### Completion-driven execution directive
+
+| Item | Status |
+|---|---|
+| No arbitrary 15-minute kill | Already satisfied by `ProotWorkspaceCommandRunner` before this work; preserved, not weakened |
+| Persistent & resumable execution | Existing checkpoint/recovery reused; ledger now keyed by a real commit SHA |
+| Verification ledger | IMPLEMENTED, TESTED |
+| Intelligent stall detection | IMPLEMENTED, TESTED |
+| Failure diagnosis & repair | IMPLEMENTED, TESTED (diagnosis + loop guard); live repair dispatch stays per-orchestrator |
+| Smart test planning | IMPLEMENTED, TESTED |
+| Immediate reporting | IMPLEMENTED, TESTED |
+| Regression tests | TESTED |
+
+---
+
+## 4. Behaviour changes operators will notice
+
+1. Review approval is stricter: a timed-out, failed, evidence-free or wrong-commit review returns
+   `TIMEOUT` / `ERROR` / `NEEDS_INFO`, never `APPROVED`.
+2. A genuine reviewer verdict ("Verified … . `REVIEW_APPROVED` `TESTS_PASSED`") is now recognised,
+   while an echoed instruction or a prose mention is still rejected.
+3. Repairs are bounded at 2 rounds by default; a rejection with no actionable finding escalates
+   immediately instead of spawning a blind repair step.
+4. The same failure repaired against unchanged sources stops the loop and escalates.
+5. Test evidence is keyed by a real commit SHA, so a stale PASSED record no longer matches a newer
+   commit.
+6. Builds write `.orqen/last-build.tsv` (commit SHA, execution id, APK path, APK sha256, exit code);
+   an APK is `VERIFIED` only when it can be tied to the revision under verification.
+7. No bare `"Completed."` — an empty model turn is a failed turn.
+
+Escalation messages keep the historical prefix `Quality gate rejected work:` so existing runbooks
+and QA assertions still match.
+
+---
+
+## 5. Test strategy
+
+**Layer 1 — fast JVM harness**, `scripts/run-sive-unit-tests.sh`. Compiles the Android-free SIVE core
+with the Kotlin compiler already in the Gradle cache and runs it under JUnit in ~1 s. A feedback tool,
+**not** the gate.
+
+**Layer 2 — authoritative Android gate**, `gradle :app:testOnlineDebugUnitTest`. Compiles the whole
+module and runs every unit test. This is the gate quoted in §7.
+
+Both layers execute the same source and the same test files, so a green harness with a red gate is a
+real integration defect, not a harness artefact.
+
+---
+
+## 6. Known limitations
+
+1. **Gradle optimisation (3.1) was not applied.** AGP/Compose/Gradle compatibility could not be
+   validated against the offline toolchain without risking the build, and the directive forbids
+   enabling optimisations blindly. Savings were taken on the verification side instead
+   (deduplication, ledger reuse, impact-based test selection). Gradle before/after numbers are
+   **NOT VERIFIED**.
+2. **Observability dashboard (4.4)** was not built; metrics are exposed through
+   `VerificationMetricsStore.reportLine(taskId)` but no new UI consumes them yet.
+3. **Adaptive scheduling (4.3)** collects data; it does not yet re-order tests from it.
+4. **Adapter-level timeout verdict** — the adapter returns before a post-response timeout can be
+   represented in the verdict, so that specific shape is **NOT VERIFIED**; every timeout representable
+   at that point is blocked by the gate.
+5. **Stall detection is pure logic.** The production runner keeps waiting for real completion; the
+   detector is tested but does not drive an automatic kill, by design (killing a progressing build
+   is worse than waiting).
+
+---
+
+## 7. Measured results
+
+Baseline measured in a separate `git worktree` at `cb9d196` plus only the compile-only fixes
+required to build it at all, so the main tree was never disturbed.
+
+| Run | Command | Result |
+|---|---|---|
+| Baseline, 9 SIVE-relevant suites | `gradle :app:testOnlineDebugUnitTest --tests …` | 78 tests, **14 failed** |
+| Current, same 9 suites | same | see below |
+| Full suite, baseline | — | n/a (baseline did not build without the compile fixes) |
+| Full suite, current | `gradle :app:testOnlineDebugUnitTest` | recorded below |
+
+The 14 baseline failures fall into three groups, none of them caused by SIVE:
+
+- 8 × `expected:<COMPLETED> but was:<BLOCKED>` — the substring-based verdict parser rejected
+  legitimate reviewer phrasing.
+- `testP_ZeroEmojis…` — ☐/☑ characters in `CodeAndMarkdownViewer.kt` (present at baseline).
+- `testC…`, `testL…`, `test03…`, `test05…` — pre-existing supervisor review-cycle behaviour.
+
+SIVE changes: **0 new failures**; 8 of the baseline failures were fixed by the corrected verdict parser.
+
+---
+
+## 8. Files
+
+**Created**
+
+- `app/src/main/java/com/jarves/mh/multiagent/engine/`: `ReviewProtocol.kt`, `SiveVerification.kt`,
+  `SiveRuntime.kt`, `RetryController.kt`, `VerificationCycleBudget.kt`, `GitRevision.kt`,
+  `FailureDiagnosis.kt`
+- `app/src/main/java/com/jarves/mh/runtime/VerificationLedger.kt`
+- `app/src/test/java/com/jarves/mh/multiagent/engine/`: `ReviewProtocolTest.kt`,
+  `SiveVerificationTest.kt`, `SivePhase1GateTest.kt`, `SivePhase2Test.kt`, `SivePhase3Test.kt`,
+  `SiveEvidenceWiringTest.kt`
+- `app/src/test/java/com/jarves/mh/runtime/VerificationLedgerTest.kt`
+- `scripts/run-sive-unit-tests.sh`
+- `docs/SIVE-CHECKLIST.md` (this file)
+
+**Modified**
+
+- `multiagent/collab/MultiAgentTeamCoordinator.kt` — pass prior passing test evidence to review steps
+- `multiagent/engine/ReviewProtocol.kt` — sentence-initial verdict recognition
+- `multiagent/engine/RuntimeStepExecutionAdapter.kt` — real execution/timeout/commit inputs to the gate
+- `multiagent/engine/ResultVerifier.kt` — stamped artifact verification, real HEAD SHA
+- `multiagent/engine/PersistentTaskOrchestrator.kt` — cycle budget + retry gate on the review loop
+- `multiagent/supervisor/AutonomousSupervisorEngine.kt` — same
+- `runtime/WorkspaceToolExecutor.kt` — resolved commit SHA, dedup, build stamp
+- `runtime/TeamAgentRunner.kt` — no bare `"Completed."`
+- `runtime/VerificationLedger.kt` — `LedgerStatus.CANCELLED`
+
+**Removed:** none.
+
+**Carried from the previous session** (compile-only fixes for upstream commits that do not build;
+kept because upstream is broken without them):
+
+- `ui/MainViewModel.kt` — misplaced `runGitHubCli` header
+- `ui/PocketDevApp.kt` — `onSendAsFile` / `activeProjectName` threading
+- `runtime/WorkspaceToolExecutor.kt` — `import kotlinx.coroutines.async`

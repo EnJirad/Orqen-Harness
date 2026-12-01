@@ -178,18 +178,24 @@ class VerificationCycleBudget(
                     "Escalating to the Supervisor instead of creating another developer step.",
             )
         }
-        val pending = lastFindings.filter { it.signature !in repairedSignatures }
+        // A reviewer that re-reports the same finding after a repair attempt is a normal outcome:
+        // the first fix did not resolve it. The round budget is what bounds that, not a blacklist.
+        // Repeating identical work against *unchanged* sources is stopped one layer up, by
+        // RepairLoopGuard, which knows whether the sources actually changed.
+        val pending = lastFindings.filter { it.blocking && it.summary.isNotBlank() }
         if (pending.isEmpty()) {
             return BudgetDecision(
                 BudgetVerdict.ESCALATE,
-                "No unresolved findings remain to repair; another repair round would repeat completed work.",
+                "Rejection carried no actionable finding to repair; escalating instead of guessing.",
             )
         }
         repairRounds += 1
+        val repeated = pending.count { it.signature in repairedSignatures }
         pending.forEach { repairedSignatures += it.signature }
         return BudgetDecision(
             BudgetVerdict.CONTINUE,
-            "Repair round $repairRounds/${budget.maxRepairRounds} for ${pending.size} finding(s).",
+            "Repair round $repairRounds/${budget.maxRepairRounds} for ${pending.size} finding(s)" +
+                if (repeated > 0) " ($repeated still unresolved from the previous round)." else ".",
             findingsToRepair = pending,
         )
     }

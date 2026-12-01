@@ -228,7 +228,7 @@ class SivePhase1GateTest {
     }
 
     @Test
-    fun alreadyRepairedFindingsAreNotRepairedTwice() {
+    fun aStillUnresolvedFindingGetsAnotherRoundButTheRoundBudgetStillApplies() {
         val cycle = VerificationCycleBudget()
         val finding = ActionableFinding("Fix null check", "A.kt", 10)
 
@@ -236,11 +236,29 @@ class SivePhase1GateTest {
         cycle.recordReview(false, rejection(finding))
         assertTrue(cycle.beginRepair().allowed)
 
+        // The reviewer reporting the same finding again means the first fix did not work. That is
+        // a legitimate second round; the *round budget* is what bounds it, not a blacklist.
         cycle.beginReview()
         cycle.recordReview(false, rejection(finding))
         val again = cycle.beginRepair()
-        assertFalse("the same finding must not be repaired twice", again.allowed)
-        assertTrue(again.reason.contains("No unresolved findings"))
+        assertTrue("an unresolved finding may be repaired again within the round budget", again.allowed)
+        assertTrue(again.reason.contains("still unresolved"))
+
+        cycle.beginReview()
+        cycle.recordReview(false, rejection(finding))
+        assertFalse("the round budget still caps the loop", cycle.beginRepair().allowed)
+    }
+
+    @Test
+    fun repeatingIdenticalWorkAgainstUnchangedSourcesIsStoppedByTheRepairGuard() {
+        // Round budget alone would allow another round; the repair guard is what stops blind
+        // repetition, because it knows whether the sources actually changed.
+        val guard = RepairLoopGuard()
+        val diagnosis = FailureDiagnoser.diagnose("com.example.FooTest > bar FAILED")
+        guard.recordRepair(diagnosis)
+        val decision = guard.decide(diagnosis, sourceChanged = false)
+        assertFalse(decision.allow)
+        assertTrue(decision.escalate)
     }
 
     @Test

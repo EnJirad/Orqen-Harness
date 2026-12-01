@@ -60,6 +60,7 @@ TESTS=(
   "app/src/test/java/com/jarves/mh/multiagent/engine/SivePhase1GateTest.kt"
   "app/src/test/java/com/jarves/mh/multiagent/engine/SivePhase2Test.kt"
   "app/src/test/java/com/jarves/mh/multiagent/engine/SivePhase3Test.kt"
+  "app/src/test/java/com/jarves/mh/multiagent/engine/SiveEvidenceWiringTest.kt"
 )
 
 PRESENT_MAIN=()

@@ -604,6 +604,9 @@ class PersistentTaskOrchestrator(
 
                     // Quality Gate: if reviewer rejected the work, schedule a corrective dev step + re-review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
+                        // SIVE Phase 1.5: reserve the budget FIRST and only schedule the corrective
+                        // steps once the cycle controller has approved the round. Reserving after the
+                        // steps were created would leave an orphan repair step behind on escalation.
                         val finding = ActionableFinding(
                             summary = (output.reviewFeedback ?: output.summary).take(600),
                             file = runningStep.targetFiles.firstOrNull(),
@@ -611,23 +614,23 @@ class PersistentTaskOrchestrator(
                         )
                         val rejectionRecord = verificationCycle.recordReview(approved = false, findings = listOf(finding))
                         if (!rejectionRecord.allowed) {
-                            return markBlocked(task, "Quality gate escalation: ${rejectionRecord.reason}")
+                            return markBlocked(task, "Quality gate rejected work: ${rejectionRecord.reason}")
                         }
                         if (!retryGate.tryClaim(retryScopeKey)) {
                             return markBlocked(
                                 task,
-                                "A repair for this task is already in flight; refusing to start a duplicate retry.",
+                                "Quality gate rejected work: a repair for this task is already in flight; refusing to start a duplicate retry.",
                             )
                         }
                         val repairReservation = verificationCycle.beginRepair()
                         if (!repairReservation.allowed) {
                             retryGate.release(retryScopeKey)
-                            return markBlocked(task, "Quality gate escalation: ${repairReservation.reason}")
+                            return markBlocked(task, "Quality gate rejected work: ${repairReservation.reason}")
                         }
                         val expansion = verificationCycle.checkExpansion(2)
                         if (!expansion.allowed) {
                             retryGate.release(retryScopeKey)
-                            return markBlocked(task, "Quality gate escalation: ${expansion.reason}")
+                            return markBlocked(task, "Quality gate rejected work: ${expansion.reason}")
                         }
                         val nextSeq = (allSteps.maxOfOrNull { it.sequenceNumber } ?: 0) + 1
                         val devAgentId = roster.firstOrNull { "code" in it.capabilities && it.agentId != agent.agentId }?.agentId
