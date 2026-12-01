@@ -181,7 +181,36 @@ suites=75  tests=610  failures=0  errors=0  skipped=0
 
 (23 of those tests are new in this change; the suite previously counted 587.)
 
-APK build: see `core-agent-benchmark.md` §3 and the release notes for the produced artifact.
+Release artifact (built from this tree, then published):
+
+```
+app-online-debug.apk -> apk/orqen-online.apk
+versionCode 13, versionName 1.0.12
+size      73,831,579 bytes
+sha256    99aa4a067a74b650061edd5a396a91b99c97b94c7b258983bb685d897b778d68
+signer    CN=ORQEN CI Debug, OU=CI, O=ORQEN, C=TH
+cert SHA-256 f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+```
+
+The certificate digest was read back from the *built APK* (`apksigner verify --print-certs`) and is
+identical to the pinned value, which is the practical proof that this APK installs over 1.0.11.
+Published at <https://github.com/EnJirad/Orqen-Harness/releases/tag/v1.0.12>; the updater manifest
+`releases/latest/download/orqen-update.json` answers HTTP 200 with `versionCode: 13`, and the
+downloaded asset hashes to the same sha256.
+
+**CI proof of the same-key requirement.** GitHub Actions run
+[46688118320](https://github.com/EnJirad/Orqen-Harness/actions/runs/46688118320) built commit
+`2589415` on a clean runner and finished **success**. Its artifact was downloaded back into this
+project exactly as the Owner asked (`apk/orqen-online-github.apk`), and the two APKs are signed by
+the *same* certificate:
+
+```
+apk/orqen-online-github.apk   f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+apk/orqen-online.apk          f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+```
+
+Their file hashes differ (build timestamps), which is expected; the certificate is what Android
+compares, so either installs over 1.0.11 and over the other.
 
 ## 5. What was NOT implemented (honest status)
 
