@@ -135,7 +135,33 @@ Tests added (28):
 2. (Earlier in this suite) a malformed argument fragment was silently assembled into invalid JSON;
    covered so the executor fails loudly instead of acting on a truncated path.
 
-### 4.3 What is *not* claimed
+### 4.3 Release artifact and CI
+
+Built from this tree, then published:
+
+```
+versionCode 14, versionName 1.0.13
+size      73,877,717 bytes
+sha256    f9a7c125fa0c990059a36949c227e130b557955ba9224a727bf405c85d2e70d1
+signer    CN=ORQEN CI Debug, OU=CI, O=ORQEN, C=TH
+cert SHA-256 f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+```
+
+Release: <https://github.com/EnJirad/Orqen-Harness/releases/tag/v1.0.13>. The updater manifest
+`releases/latest/download/orqen-update.json` answers **HTTP 200** with `versionCode: 14`, and the
+asset downloaded from the release hashes to the same sha256.
+
+GitHub Actions ran on the pushed commit `e148fc2` (run
+[46756170559](https://github.com/EnJirad/Orqen-Harness/actions/runs/46756170559)) and finished
+**success**. Its artifact was downloaded back into this project exactly as the Owner asked
+(`apk/orqen-online-github.apk`), and both APKs carry the *same* certificate:
+
+```
+apk/orqen-online.apk          f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+apk/orqen-online-github.apk   f506e213145a52d321dc89cc9bfdc02c6a7b99f8a3ba37e2dc4a97a6deb26c7c
+```
+
+### 4.4 What is *not* claimed
 
 - No live provider call was made: this environment has no API credentials. The wire format is proven
   against a real HTTP socket with real SSE payloads, not against a paid endpoint.
