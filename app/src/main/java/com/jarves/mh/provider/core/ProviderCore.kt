@@ -91,6 +91,24 @@ data class AiStreamChunk(
     val finishReason: String? = null,
     val usage: TokenUsage? = null,
     val toolCall: ToolCallInfo? = null,
+    /**
+     * A *fragment* of a native tool call, as it arrives from the provider.
+     *
+     * Providers stream tool calls incrementally, so a single chunk is never a complete call. Feed
+     * these into [StreamToolCallAccumulator] and read the finished list after the stream ends.
+     */
+    val toolCallDelta: ToolCallDelta? = null,
+)
+
+/**
+ * One streamed fragment of a tool call. The fields map onto every supported wire format; unused
+ * ones stay null. [index] identifies which parallel call the fragment belongs to.
+ */
+data class ToolCallDelta(
+    val index: Int,
+    val id: String? = null,
+    val name: String? = null,
+    val argumentsFragment: String? = null,
 )
 
 interface ProviderAdapter {
@@ -109,6 +127,12 @@ interface ProviderAdapter {
         modelId: String,
         temperature: Double = 0.7,
         maxTokens: Int = 4096,
+        /**
+         * Native tool schemas, a per-conversation session id, and other per-request options.
+         *
+         * Defaulted so every existing caller keeps compiling; only the agent loop passes tools.
+         */
+        options: ProviderRequestOptions = ProviderRequestOptions(),
     ): Flow<AiStreamChunk>
 
     suspend fun fetchOfficialQuota(config: ProviderConfig, apiKey: String): OfficialQuota

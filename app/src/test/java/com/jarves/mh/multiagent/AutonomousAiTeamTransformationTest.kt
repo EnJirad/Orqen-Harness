@@ -81,6 +81,7 @@ class AutonomousAiTeamTransformationTest {
                 modelId: String,
                 temperature: Double,
                 maxTokens: Int,
+                options: ProviderRequestOptions,
             ): Flow<AiStreamChunk> {
                 turnIndex++
                 val reply = when (turnIndex) {

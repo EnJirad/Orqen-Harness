@@ -133,6 +133,7 @@ class GeminiAdapter : ProviderAdapter {
         modelId: String,
         temperature: Double,
         maxTokens: Int,
+        options: ProviderRequestOptions,
     ): Flow<AiStreamChunk> = flow {
         val base = config.baseUrl.trim().ifBlank { "https://generativelanguage.googleapis.com" }.trimEnd('/')
         val endpoint = "$base/v1beta/models/$modelId:streamGenerateContent?alt=sse"
@@ -151,6 +152,12 @@ class GeminiAdapter : ProviderAdapter {
         val contentsArray = JSONArray()
         for (m in messages) {
             val role = if (m.role == "assistant") "model" else "user"
+            if (m.role == "tool" || m.toolCalls.isNotEmpty()) {
+                contentsArray.put(
+                    JSONObject().put("role", role).put("parts", ToolMessageRenderer.geminiParts(m)),
+                )
+                continue
+            }
             val parts = JSONArray()
             for (img in m.images) {
                 parts.put(
@@ -169,6 +176,10 @@ class GeminiAdapter : ProviderAdapter {
         val requestJson = JSONObject()
             .put("contents", contentsArray)
             .put("generationConfig", JSONObject().put("temperature", temperature).put("maxOutputTokens", maxTokens))
+
+        if (options.tools.isNotEmpty()) {
+            requestJson.put("tools", ToolSchemaRenderer.gemini(options.tools))
+        }
 
         if (systemInstruction.isNotBlank()) {
             requestJson.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
@@ -196,9 +207,27 @@ class GeminiAdapter : ProviderAdapter {
                         val parts = content?.optJSONArray("parts")
                         val finishReason = candidate.optString("finishReason", "").takeIf { it.isNotBlank() && it != "null" }
                         var text = ""
+                        var toolIndex = 0
                         if (parts != null) {
                             for (p in 0 until parts.length()) {
-                                text += parts.getJSONObject(p).optString("text", "")
+                                val part = parts.getJSONObject(p)
+                                val functionCall = part.optJSONObject("functionCall")
+                                if (functionCall != null) {
+                                    // Gemini delivers a complete functionCall in one part — no fragments.
+                                    emit(
+                                        AiStreamChunk(
+                                            deltaText = "",
+                                            toolCallDelta = ToolCallDelta(
+                                                index = toolIndex++,
+                                                name = functionCall.optString("name").takeIf { it.isNotBlank() },
+                                                argumentsFragment = functionCall.optJSONObject("args")?.toString()
+                                                    ?: "{}",
+                                            ),
+                                        ),
+                                    )
+                                    continue
+                                }
+                                text += part.optString("text", "")
                             }
                         }
                         if (text.isNotEmpty() || finishReason != null) {

@@ -17,13 +17,22 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
     override val type: ProviderType = ProviderType.OPENAI_COMPATIBLE
     override val protocol: ApiProtocol = ApiProtocol.OPENAI_CHAT
 
-    private fun applyProviderHeaders(conn: HttpURLConnection, config: ProviderConfig, base: String) {
+    private fun applyProviderHeaders(
+        conn: HttpURLConnection,
+        config: ProviderConfig,
+        base: String,
+        requestSessionId: String? = null,
+    ) {
         config.customHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
         val isOpenCode = base.contains("opencode", ignoreCase = true) ||
             config.name.contains("opencode", ignoreCase = true)
         val hasSessionHeader = config.customHeaders.keys.any { it.equals("x-opencode-session", ignoreCase = true) }
         if (isOpenCode && !hasSessionHeader) {
-            val sessionId = "orqen-${config.id.ifBlank { java.util.UUID.randomUUID().toString() }}"
+            // Prefer the caller's per-conversation identity. The old fallback keyed the header on the
+            // provider config id, which every agent in every project shares, so OpenCode saw one
+            // remote session for unrelated work (audit RC14: context mixing).
+            val sessionId = requestSessionId?.takeIf { it.isNotBlank() }
+                ?: "orqen-${config.id.ifBlank { java.util.UUID.randomUUID().toString() }}"
             conn.setRequestProperty("x-opencode-session", sessionId)
         }
     }
@@ -130,6 +139,7 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
         modelId: String,
         temperature: Double,
         maxTokens: Int,
+        options: ProviderRequestOptions,
     ): Flow<AiStreamChunk> = flow {
         val base = config.baseUrl.trim().trimEnd('/')
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
@@ -144,7 +154,7 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             if (apiKey.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
             }
-            applyProviderHeaders(this, config, base)
+            applyProviderHeaders(this, config, base, options.sessionId)
         }
 
         val isOpenRouter = base.contains("openrouter.ai", ignoreCase = true)
@@ -161,6 +171,11 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             }
         }
         for (m in messages) {
+            // Tool turns have their own wire shape (tool_calls / tool_call_id) and never carry images.
+            if (m.role == "tool" || m.toolCalls.isNotEmpty()) {
+                messagesArray.put(ToolMessageRenderer.openAiMessage(m))
+                continue
+            }
             val obj = JSONObject().put("role", m.role)
             if (m.images.isNotEmpty()) {
                 val parts = JSONArray()
@@ -189,9 +204,12 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             .put("temperature", temperature)
             .put("max_tokens", maxTokens)
             .put("stream", true)
-            .toString()
+        if (options.tools.isNotEmpty()) {
+            requestJson.put("tools", ToolSchemaRenderer.openAi(options.tools))
+            requestJson.put("tool_choice", "auto")
+        }
 
-        conn.outputStream.use { it.write(requestJson.toByteArray(Charsets.UTF_8)) }
+        conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode !in 200..299) {
             val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
             throw RuntimeException("OpenAI API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
@@ -216,6 +234,27 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
                         val delta = first.optJSONObject("delta")
                         val content = delta?.optString("content", "") ?: ""
                         val finish = first.optString("finish_reason", "").takeIf { it.isNotBlank() && it != "null" }
+                        // Native tool calls arrive as index-keyed fragments; emit each one as a delta
+                        // so the loop can accumulate them without buffering the whole response.
+                        val toolDeltas = delta?.optJSONArray("tool_calls")
+                        if (toolDeltas != null) {
+                            for (i in 0 until toolDeltas.length()) {
+                                val tc = toolDeltas.optJSONObject(i) ?: continue
+                                val fn = tc.optJSONObject("function")
+                                emit(
+                                    AiStreamChunk(
+                                        deltaText = "",
+                                        toolCallDelta = ToolCallDelta(
+                                            index = tc.optInt("index", i),
+                                            id = tc.optString("id").takeIf { it.isNotBlank() },
+                                            name = fn?.optString("name")?.takeIf { it.isNotBlank() },
+                                            argumentsFragment = fn?.optString("arguments")
+                                                ?.takeIf { it.isNotEmpty() },
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
                         if (content.isNotEmpty() || finish != null) {
                             emit(AiStreamChunk(
                                 deltaText = content,

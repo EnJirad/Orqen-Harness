@@ -33,9 +33,10 @@ class CustomProviderAdapter : ProviderAdapter {
         modelId: String,
         temperature: Double,
         maxTokens: Int,
+        options: ProviderRequestOptions,
     ): Flow<AiStreamChunk> {
         return delegate(config).sendChatCompletion(
-            config, apiKey, messages, systemInstruction, modelId, temperature, maxTokens
+            config, apiKey, messages, systemInstruction, modelId, temperature, maxTokens, options
         )
     }
 

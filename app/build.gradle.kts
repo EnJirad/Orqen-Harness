@@ -124,11 +124,13 @@ android {
         targetSdk = if (playBuild) 36 else 28
         // Keep literal defaults so F-Droid's static manifest parser can detect
         // the tagged release. Gradle properties may still override Play builds.
-        // 1.0.12 fixes the cold-start crash in 1.0.11: MainViewModel's init collectors read two
+        // 1.0.12 fixed the cold-start crash in 1.0.11: MainViewModel's init collectors read two
         // fields declared further down the class, so they were still null during construction and
         // every launch died with a NullPointerException before the first frame.
-        versionCode = 13
-        versionName = "1.0.12"
+        // 1.0.13 gives every agent the same engine: native provider tool calling, one turn/timeout
+        // policy for CLI and API lanes alike, and a per-agent session identity.
+        versionCode = 14
+        versionName = "1.0.13"
         providers.gradleProperty("appVersionCode").orNull?.toIntOrNull()?.let { versionCode = it }
         providers.gradleProperty("appVersionName").orNull?.let { versionName = it }
 

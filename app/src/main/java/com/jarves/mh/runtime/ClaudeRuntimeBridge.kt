@@ -177,7 +177,8 @@ class ClaudeRuntimeBridge(
                 add("--model")
                 add(launch.environment["ANTHROPIC_MODEL"] ?: provider.model)
                 add("--max-turns")
-                add("25")
+                // Same budget as the API lane: capability must not depend on the transport.
+                add(CoreAgentPolicy.MAX_TURNS.toString())
             }
             Log.d("ClaudeBridge", "Launching command: $command")
             val process = installer.process(

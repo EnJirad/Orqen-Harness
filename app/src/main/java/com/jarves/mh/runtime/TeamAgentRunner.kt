@@ -609,6 +609,25 @@ class TeamAgentRunner(
         onProgress("Calling ${cfg.name} (${agent.config.modelId})…")
         val adapter = providerManager.getAdapter(cfg.type)
         val hasLinuxRuntime = runCatching { installer.installedRuntime(); true }.getOrDefault(false)
+        // Native function calling when the protocol supports it. The text protocol stays as the
+        // fallback so capability never depends on the provider.
+        val nativeTools = CoreAgentPolicy.supportsNativeTools(cfg.protocol)
+        val toolSpecs = if (enableWorkspaceTools && nativeTools) {
+            WorkspaceToolExecutor.toolSpecs(
+                allowShell = hasLinuxRuntime,
+                readOnly = readOnlyTools,
+                webEnabled = WebIntelligenceProvider.peek() != null,
+                mcpEnabled = mcpToolInvoker != null,
+            )
+        } else {
+            emptyList()
+        }
+        // Stable per-agent, per-project conversation identity. Keyed on the provider alone (the old
+        // behaviour) every agent in every project shared one remote session.
+        val conversationSessionId = CoreAgentPolicy.sessionIdFor(
+            agentId ?: agent.config.slot.id,
+            projectSlug,
+        )
         val systemInstruction = buildString {
             appendLine(agent.config.customPrompt.ifBlank { agent.config.role.systemInstructions })
             appendLine()
@@ -622,6 +641,7 @@ class TeamAgentRunner(
                         // Only advertise what this session can actually execute (audit RC12).
                         webEnabled = WebIntelligenceProvider.peek() != null,
                         mcpEnabled = mcpToolInvoker != null,
+                        nativeTools = toolSpecs.isNotEmpty(),
                     ),
                 )
             } else {
@@ -660,27 +680,30 @@ class TeamAgentRunner(
                     fileLockManager = fileLockManager,
                     mcpToolInvoker = mcpToolInvoker,
                 )
-                val loopRes = withTimeout(defaultPolicy.requestTimeoutMs) {
-                    AgenticToolLoop.run(
-                        adapter = adapter,
-                        config = cfg,
-                        apiKey = apiKey,
-                        modelId = resolvedModelId,
-                        systemInstruction = systemInstruction,
-                        initialPrompt = prompt,
-                        imageAttachments = imageAttachments,
-                        temperature = agent.config.temperature.toDouble(),
-                        maxTokens = agent.config.maxTokens,
-                        maxResponseBytes = defaultPolicy.maxResponseBytes,
-                        executor = executor,
-                        workspaceDir = workspaceDir,
-                        extractFencedFiles = ::extractAndWriteFiles,
-                        maxTurns = 18,
-                        taskId = taskId,
-                        stepId = stepId,
-                        onProgress = onProgress,
-                    )
-                }
+                // No whole-loop withTimeout: a fixed wall-clock window around the entire step cut
+                // off agents that were progressing normally. The loop bounds each request
+                // (perTurnTimeoutMs) and reports an exhausted step budget honestly.
+                val loopRes = AgenticToolLoop.run(
+                    adapter = adapter,
+                    config = cfg,
+                    apiKey = apiKey,
+                    modelId = resolvedModelId,
+                    systemInstruction = systemInstruction,
+                    initialPrompt = prompt,
+                    imageAttachments = imageAttachments,
+                    temperature = agent.config.temperature.toDouble(),
+                    maxTokens = agent.config.maxTokens,
+                    maxResponseBytes = defaultPolicy.maxResponseBytes,
+                    executor = executor,
+                    workspaceDir = workspaceDir,
+                    extractFencedFiles = ::extractAndWriteFiles,
+                    maxTurns = CoreAgentPolicy.MAX_TURNS,
+                    tools = toolSpecs,
+                    sessionId = conversationSessionId,
+                    taskId = taskId,
+                    stepId = stepId,
+                    onProgress = onProgress,
+                )
                 providerManager.recordUsage(
                     cfg.id,
                     resolvedModelId,

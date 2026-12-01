@@ -220,7 +220,7 @@ have risked the working product. They are listed here rather than implied as don
 
 | Item | Audit ID | Status | Why |
 | --- | --- | --- | --- |
-| Native `tools`/`tool_calls` in the provider protocol | P1 | **not done** | Touches all three provider adapters and the loop's message protocol; the current text protocol works and was already covered by tests. Largest remaining item. |
+| Native `tools`/`tool_calls` in the provider protocol | P1 | **done in 1.0.13** | Implemented in `provider/core/ToolProtocol.kt` + the OpenAI/Anthropic/Gemini adapters, with the text protocol kept as a fallback. Evidence in `core-agent-capability-parity.md`. |
 | Persisted transcript / stateful continuation | P2 | **not done** | Needs a new table plus migration for `agent_sessions`. |
 | Route team agents through CLI drivers | P3 | **not done** | Antigravity path already does this. |
 | Single permission decision point | P4 | **not done** | Needs an Owner-facing UI for four modes. |

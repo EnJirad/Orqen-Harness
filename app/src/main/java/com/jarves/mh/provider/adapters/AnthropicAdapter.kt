@@ -127,6 +127,7 @@ class AnthropicAdapter : ProviderAdapter {
         modelId: String,
         temperature: Double,
         maxTokens: Int,
+        options: ProviderRequestOptions,
     ): Flow<AiStreamChunk> = flow {
         val base = config.baseUrl.trim().ifBlank { "https://api.anthropic.com" }.trimEnd('/')
         val endpoint = if (base.endsWith("/messages")) base else "$base/v1/messages"
@@ -145,8 +146,33 @@ class AnthropicAdapter : ProviderAdapter {
         }
 
         val messagesArray = JSONArray()
+        // Anthropic expects alternating roles, but the loop emits one `tool` message per result, so
+        // parallel results arrive as a run of same-role turns. Collect them into one user message.
+        var pendingToolResults: JSONArray? = null
         for ((idx, m) in messages.withIndex()) {
+            if (m.role == "tool") {
+                val blocks = pendingToolResults
+                if (blocks == null) {
+                    pendingToolResults = ToolMessageRenderer.anthropicContentBlocks(m)
+                } else {
+                    val incoming = ToolMessageRenderer.anthropicContentBlocks(m)
+                    for (i in 0 until incoming.length()) blocks.put(incoming.getJSONObject(i))
+                }
+                continue
+            }
+            pendingToolResults?.let { blocks ->
+                messagesArray.put(JSONObject().put("role", "user").put("content", blocks))
+                pendingToolResults = null
+            }
             val role = if (m.role == "system") "user" else m.role
+            if (m.toolCalls.isNotEmpty()) {
+                messagesArray.put(
+                    JSONObject()
+                        .put("role", role)
+                        .put("content", ToolMessageRenderer.anthropicContentBlocks(m)),
+                )
+                continue
+            }
             val shouldCacheMessage = messages.size > 1 && idx == messages.lastIndex - 1 && m.content.length > 400
             if (m.images.isNotEmpty()) {
                 val parts = JSONArray()
@@ -179,6 +205,12 @@ class AnthropicAdapter : ProviderAdapter {
                 messagesArray.put(JSONObject().put("role", role).put("content", m.content))
             }
         }
+        // The agent loop always ends on tool results, so the buffer is still open here. Flushing it
+        // is not optional: dropping it would send the model a tool_use with no answer and the turn
+        // would stall — which is exactly what a socket-level test caught.
+        pendingToolResults?.let { blocks ->
+            messagesArray.put(JSONObject().put("role", "user").put("content", blocks))
+        }
 
         val requestJson = JSONObject()
             .put("model", modelId)
@@ -193,6 +225,9 @@ class AnthropicAdapter : ProviderAdapter {
                 .put("text", systemInstruction)
                 .put("cache_control", JSONObject().put("type", "ephemeral"))
             requestJson.put("system", JSONArray().put(sysBlock))
+        }
+        if (options.tools.isNotEmpty()) {
+            requestJson.put("tools", ToolSchemaRenderer.anthropic(options.tools))
         }
 
         conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
@@ -211,11 +246,41 @@ class AnthropicAdapter : ProviderAdapter {
                 try {
                     val eventObj = JSONObject(data)
                     val eventType = eventObj.optString("type")
-                    if (eventType == "content_block_delta") {
+                    if (eventType == "content_block_start") {
+                        // A new tool_use block opens with its id/name; the arguments arrive as
+                        // partial_json fragments on later content_block_delta events.
+                        val block = eventObj.optJSONObject("content_block")
+                        if (block?.optString("type") == "tool_use") {
+                            emit(
+                                AiStreamChunk(
+                                    deltaText = "",
+                                    toolCallDelta = ToolCallDelta(
+                                        index = eventObj.optInt("index", 0),
+                                        id = block.optString("id").takeIf { it.isNotBlank() },
+                                        name = block.optString("name").takeIf { it.isNotBlank() },
+                                    ),
+                                ),
+                            )
+                        }
+                    } else if (eventType == "content_block_delta") {
                         val delta = eventObj.optJSONObject("delta")
                         val text = delta?.optString("text", "") ?: ""
                         if (text.isNotEmpty()) {
                             emit(AiStreamChunk(deltaText = text, isFinished = false))
+                        }
+                        if (delta?.optString("type") == "input_json_delta") {
+                            val fragment = delta.optString("partial_json", "")
+                            if (fragment.isNotEmpty()) {
+                                emit(
+                                    AiStreamChunk(
+                                        deltaText = "",
+                                        toolCallDelta = ToolCallDelta(
+                                            index = eventObj.optInt("index", 0),
+                                            argumentsFragment = fragment,
+                                        ),
+                                    ),
+                                )
+                            }
                         }
                     } else if (eventType == "message_stop") {
                         emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))

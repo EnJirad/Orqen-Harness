@@ -49,6 +49,7 @@ class AntigravityAdapter(private val preferences: AppPreferences? = null) : Prov
         modelId: String,
         temperature: Double,
         maxTokens: Int,
+        options: ProviderRequestOptions,
     ): Flow<AiStreamChunk> = flow {
         // Routed via PRoot AntigravityRuntimeBridge during active workspace tasks
         emit(AiStreamChunk(deltaText = "Session delegated to local Antigravity CLI", isFinished = true, finishReason = "delegated"))

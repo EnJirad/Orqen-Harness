@@ -1,12 +1,12 @@
 {
-  "versionCode": 13,
-  "versionName": "1.0.12",
-  "notes": "ORQEN 1.0.12 — fixed the launch crash in 1.0.11 (the app closed immediately on every start). Also: every build is now signed with the original pinned key or it fails, agent steps no longer replay cached answers, test evidence is invalidated when uncommitted files change, and build errors now reach the agent instead of being cut off.",
+  "versionCode": 14,
+  "versionName": "1.0.13",
+  "notes": "ORQEN 1.0.13 — every agent now runs the same engine. API-backed team agents use native provider tool calling (OpenAI, Anthropic, Gemini) instead of replaying a text protocol, so they can call several tools, pass typed arguments and see real failures. Turn budget, timeouts and session identity are one policy for CLI and API alike: previously an API agent gave up at turn 18 while the same agent on a CLI had 25. Includes the 1.0.12 launch-crash fix and the pinned signing key.",
   "artifacts": {
     "online": {
-      "url": "https://github.com/EnJirad/Orqen-Harness/releases/download/v1.0.12/orqen-online.apk",
-      "sha256": "99aa4a067a74b650061edd5a396a91b99c97b94c7b258983bb685d897b778d68",
-      "sizeBytes": 73831579
+      "url": "https://github.com/EnJirad/Orqen-Harness/releases/download/v1.0.13/orqen-online.apk",
+      "sha256": "f9a7c125fa0c990059a36949c227e130b557955ba9224a727bf405c85d2e70d1",
+      "sizeBytes": 73877717
     }
   }
 }
