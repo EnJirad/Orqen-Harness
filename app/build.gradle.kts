@@ -64,6 +64,24 @@ android {
     ndkVersion = providers.gradleProperty("mhNdkVersion").orNull ?: "28.2.13676358"
 
     signingConfigs {
+        // Stable CI/debug signing key. Without this, every GitHub Actions run generates a fresh
+        // debug keystore, so each APK has a different signature and cannot be installed over the
+        // previous one ("App not installed"). This key is DEBUG ONLY: it is a public, non-secret
+        // key that can never be used for a Play release.
+        val ciDebugStore = rootProject.file("ci/debug.keystore")
+        if (ciDebugStore.isFile) {
+            create("ciDebug") {
+                storeFile = ciDebugStore
+                storePassword = providers.environmentVariable("MH_CI_DEBUG_STORE_PASSWORD").orNull
+                    ?: "orqen-debug"
+                keyAlias = providers.environmentVariable("MH_CI_DEBUG_KEY_ALIAS").orNull
+                    ?: "orqen-debug"
+                keyPassword = providers.environmentVariable("MH_CI_DEBUG_KEY_PASSWORD").orNull
+                    ?: "orqen-debug"
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
         if (hasUploadSigning) {
             create("upload") {
                 storeFile = rootProject.file(checkNotNull(uploadStorePath))
@@ -130,6 +148,10 @@ android {
 
     buildTypes {
         debug {
+            // Same signature on every build so repeated CI APKs install over each other.
+            if (rootProject.file("ci/debug.keystore").isFile) {
+                signingConfig = signingConfigs.getByName("ciDebug")
+            }
             buildConfigField(
                 "String",
                 "TEST_OPENROUTER_API_KEY",
