@@ -731,6 +731,24 @@ class WorkspaceToolExecutor(
                 // timeout_ms; the maximum is a safety net, not a 15-minute kill switch.
                 val requestedTimeout = args.optLong("timeout_ms", 0L)
                 val timeoutMs = if (requestedTimeout <= 0L) 0L else requestedTimeout.coerceIn(5_000L, 21_600_000L)
+                if (BuildModePolicy.blocksLocalAndroidBuild(cmd)) {
+                    return@withContext Triple(
+                        ToolExecutionEvidence(
+                            toolName = "run_command",
+                            command = cmd,
+                            startedAtMs = started,
+                            completedAtMs = System.currentTimeMillis(),
+                            exitCode = 1,
+                            stderr = "Blocked: 'Build APK on GitHub' is enabled, so Android builds and tests run in " +
+                                "GitHub Actions, not on this device. Do not run Gradle locally. Report the change as " +
+                                "ready and let ORQEN trigger the CI build (or ask the Owner to turn the setting off).",
+                            success = false,
+                            isBuildCommand = true,
+                        ),
+                        null,
+                        null,
+                    )
+                }
                 // Completion-driven ledger: a deterministic test command that already passed for
                 // exactly this commit is reused instead of being executed again. The commit must be
                 // the resolved SHA — `.git/HEAD` on a normal checkout is the literal
@@ -1167,7 +1185,7 @@ object AgenticToolLoop {
     // Tolerant header: the tool name is optional. Models sometimes emit
     // [TOOL_CALL args={...}] with no name; the name is then inferred from the argument shape
     // instead of dumping the raw marker into the chat.
-    private val toolCallHeaderRegex = Regex("""\[TOOL_CALL\b([^\]]*?)args\s*=\s*""", setOf(RegexOption.IGNORE_CASE))
+    private val toolCallHeaderRegex = Regex("""\[\s*TOOL_CALL\b([^\]]*?)[=:]\s*""", setOf(RegexOption.IGNORE_CASE))
     private val toolNameAttrRegex = Regex("""name\s*=\s*["']([^"']+)["']""", setOf(RegexOption.IGNORE_CASE))
 
     /**

@@ -833,6 +833,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             manager.startAutoReconnectMonitor()
+            // Restore the exclusive build mode before any agent can run a command.
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = preferences.buildApkOnGitHub
             // One shared Web Intelligence Engine for every agent. The Jina key is optional: when it
             // is absent the engine still reads pages directly and reports search as unconfigured.
             com.jarves.mh.runtime.WebIntelligenceProvider.install(getApplication()) {
@@ -3894,6 +3896,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun setBuildApkOnGitHub(enabled: Boolean) {
         preferences.buildApkOnGitHub = enabled
+        com.jarves.mh.runtime.BuildModePolicy.githubOnly = enabled
         _state.update {
             it.copy(
                 buildApkOnGitHub = enabled,

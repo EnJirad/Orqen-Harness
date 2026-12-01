@@ -30,16 +30,25 @@ object ChatTextSanitizer {
      * used to have its whole `[TOOL_CALL args={…}]` block rendered as chat text.
      */
     private val RAW_TOOL_BLOCK = Regex(
-        """\[(?:TOOL_CALL|TOOL_RESULT)\b[^\]]*(?:\{[^}]*\})?[^\]]*\]""",
+        """\[\s*TOOL_CALL\b.*?(?:\]|\}\s*\])""" ,
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
 
+    /** DeepSeek-style markup some providers emit instead of a tool call. */
+    private val DSML_BLOCK = Regex(
+        """<\|?\s*DSML\s*\|?[^>]*>.*?(?=<\|?\s*/?\s*DSML\s*\|?\s*\w*>|$)""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val DSML_TAG = Regex("""<\|?\s*DSML[^>]*>""", setOf(RegexOption.IGNORE_CASE))
+
     /** Removes raw tool markers (and any trailing dangling text they leave) from displayed text. */
     fun stripRawToolMarkers(text: String): String {
-        if (!text.contains("[TOOL_CALL", ignoreCase = true) && !text.contains("[TOOL_RESULT", ignoreCase = true)) {
-            return text
-        }
-        return RAW_TOOL_BLOCK.replace(text, " ")
+        val hasMarker = listOf("[TOOL_CALL", "[TOOL_RESULT", "DSML").any { text.contains(it, ignoreCase = true) }
+        if (!hasMarker) return text
+        var cleaned = DSML_BLOCK.replace(text, " ")
+        cleaned = DSML_TAG.replace(cleaned, " ")
+        cleaned = RAW_TOOL_BLOCK.replace(cleaned, " ")
+        return cleaned
             .lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
