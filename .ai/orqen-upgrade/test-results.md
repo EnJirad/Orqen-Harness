@@ -25,6 +25,18 @@ sha256 `15944859a1c83d89183084d13f8d56c3d2491d4535bbbc2dc2696407f1aafeb8`.
 `git submodule update --init --recursive` the same command succeeded. CI already checks out with
 `submodules: recursive`.
 
+## GitHub Actions — executed 2026-12-01
+
+| Run | Commit | Result |
+|---|---|---|
+| [46657978333](https://github.com/EnJirad/Orqen-Harness/actions/runs/46657978333) | `971f4f5` | success — tests + APK, artifact `orqen-online-debug-apk` (21 MB zipped) |
+| [46660022068](https://github.com/EnJirad/Orqen-Harness/actions/runs/46660022068) | `09c5035` | success — tests + APK, published as release `v1.0.11` |
+
+Release verification (2026-12-01): `releases/latest/download/orqen-update.json` returns HTTP 200 with
+`versionCode: 12`; the published `orqen-online.apk` downloaded again from the release URL is
+73,816,482 bytes and hashes to
+`1b74df11f3f09888c0cb713b9afc79bf026e6785ed09b605faa005b6d7f4507b`, matching the manifest.
+
 ## New regression suites added with the 2026-12-01 fixes
 
 | Suite | Tests | Covers |

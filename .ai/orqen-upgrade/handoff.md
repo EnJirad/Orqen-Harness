@@ -63,6 +63,30 @@ See `.ai/orqen-upgrade/test-results.md` for commands, durations and the APK hash
   tool-call parsing (DSML markup stripped), `BuildModePolicy` forcing GitHub Actions builds for
   agents, stable CI signing key in `ci/debug.keystore`.
 
+## Delivery — release v1.0.11 is published
+
+The repository had **no releases at all**, so `APP_UPDATE_MANIFEST_URL`
+(`releases/latest/download/orqen-update.json`) returned 404 and in-app updates could never work,
+however green CI was. This is now fixed end to end:
+
+| Item | Value |
+|---|---|
+| Release | https://github.com/EnJirad/Orqen-Harness/releases/tag/v1.0.11 |
+| Commit | `09c5035` (CI run 46660022068, success) |
+| APK asset | `orqen-online.apk`, 73,816,482 bytes |
+| sha256 | `1b74df11f3f09888c0cb713b9afc79bf026e6785ed09b605faa005b6d7f4507b` |
+| Manifest | `orqen-update.json` (versionCode 12) attached to the release and tracked in the repo |
+| Signing | pinned CI debug key `ci/debug.keystore`, installs over the previous build |
+
+`versionCode` was 11, and `AppUpdater` ignores anything `<= BuildConfig.VERSION_CODE`, so the bump
+to 12 / 1.0.11 is what makes the published build offerable at all. Note the repo's `orqen-update.json`
+is documentation; the app reads the release asset.
+
+**Not done (blocked):** the workflow still only uploads run artifacts and does not publish a release
+itself. Automating that needs a commit touching `.github/workflows/`, and the available `gh` token
+has scopes `gist, read:org, repo` — **no `workflow` scope** — so such a push is rejected. Either add
+the scope (`gh auth refresh -s workflow`) or publish manually from the run artifact.
+
 ## Verification rules for the next session
 
 Run `gradle :app:testOnlineDebugUnitTest :app:assembleOnlineDebug` (or push and read the CI run)

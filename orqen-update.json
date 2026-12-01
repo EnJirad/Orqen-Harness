@@ -1,12 +1,12 @@
 {
-  "versionCode": 11,
-  "versionName": "1.0.10",
-  "notes": "ORQEN: Think Together. Build Anything. Premium AI Collaboration Workspace for Android. Rebranded release with isolated application ID, unified multi-agent tools, and secure Keystore integration.",
+  "versionCode": 12,
+  "versionName": "1.0.11",
+  "notes": "ORQEN 1.0.11: tool installs survive a network drop (corrupt partial downloads self-heal), Continue install + install queue, automatic AI Team resume when the network returns, and chat turns that finish their answer instead of stopping at \"let me check\".",
   "artifacts": {
     "online": {
-      "url": "https://github.com/EnJirad/Orqen-Harness/releases/download/v1.0.10/orqen-online.apk",
-      "sha256": "5d3b15a0ae51c537a9a13893da1b3bb017067e4227707d72f3f30b2cf4ba58b2",
-      "sizeBytes": 89486745
+      "url": "https://github.com/EnJirad/Orqen-Harness/releases/download/v1.0.11/orqen-online.apk",
+      "sha256": "1b74df11f3f09888c0cb713b9afc79bf026e6785ed09b605faa005b6d7f4507b",
+      "sizeBytes": 73816482
     }
   }
 }
