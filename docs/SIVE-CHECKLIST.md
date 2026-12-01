@@ -277,3 +277,28 @@ Every fix below was driven by an observed failing test, not by a hypothesis smok
 never set `reviewApproved`, which predates the review contract (a sibling test in the same file
 already sets `reviewApproved = true`). The stub now honours review semantics. No application
 behaviour was weakened to make it pass: the assertions are unchanged.
+
+---
+
+## 10. Session 3 — final gate results
+
+| Gate | Result |
+|---|---|
+| `scripts/run-sive-unit-tests.sh` | **OK (157 tests)**, exit 0 |
+| `gradle :app:testOnlineDebugUnitTest` | **546 tests, 0 failures, 0 errors, 0 skipped**, exit 0 |
+| `gradle assembleDebug` | **BUILD SUCCESSFUL in 9m 6s**, exit 0 |
+
+Commit under verification: `f309e1afb48cc913e9ca2ee79ebb547467a2f029`, working tree clean
+(every APK below was produced from this commit).
+
+| Variant | Size | SHA-256 |
+|---|---|---|
+| `app/build/outputs/apk/online/debug/app-online-debug.apk` | 76 MB | `76622054e739f04264f675f4f626486420dbde24056ca7d439348554f34a2144` |
+| `app/build/outputs/apk/offline/debug/app-offline-debug.apk` | 76 MB | `71b3fe6f330f971e5152dd14be665e197aeb1449118d68ccefa4fcad226f09f0` |
+
+Package `com.orqen.app`, versionName `1.0.10` (code 11), compileSdk 36, targetSdk 28,
+`arm64-v8a`, debug-signed. All 7 native libraries present.
+
+`dist/runtime-bundles/` still holds only `manifest.json`, so neither APK embeds a runtime bundle;
+the online variant downloads the runtime on first run. This is a packaging-input limitation, not a
+SIVE failure, and is reported rather than worked around.
