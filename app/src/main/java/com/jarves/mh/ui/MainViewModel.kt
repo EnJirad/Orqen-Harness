@@ -3935,6 +3935,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Stops watching connectivity. Without this the system keeps the callback (and therefore this
+     * ViewModel, through the enclosing reference) alive after the screen is gone.
+     */
+    private fun stopNetworkRecoveryMonitor() {
+        val callback = networkMonitorCallback
+        networkMonitorCallback = null
+        networkMonitorRegistered = false
+        if (callback == null) return
+        runCatching {
+            getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+                ?.unregisterNetworkCallback(callback)
+        }
+    }
+
     /** Network came back: pick the AI Team back up where the drop stopped it. */
     private fun resumeAfterNetworkReturned() {
         viewModelScope.launch {
@@ -11170,6 +11185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        stopNetworkRecoveryMonitor()
         activeLiveVoiceSession?.destroy()
         activeLiveVoiceSession = null
         stopAndroidLogcat()

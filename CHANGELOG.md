@@ -2,7 +2,7 @@
 
 All notable changes to the ORQEN project are documented here.
 
-## [Unreleased] - 2026-12-01
+## [1.0.11] - 2026-12-01
 
 ### Tool installs that survive a network drop
 - The installer now verifies the archive header of every finished transfer. A fragment left by a
@@ -24,7 +24,7 @@ All notable changes to the ORQEN project are documented here.
 ### Network recovery
 - `MainViewModel` registers a `ConnectivityManager.NetworkCallback`; when the network returns the AI
   Team resumes work that a drop paused, and the Tools screen offers to continue an interrupted
-  install.
+  install. The callback is unregistered in `onCleared`, so it cannot outlive the screen.
 
 ### Chat
 - When a reply only promises to "go and check" and then stops, the turn continues by itself (up to
