@@ -4,6 +4,7 @@ import com.jarves.mh.multiagent.locks.FileLockManager
 import com.jarves.mh.multiagent.model.LockAcquisitionResult
 import com.jarves.mh.multiagent.persistence.SecretSanitizer
 import com.jarves.mh.multiagent.persistence.WorkspacePathValidator
+import com.jarves.mh.multiagent.workspace.WorkspaceAtomicIo
 import com.jarves.mh.provider.core.AiImageAttachment
 import com.jarves.mh.provider.core.AiMessage
 import com.jarves.mh.provider.core.ProviderAdapter
@@ -383,8 +384,7 @@ class WorkspaceToolExecutor(
                     }
                 }
                 val target = File(workspaceDir, relPath).canonicalFile
-                target.parentFile?.mkdirs()
-                target.writeText(content)
+                WorkspaceAtomicIo.writeTextAtomicFile(target, content)
                 Triple(
                     ToolExecutionEvidence(
                         toolName = "write_file",
@@ -485,7 +485,7 @@ class WorkspaceToolExecutor(
                         )
                     }
                 }
-                targetFile.writeText(updated)
+                WorkspaceAtomicIo.writeTextAtomicFile(targetFile, updated)
                 Triple(
                     ToolExecutionEvidence(
                         toolName = "edit_file",
@@ -593,6 +593,105 @@ class WorkspaceToolExecutor(
                         stderr = if (deleted) "" else "Failed to delete $relPath",
                         success = deleted,
                         modifiedFiles = if (deleted) listOf(relPath) else emptyList(),
+                    ),
+                    null,
+                    null,
+                )
+            }
+
+            "rename_file", "move_file" -> {
+                val fromRel = args.optString("from", args.optString("source", "")).trim().removePrefix("/")
+                val toRel = args.optString("to", args.optString("destination", "")).trim().removePrefix("/")
+                if (readOnly) {
+                    return@withContext Triple(
+                        ToolExecutionEvidence(
+                            toolName = toolName.lowercase().trim(),
+                            targetPath = toRel.ifBlank { fromRel },
+                            startedAtMs = started,
+                            completedAtMs = System.currentTimeMillis(),
+                            stderr = "Rename blocked: executor is in read-only mode.",
+                            success = false,
+                        ),
+                        null,
+                        null,
+                    )
+                }
+                if (fromRel.isBlank() || toRel.isBlank() ||
+                    !WorkspacePathValidator.isPathInsideRoot(workspaceDir, fromRel) ||
+                    !WorkspacePathValidator.isPathInsideRoot(workspaceDir, toRel)
+                ) {
+                    return@withContext Triple(
+                        ToolExecutionEvidence(
+                            toolName = toolName.lowercase().trim(),
+                            targetPath = "$fromRel -> $toRel",
+                            startedAtMs = started,
+                            completedAtMs = System.currentTimeMillis(),
+                            stderr = "Path traversal or invalid rename path blocked: $fromRel -> $toRel",
+                            success = false,
+                        ),
+                        null,
+                        null,
+                    )
+                }
+                val sourceFile = File(workspaceDir, fromRel).canonicalFile
+                val destFile = File(workspaceDir, toRel).canonicalFile
+                if (!sourceFile.exists()) {
+                    return@withContext Triple(
+                        ToolExecutionEvidence(
+                            toolName = toolName.lowercase().trim(),
+                            targetPath = fromRel,
+                            startedAtMs = started,
+                            completedAtMs = System.currentTimeMillis(),
+                            stderr = "Source file not found: $fromRel",
+                            success = false,
+                        ),
+                        null,
+                        null,
+                    )
+                }
+                if (fileLockManager != null && !agentId.isNullOrBlank()) {
+                    for (lockPath in listOf(fromRel, toRel).distinct()) {
+                        val lockRes = fileLockManager.tryAcquireByAgentId(
+                            filePath = lockPath,
+                            agentId = agentId,
+                            taskId = taskId ?: "direct",
+                            reason = "rename_file",
+                        )
+                        if (lockRes !is LockAcquisitionResult.Success) {
+                            return@withContext Triple(
+                                ToolExecutionEvidence(
+                                    toolName = toolName.lowercase().trim(),
+                                    targetPath = lockPath,
+                                    startedAtMs = started,
+                                    completedAtMs = System.currentTimeMillis(),
+                                    stderr = "File lock conflict on $lockPath: $lockRes",
+                                    success = false,
+                                ),
+                                null,
+                                null,
+                            )
+                        }
+                    }
+                }
+                destFile.parentFile?.mkdirs()
+                val moved = runCatching {
+                    java.nio.file.Files.move(
+                        sourceFile.toPath(),
+                        destFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    true
+                }.getOrDefault(false)
+                Triple(
+                    ToolExecutionEvidence(
+                        toolName = toolName.lowercase().trim(),
+                        targetPath = toRel,
+                        startedAtMs = started,
+                        completedAtMs = System.currentTimeMillis(),
+                        stdout = if (moved) "Moved $fromRel -> $toRel" else "",
+                        stderr = if (moved) "" else "Failed to move $fromRel -> $toRel",
+                        success = moved,
+                        modifiedFiles = if (moved) listOf(fromRel, toRel) else emptyList(),
                     ),
                     null,
                     null,

@@ -107,35 +107,23 @@ class TeamAgentRunner(
      * (self-healing legacy empty/root paths like File("") -> "/" that cause PRoot EACCES / Permission denied)
      * and returns a sanitized guest slug valid for RuntimeInstaller.process().
      */
-    private fun resolveSafeWorkspace(requestedDir: File, requestedSlug: String): Pair<File, String> {
-        val safeSlug = requestedSlug
-            .trim()
-            .lowercase()
-            .replace(Regex("[^a-z0-9-]"), "-")
-            .replace(Regex("-+"), "-")
-            .trim('-')
-            .take(60)
-            .ifBlank { "team-project" }
-
-        val rawPath = requestedDir.path.trim()
-        val isBogusRoot = rawPath.isBlank() || requestedDir.absolutePath == "/" || rawPath.startsWith("/workspace")
-        val candidate = if (isBogusRoot) {
-            File(context.filesDir, "team_workspaces/$safeSlug")
-        } else {
-            requestedDir
-        }
-        candidate.mkdirs()
-        val resolved = if (candidate.isDirectory && candidate.canRead() && candidate.canWrite()) {
-            candidate.canonicalFile
-        } else {
-            File(context.filesDir, "team_workspaces/$safeSlug").apply { mkdirs() }.canonicalFile
-        }
+    private fun resolveSafeWorkspace(
+        requestedDir: File,
+        requestedSlug: String,
+        projectId: String? = null,
+    ): Pair<File, String> {
+        val canonical = com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveSafeHostWorkspace(
+            appFilesDir = context.filesDir,
+            requestedDir = requestedDir,
+            projectId = projectId,
+            projectSlug = requestedSlug,
+        )
         runCatching {
-            resolved.setReadable(true, false)
-            resolved.setWritable(true, true)
-            resolved.setExecutable(true, false)
+            canonical.hostDir.setReadable(true, false)
+            canonical.hostDir.setWritable(true, true)
+            canonical.hostDir.setExecutable(true, false)
         }
-        return resolved to safeSlug
+        return canonical.hostDir to canonical.guestSlug
     }
 
     suspend fun executeTurn(
@@ -158,9 +146,10 @@ class TeamAgentRunner(
         nativeConversationId: String? = null,
         fileLockManager: com.jarves.mh.multiagent.locks.FileLockManager? = null,
         mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
+        projectId: String? = null,
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult = withContext(Dispatchers.IO) {
-        val (safeWorkspaceDir, safeSlug) = resolveSafeWorkspace(workspaceDir, projectSlug)
+        val (safeWorkspaceDir, safeSlug) = resolveSafeWorkspace(workspaceDir, projectSlug, projectId)
         val skillsBlock = skillManager?.buildSkillsPromptSection(safeWorkspaceDir, prompt).orEmpty()
         val effectivePrompt = if (skillsBlock.isNotBlank()) "$skillsBlock\n$prompt" else prompt
         val validImages = imageFiles.filter { it.isFile && it.length() > 0L }.take(3)

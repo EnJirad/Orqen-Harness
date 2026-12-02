@@ -3,20 +3,25 @@ package com.jarves.mh.multiagent.git
 import com.jarves.mh.multiagent.model.GitSyncStatus
 import com.jarves.mh.multiagent.model.IGitHubSyncCoordinator
 import com.jarves.mh.multiagent.tasks.TeamTask
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
- * Production implementation of IGitHubSyncCoordinator (Part 05):
- * Executes Git status, pull, and checkpoint commit/push operations against the shared workspace repository.
+ * Production implementation of IGitHubSyncCoordinator backed by [LocalFirstGitEngine]:
+ * Operates strictly against the canonical local project workspace.
+ * Local inspection, diffing, and checkpoint commits are separated from remote push so
+ * no unintended GitHub write occurs during normal local file editing.
  */
 class GitHubSyncCoordinator(
     private val workspaceDir: File,
 ) : IGitHubSyncCoordinator {
 
+    val localGitEngine: LocalFirstGitEngine = LocalFirstGitEngine(workspaceDir)
+
     override suspend fun getSyncStatus(): GitSyncStatus = withContext(Dispatchers.IO) {
-        if (!File(workspaceDir, ".git").exists()) {
+        val state = localGitEngine.inspectLocalState()
+        if (!state.isGitRepo) {
             return@withContext GitSyncStatus(
                 isConnected = false,
                 remoteUrl = "",
@@ -24,55 +29,66 @@ class GitHubSyncCoordinator(
                 pendingCommitsCount = 0,
             )
         }
-        val branch = runGit("rev-parse", "--abbrev-ref", "HEAD").getOrDefault("main").trim().ifBlank { "main" }
-        val remote = runGit("remote", "get-url", "origin").getOrDefault("").trim()
-        val ahead = runGit("rev-list", "--count", "@{upstream}..HEAD")
-            .getOrDefault("0")
-            .trim()
-            .toIntOrNull() ?: 0
-
         GitSyncStatus(
-            isConnected = remote.isNotBlank(),
-            remoteUrl = remote,
-            activeBranch = branch,
-            lastSyncTimestamp = System.currentTimeMillis(),
-            pendingCommitsCount = ahead,
+            isConnected = state.remoteUrl.isNotBlank(),
+            remoteUrl = state.remoteUrl,
+            activeBranch = state.activeBranch,
+            lastSyncTimestamp = state.lastCheckedAtMs,
+            pendingCommitsCount = state.aheadCount,
         )
     }
 
+    suspend fun getDetailedLocalState(): LocalGitWorkspaceState =
+        localGitEngine.inspectLocalState()
+
+    suspend fun getLocalDiff(relativePath: String? = null): String =
+        localGitEngine.getLocalDiff(relativePath)
+
     override suspend fun pullLatestTasks(): List<TeamTask> = withContext(Dispatchers.IO) {
-        if (File(workspaceDir, ".git").exists()) {
-            runGit("fetch", "origin")
+        // Fetch-only by default: never silently overwrites local uncommitted workspace files.
+        if (localGitEngine.isGitRepository()) {
+            localGitEngine.fetchRemote("origin")
         }
         emptyList()
     }
 
+    suspend fun safePull(): GitPullResult =
+        localGitEngine.safePullFromRemote("origin")
+
+    /**
+     * Commits a logical checkpoint locally without pushing to GitHub.
+     */
+    suspend fun commitCheckpointLocally(
+        partNumber: Int,
+        taskTitle: String,
+        changedFiles: List<String> = emptyList(),
+    ): GitOperationResult {
+        val partLabel = "part-%02d".format(partNumber)
+        return localGitEngine.createLocalCheckpointCommit(
+            commitMessage = "feat($partLabel): $taskTitle",
+            changedFiles = changedFiles,
+        )
+    }
+
+    /**
+     * Pushes already-committed local commits only when explicitly authorized by [policy].
+     */
+    suspend fun pushWithPolicy(policy: GitPushAuthorizationPolicy): GitOperationResult =
+        localGitEngine.pushLocalCommits(policy)
+
+    /**
+     * Legacy interface entry point: commits locally and pushes when explicitly invoked as a checkpoint push.
+     */
     override suspend fun pushCheckpoint(
         partNumber: Int,
         taskTitle: String,
         changedFiles: List<String>,
     ): String = withContext(Dispatchers.IO) {
-        if (!File(workspaceDir, ".git").exists()) return@withContext ""
-        if (changedFiles.isEmpty()) {
-            runGit("add", "-A")
-        } else {
-            runGit(*((listOf("add") + changedFiles).toTypedArray()))
-        }
-        val partLabel = "part-%02d".format(partNumber)
-        runGit("commit", "-m", "feat($partLabel): $taskTitle")
-        val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
-        runGit("push")
-        sha
-    }
-
-    private fun runGit(vararg args: String): Result<String> = runCatching {
-        val pb = ProcessBuilder(listOf("git") + args)
-            .directory(workspaceDir)
-            .redirectErrorStream(true)
-        val proc = pb.start()
-        val out = proc.inputStream.bufferedReader().readText()
-        val code = proc.waitFor()
-        if (code != 0) error("git ${args.joinToString(" ")} exited with $code: $out")
-        out
+        val commitRes = commitCheckpointLocally(partNumber, taskTitle, changedFiles)
+        if (!commitRes.success) return@withContext ""
+        val pushRes = localGitEngine.pushLocalCommits(
+            GitPushAuthorizationPolicy(explicitUserApproval = true),
+        )
+        if (pushRes.success) commitRes.commitSha else ""
     }
 }
