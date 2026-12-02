@@ -1,0 +1,12 @@
+{
+  "planId": "plan-33179c7a",
+  "version": 1,
+  "stage": "EXECUTING",
+  "currentPartId": "part-2",
+  "currentStepId": null,
+  "activeDelegationPartId": "part-2",
+  "lastCheckpointId": null,
+  "failureReason": null,
+  "recoveryState": null,
+  "updatedAtMs": 1796227726550
+}
