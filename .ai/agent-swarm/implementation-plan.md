@@ -32,7 +32,12 @@
   `AgentActivityState.resolveStartedAtElapsedMs(...)` wired into `MainViewModel.updateAgentActivity`
   and `updateAgentActivities` so elapsed timers never reset across progress updates or tab switches.
   — verified by CI run `46990741475` (head `e453323`, `testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`, APK artifact `22,161,258 bytes`).
-- **Re-verification note (`step-97fbf5d8` / `asgn-15b39b35-e`):** the Part 3 review step's `[CHANGES_REQUESTED]`
-  verdict was an upstream `OpenAI API HTTP 402` provider outage, not a code defect; in addition to
-  superseding the 402-derived rejection, Part 3 audited end-to-end integration with Part 2 (`59b7563`)
-  and resolved the backend `startedAtElapsedMs` reset gap in `MainViewModel.kt`. Evidence recorded in §0c of `test-results.md`.
+- **Re-verification note (`step-45b96443` / `asgn-55f965b2-5`):** in addition to superseding the repeated
+  `OpenAI API HTTP 402` reviewer-provider outage, Part 3 located and fixed the root cause in
+  `AutonomousSupervisorEngine.kt` that turned parallel review provider failures into false
+  `CHANGES_REQUESTED` loops (`out.success &&` guard on parallel `reviewRejected`, `output.success`
+  guard in `persistStepVerificationEvidence`, and parallel `WAIT_FOR_QUOTA_RESET` interruptible
+  wake-up outside `parallelRecoveryMutex`), with two new regression tests in
+  `ModelSwitchInstantResumeTest.kt`. Verified green on CI run `46996080004` (head `071bf0c`,
+  job `143875738512`, `testOnlineDebugUnitTest` + `assembleOnlineDebug` `success`, APK artifact
+  `22,167,053 bytes`). Evidence recorded in §0e of `test-results.md`.

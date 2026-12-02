@@ -48,6 +48,15 @@
         reset `startedAtElapsedMs = 0L` on `resumeAgent(...)`. Verified green on GitHub Actions CI
         run `46993857354` (head `2d36d8a`, job `143867813103`, `orqen-online-debug-apk`
         `22,161,568 bytes`) — see §0d of `.ai/agent-swarm/test-results.md`.
+      - **Root cause fixed in step-45b96443 / asgn-55f965b2-5 (Part 3 integration fix, commit `071bf0c`):**
+        `AutonomousSupervisorEngine.kt` previously omitted `out.success &&` in the parallel batch's
+        `reviewRejected` check and in `persistStepVerificationEvidence`, and lacked `WAIT_FOR_QUOTA_RESET`
+        handling in the parallel recovery branch — causing parallel review HTTP 402/quota failures to
+        emit false `CHANGES_REQUESTED` rework loops instead of invoking `AutonomousRecoveryEngine`
+        failover / interruptible quota-wait resume. Fixed with two regression tests in
+        `ModelSwitchInstantResumeTest.kt` and verified green on GitHub Actions CI run `46996080004`
+        (head `071bf0c`, job `143875738512`, `orqen-online-debug-apk` `22,167,053 bytes`,
+        `unit-test-reports` `273,203 bytes`) — see §0e of `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 

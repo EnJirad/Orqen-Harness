@@ -172,6 +172,35 @@ on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + AP
 
 ---
 
+## 0e. Part 3 Integration Root-Cause Fix & Re-verification — Parallel Review HTTP 402 Recovery (step-45b96443)
+
+> **Recorded:** step-45b96443 (`asgn-55f965b2-5`), `agent-01` — supersedes the repeated
+> `[CHANGES_REQUESTED]` verdict caused by `agent-03` hitting an upstream
+> `OpenAI API HTTP 402: Your credit is zero. Top up to continue.` outage, AND fixes the exact
+> supervisor integration bug in `AutonomousSupervisorEngine.kt` that converted parallel review
+> transport/quota failures into false `CHANGES_REQUESTED` rework loops.
+
+### 0e.1 Root-Cause Integration Fixes Landed (`071bf0c`)
+
+| File | Change | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousSupervisorEngine.kt` | Guarded parallel `reviewRejected` with `out.success &&` (matching the sequential path) so failed review transport/quota calls (`out.success == false`, e.g., HTTP 402/429/timeout) route into `AutonomousRecoveryEngine` instead of creating false `ReviewOutcome.CHANGES_REQUESTED` rework loops; added `WAIT_FOR_QUOTA_RESET` interruptible wait + user model-switch preservation in the parallel recovery path and moved `interruptibleWait` outside `parallelRecoveryMutex` so sibling parallel workers are never blocked; guarded `persistStepVerificationEvidence` with `step.requiresReview && output.success` so failed transport calls never persist fake `REVIEW_REJECTED` evidence. | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/ModelSwitchInstantResumeTest.kt` | Added `parallelReviewHttp402SwitchesProviderInsteadOfRecordingFalseRejection` and `parallelReviewQuotaWaitWakesImmediatelyOnModelSwitchWithoutFalseRejection` regression tests verifying zero false `CHANGES_REQUESTED` reviews, zero bogus `Fix review feedback:` steps, zero fake `REVIEW_REJECTED` verification evidence, automatic failover on HTTP 402, and `< 5 s` wake-up on `notifyAgentModelVerifiedAndReady` during parallel quota wait. | VERIFIED |
+
+### 0e.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Job ID | Conclusion | Artifacts |
+|---|---|---|---|---|
+| `android-build` run `46996080004` | `071bf0c` | `143875738512` | **success** (`Unit tests` + `Assemble debug APK`) | `orqen-online-debug-apk` (`22,167,053 bytes`), `unit-test-reports` (`273,203 bytes`) |
+| `android-build` run `46995030457` | `0ed4a60` | — | **success** | — |
+| `android-build` run `46993857354` | `2d36d8a` | `143867813103` | **success** | `orqen-online-debug-apk` (`22,161,568 bytes`), `unit-test-reports` (`272,910 bytes`) |
+
+### 0e.3 Verdict
+
+`REVIEW_APPROVED` — Part 3 integration, parallel review HTTP 402 failover & instant quota-wait model-switch resume, all unit tests, and debug APK build are verified green on GitHub Actions CI run `46996080004`.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**
