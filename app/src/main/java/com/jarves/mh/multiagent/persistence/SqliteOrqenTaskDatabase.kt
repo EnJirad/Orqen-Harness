@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.jarves.mh.multiagent.intelligence.*
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -45,6 +46,7 @@ class OrqenTaskDatabaseHelper(
         migrateV5ToV6(db)
         migrateV6ToV7(db)
         migrateV7ToV8(db)
+        migrateV8ToV9(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -73,6 +75,10 @@ class OrqenTaskDatabaseHelper(
             // Non-destructive v7 -> v8: agent_delegations.priority fix, plan tracking,
             // agent_sessions, verification_evidence, chat_drafts, and project metadata
             migrateV7ToV8(db)
+        }
+        if (oldVersion < 9) {
+            // Non-destructive v8 -> v9: Developer Intelligence & Persistent Experience tables
+            migrateV8ToV9(db)
         }
     }
 
@@ -749,9 +755,194 @@ class OrqenTaskDatabaseHelper(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_drafts_project ON chat_drafts(project_id, mode)")
     }
 
+    private fun migrateV8ToV9(db: SQLiteDatabase) {
+        // Non-destructive v8 -> v9 migration: Developer Intelligence & Persistent Experience Repository
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS developer_preferences (
+                preference_id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                category TEXT NOT NULL,
+                pref_key TEXT NOT NULL,
+                pref_value TEXT NOT NULL,
+                confidence_score REAL NOT NULL DEFAULT 0.35,
+                evidence_count INTEGER NOT NULL DEFAULT 1,
+                source_type TEXT NOT NULL,
+                first_observed_at_ms INTEGER NOT NULL,
+                last_observed_at_ms INTEGER NOT NULL,
+                explicitly_confirmed INTEGER NOT NULL DEFAULT 0,
+                user_override INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                review_after_ms INTEGER,
+                expires_at_ms INTEGER,
+                conflicting_values_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_dev_prefs_owner_active ON developer_preferences(owner_id, active, category)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_dev_prefs_owner_key ON developer_preferences(owner_id, category, pref_key)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS experience_memories (
+                experience_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                source_project_id TEXT NOT NULL,
+                source_task_id TEXT,
+                source_execution_id TEXT,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                problem_description TEXT NOT NULL,
+                error_symptoms TEXT NOT NULL DEFAULT '',
+                root_cause TEXT NOT NULL DEFAULT '',
+                bug_fingerprint_json TEXT NOT NULL DEFAULT '{}',
+                tech_stack_json TEXT NOT NULL DEFAULT '[]',
+                framework_versions_json TEXT NOT NULL DEFAULT '{}',
+                relevant_symbols_json TEXT NOT NULL DEFAULT '[]',
+                diagnostic_procedure TEXT NOT NULL DEFAULT '',
+                solution TEXT NOT NULL DEFAULT '',
+                alternative_solutions_json TEXT NOT NULL DEFAULT '[]',
+                failed_attempt_details TEXT NOT NULL DEFAULT '',
+                verification_method TEXT NOT NULL DEFAULT '',
+                verification_evidence_json TEXT NOT NULL DEFAULT '[]',
+                confidence_score REAL NOT NULL DEFAULT 0.40,
+                reusability_score REAL NOT NULL DEFAULT 0.40,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                content_sha256 TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                last_verified_at_ms INTEGER,
+                last_reused_at_ms INTEGER,
+                reuse_count INTEGER NOT NULL DEFAULT 0,
+                successful_reuse_count INTEGER NOT NULL DEFAULT 0,
+                failed_reuse_count INTEGER NOT NULL DEFAULT 0,
+                incompatible_envs_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'CANDIDATE',
+                superseded_by_experience_id TEXT,
+                is_deleted INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_exp_owner_status ON experience_memories(owner_id, is_deleted, status, category)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_exp_source_project ON experience_memories(owner_id, source_project_id, is_deleted)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_exp_sha256 ON experience_memories(content_sha256)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS experience_revisions (
+                revision_id TEXT PRIMARY KEY,
+                experience_id TEXT NOT NULL,
+                previous_experience_id TEXT,
+                revision_number INTEGER NOT NULL DEFAULT 1,
+                reason TEXT NOT NULL,
+                previous_solution_summary TEXT NOT NULL DEFAULT '',
+                new_solution_summary TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_exp_rev_exp ON experience_revisions(experience_id, created_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_reviews (
+                review_id TEXT PRIMARY KEY,
+                experience_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                source_project_id TEXT NOT NULL,
+                target_project_id TEXT NOT NULL,
+                target_task_id TEXT,
+                decision TEXT NOT NULL,
+                compatibility_score REAL NOT NULL DEFAULT 0.0,
+                rationale TEXT NOT NULL,
+                environment_differences_json TEXT NOT NULL DEFAULT '[]',
+                reviewer_id TEXT NOT NULL,
+                reviewed_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_krev_exp ON knowledge_reviews(experience_id, reviewed_at_ms DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_krev_target_proj ON knowledge_reviews(target_project_id, reviewed_at_ms DESC)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS experience_reuse_events (
+                reuse_event_id TEXT PRIMARY KEY,
+                experience_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                source_project_id TEXT NOT NULL,
+                target_project_id TEXT NOT NULL,
+                target_task_id TEXT,
+                requesting_agent_id TEXT NOT NULL,
+                succeeded INTEGER NOT NULL DEFAULT 1,
+                environment_summary TEXT NOT NULL DEFAULT '',
+                outcome_notes TEXT NOT NULL DEFAULT '',
+                timestamp_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_reuse_exp ON experience_reuse_events(experience_id, timestamp_ms DESC)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS learning_events (
+                event_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                project_id TEXT,
+                task_id TEXT,
+                experience_id TEXT,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                timestamp_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_learning_events_owner_ts ON learning_events(owner_id, timestamp_ms DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_learning_events_proj_ts ON learning_events(project_id, timestamp_ms DESC)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS project_knowledge_policies (
+                owner_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                learning_enabled INTEGER NOT NULL DEFAULT 1,
+                learning_mode TEXT NOT NULL DEFAULT 'HYBRID',
+                cross_project_approval_mode TEXT NOT NULL DEFAULT 'REVIEW',
+                allow_cross_project_export INTEGER NOT NULL DEFAULT 1,
+                allow_cross_project_import INTEGER NOT NULL DEFAULT 1,
+                max_experiences_retained INTEGER NOT NULL DEFAULT 500,
+                retention_days INTEGER NOT NULL DEFAULT 365,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (owner_id, project_id)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS adaptive_config_history (
+                history_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                preset TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                reason TEXT NOT NULL,
+                applied INTEGER NOT NULL DEFAULT 0,
+                rolled_back INTEGER NOT NULL DEFAULT 0,
+                timestamp_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_adaptive_cfg_owner ON adaptive_config_history(owner_id, project_id, timestamp_ms DESC)")
+    }
+
     companion object {
         const val DATABASE_NAME = "orqen_autonomous_tasks.db"
-        const val DATABASE_VERSION = 8
+        const val DATABASE_VERSION = 9
         private val instances = java.util.concurrent.ConcurrentHashMap<String, OrqenTaskDatabaseHelper>()
 
         /**
@@ -1404,6 +1595,336 @@ class SqliteOrqenTaskStore(
         return list
     }
 
+    // --- Developer Intelligence & Persistent Experience (v9) ---
+
+    override fun upsertDeveloperPreference(preference: DeveloperPreferenceEntity) {
+        val cv = ContentValues().apply {
+            put("preference_id", preference.preferenceId)
+            put("profile_id", preference.profileId)
+            put("owner_id", preference.ownerId)
+            put("schema_version", preference.schemaVersion)
+            put("category", preference.category.name)
+            put("pref_key", preference.key)
+            put("pref_value", SecretSanitizer.sanitize(preference.value))
+            put("confidence_score", preference.confidenceScore)
+            put("evidence_count", preference.evidenceCount)
+            put("source_type", preference.sourceType.name)
+            put("first_observed_at_ms", preference.firstObservedAtMs)
+            put("last_observed_at_ms", preference.lastObservedAtMs)
+            put("explicitly_confirmed", if (preference.explicitlyConfirmed) 1 else 0)
+            put("user_override", if (preference.userOverride) 1 else 0)
+            put("active", if (preference.active) 1 else 0)
+            if (preference.reviewAfterMs != null) put("review_after_ms", preference.reviewAfterMs) else putNull("review_after_ms")
+            if (preference.expiresAtMs != null) put("expires_at_ms", preference.expiresAtMs) else putNull("expires_at_ms")
+            put("conflicting_values_json", encodeStringList(preference.conflictingValuesObserved))
+            put("notes", SecretSanitizer.sanitize(preference.notes))
+        }
+        upsertSafe("developer_preferences", cv, "preference_id = ?", arrayOf(preference.preferenceId))
+    }
+
+    override fun getDeveloperPreference(preferenceId: String): DeveloperPreferenceEntity? {
+        return dbHelper.readableDatabase.query(
+            "developer_preferences", null, "preference_id = ?", arrayOf(preferenceId), null, null, null,
+        ).use { c -> if (c.moveToFirst()) c.toDeveloperPreferenceEntity() else null }
+    }
+
+    override fun listDeveloperPreferences(ownerId: String, includeInactive: Boolean): List<DeveloperPreferenceEntity> {
+        val list = mutableListOf<DeveloperPreferenceEntity>()
+        val sel = if (includeInactive) "owner_id = ?" else "owner_id = ? AND active = 1"
+        dbHelper.readableDatabase.query(
+            "developer_preferences", null, sel, arrayOf(ownerId), null, null, "last_observed_at_ms DESC",
+        ).use { c -> while (c.moveToNext()) list.add(c.toDeveloperPreferenceEntity()) }
+        return list
+    }
+
+    override fun deleteDeveloperPreference(preferenceId: String) {
+        dbHelper.writableDatabase.delete("developer_preferences", "preference_id = ?", arrayOf(preferenceId))
+    }
+
+    override fun deleteAllDeveloperPreferences(ownerId: String) {
+        dbHelper.writableDatabase.delete("developer_preferences", "owner_id = ?", arrayOf(ownerId))
+    }
+
+    override fun upsertExperienceMemory(experience: ExperienceMemoryEntity) {
+        val cv = ContentValues().apply {
+            put("experience_id", experience.experienceId)
+            put("owner_id", experience.ownerId)
+            put("source_project_id", experience.sourceProjectId)
+            put("source_task_id", experience.sourceTaskId)
+            put("source_execution_id", experience.sourceExecutionId)
+            put("category", experience.category.name)
+            put("title", SecretSanitizer.sanitize(experience.title))
+            put("problem_description", SecretSanitizer.sanitize(experience.problemDescription))
+            put("error_symptoms", SecretSanitizer.sanitize(experience.errorSymptoms))
+            put("root_cause", SecretSanitizer.sanitize(experience.rootCause))
+            put("bug_fingerprint_json", encodeBugFingerprint(experience.bugFingerprint))
+            put("tech_stack_json", encodeStringList(experience.techStack))
+            put("framework_versions_json", encodeStringMap(experience.frameworkVersions))
+            put("relevant_symbols_json", encodeStringList(experience.relevantSymbols))
+            put("diagnostic_procedure", SecretSanitizer.sanitize(experience.diagnosticProcedure))
+            put("solution", SecretSanitizer.sanitize(experience.solution))
+            put("alternative_solutions_json", encodeStringList(experience.alternativeSolutions.map(SecretSanitizer::sanitize)))
+            put("failed_attempt_details", SecretSanitizer.sanitize(experience.failedAttemptDetails))
+            put("verification_method", experience.verificationMethod)
+            put("verification_evidence_json", encodeVerificationEvidenceRefs(experience.verificationEvidenceRefs))
+            put("confidence_score", experience.confidenceScore)
+            put("reusability_score", experience.reusabilityScore)
+            put("tags_json", encodeStringList(experience.tags))
+            put("content_sha256", experience.contentSha256)
+            put("created_at_ms", experience.createdAtMs)
+            if (experience.lastVerifiedAtMs != null) put("last_verified_at_ms", experience.lastVerifiedAtMs) else putNull("last_verified_at_ms")
+            if (experience.lastReusedAtMs != null) put("last_reused_at_ms", experience.lastReusedAtMs) else putNull("last_reused_at_ms")
+            put("reuse_count", experience.reuseCount)
+            put("successful_reuse_count", experience.successfulReuseCount)
+            put("failed_reuse_count", experience.failedReuseCount)
+            put("incompatible_envs_json", encodeStringList(experience.incompatibleEnvironments))
+            put("status", experience.status.name)
+            put("superseded_by_experience_id", experience.supersededByExperienceId)
+            put("is_deleted", if (experience.isDeleted) 1 else 0)
+        }
+        upsertSafe("experience_memories", cv, "experience_id = ?", arrayOf(experience.experienceId))
+    }
+
+    override fun getExperienceMemory(experienceId: String): ExperienceMemoryEntity? {
+        return dbHelper.readableDatabase.query(
+            "experience_memories", null, "experience_id = ?", arrayOf(experienceId), null, null, null,
+        ).use { c -> if (c.moveToFirst()) c.toExperienceMemoryEntity() else null }
+    }
+
+    override fun listExperienceMemories(
+        ownerId: String,
+        includeDeleted: Boolean,
+        limit: Int,
+        offset: Int,
+    ): List<ExperienceMemoryEntity> {
+        val list = mutableListOf<ExperienceMemoryEntity>()
+        val sel = if (includeDeleted) "owner_id = ?" else "owner_id = ? AND is_deleted = 0"
+        val lim = "${offset.coerceAtLeast(0)},${limit.coerceAtLeast(0)}"
+        dbHelper.readableDatabase.query(
+            "experience_memories", null, sel, arrayOf(ownerId), null, null, "created_at_ms DESC", lim,
+        ).use { c -> while (c.moveToNext()) list.add(c.toExperienceMemoryEntity()) }
+        return list
+    }
+
+    override fun listExperienceMemoriesForProject(
+        ownerId: String,
+        projectId: String,
+        includeDeleted: Boolean,
+    ): List<ExperienceMemoryEntity> {
+        val list = mutableListOf<ExperienceMemoryEntity>()
+        val sel = if (includeDeleted) {
+            "owner_id = ? AND source_project_id = ?"
+        } else {
+            "owner_id = ? AND source_project_id = ? AND is_deleted = 0"
+        }
+        dbHelper.readableDatabase.query(
+            "experience_memories", null, sel, arrayOf(ownerId, projectId), null, null, "created_at_ms DESC",
+        ).use { c -> while (c.moveToNext()) list.add(c.toExperienceMemoryEntity()) }
+        return list
+    }
+
+    override fun deleteExperienceMemory(experienceId: String) {
+        runInTransaction {
+            val db = dbHelper.writableDatabase
+            db.delete("experience_revisions", "experience_id = ?", arrayOf(experienceId))
+            db.delete("knowledge_reviews", "experience_id = ?", arrayOf(experienceId))
+            db.delete("experience_reuse_events", "experience_id = ?", arrayOf(experienceId))
+            db.delete("experience_memories", "experience_id = ?", arrayOf(experienceId))
+        }
+    }
+
+    override fun deleteExperiencesForProject(ownerId: String, projectId: String) {
+        runInTransaction {
+            val existing = listExperienceMemoriesForProject(ownerId, projectId, includeDeleted = true)
+            existing.forEach { deleteExperienceMemory(it.experienceId) }
+        }
+    }
+
+    override fun deleteAllExperiencesForOwner(ownerId: String) {
+        runInTransaction {
+            val db = dbHelper.writableDatabase
+            val existing = listExperienceMemories(ownerId, includeDeleted = true, limit = 10_000, offset = 0)
+            existing.forEach { deleteExperienceMemory(it.experienceId) }
+            db.delete("learning_events", "owner_id = ?", arrayOf(ownerId))
+        }
+    }
+
+    override fun insertExperienceRevision(revision: ExperienceRevisionEntity) {
+        val cv = ContentValues().apply {
+            put("revision_id", revision.revisionId)
+            put("experience_id", revision.experienceId)
+            put("previous_experience_id", revision.previousExperienceId)
+            put("revision_number", revision.revisionNumber)
+            put("reason", SecretSanitizer.sanitize(revision.reason))
+            put("previous_solution_summary", SecretSanitizer.sanitize(revision.previousSolutionSummary))
+            put("new_solution_summary", SecretSanitizer.sanitize(revision.newSolutionSummary))
+            put("created_at_ms", revision.createdAtMs)
+        }
+        upsertSafe("experience_revisions", cv, "revision_id = ?", arrayOf(revision.revisionId))
+    }
+
+    override fun listExperienceRevisions(experienceId: String): List<ExperienceRevisionEntity> {
+        val list = mutableListOf<ExperienceRevisionEntity>()
+        dbHelper.readableDatabase.query(
+            "experience_revisions",
+            null,
+            "experience_id = ? OR previous_experience_id = ?",
+            arrayOf(experienceId, experienceId),
+            null,
+            null,
+            "created_at_ms ASC",
+        ).use { c -> while (c.moveToNext()) list.add(c.toExperienceRevisionEntity()) }
+        return list
+    }
+
+    override fun insertKnowledgeReview(review: KnowledgeReviewEntity) {
+        val cv = ContentValues().apply {
+            put("review_id", review.reviewId)
+            put("experience_id", review.experienceId)
+            put("owner_id", review.ownerId)
+            put("source_project_id", review.sourceProjectId)
+            put("target_project_id", review.targetProjectId)
+            put("target_task_id", review.targetTaskId)
+            put("decision", review.decision.name)
+            put("compatibility_score", review.compatibilityScore)
+            put("rationale", SecretSanitizer.sanitize(review.rationale))
+            put("environment_differences_json", encodeStringList(review.environmentDifferences))
+            put("reviewer_id", review.reviewerId)
+            put("reviewed_at_ms", review.reviewedAtMs)
+        }
+        upsertSafe("knowledge_reviews", cv, "review_id = ?", arrayOf(review.reviewId))
+    }
+
+    override fun listKnowledgeReviewsForExperience(experienceId: String): List<KnowledgeReviewEntity> {
+        val list = mutableListOf<KnowledgeReviewEntity>()
+        dbHelper.readableDatabase.query(
+            "knowledge_reviews", null, "experience_id = ?", arrayOf(experienceId), null, null, "reviewed_at_ms DESC",
+        ).use { c -> while (c.moveToNext()) list.add(c.toKnowledgeReviewEntity()) }
+        return list
+    }
+
+    override fun listKnowledgeReviewsForProject(targetProjectId: String, limit: Int): List<KnowledgeReviewEntity> {
+        val list = mutableListOf<KnowledgeReviewEntity>()
+        dbHelper.readableDatabase.query(
+            "knowledge_reviews", null, "target_project_id = ?", arrayOf(targetProjectId), null, null, "reviewed_at_ms DESC", limit.coerceAtLeast(0).toString(),
+        ).use { c -> while (c.moveToNext()) list.add(c.toKnowledgeReviewEntity()) }
+        return list
+    }
+
+    override fun insertExperienceReuseEvent(event: ExperienceReuseEventEntity) {
+        val cv = ContentValues().apply {
+            put("reuse_event_id", event.reuseEventId)
+            put("experience_id", event.experienceId)
+            put("owner_id", event.ownerId)
+            put("source_project_id", event.sourceProjectId)
+            put("target_project_id", event.targetProjectId)
+            put("target_task_id", event.targetTaskId)
+            put("requesting_agent_id", event.requestingAgentId)
+            put("succeeded", if (event.succeeded) 1 else 0)
+            put("environment_summary", SecretSanitizer.sanitize(event.environmentSummary))
+            put("outcome_notes", SecretSanitizer.sanitize(event.outcomeNotes))
+            put("timestamp_ms", event.timestampMs)
+        }
+        upsertSafe("experience_reuse_events", cv, "reuse_event_id = ?", arrayOf(event.reuseEventId))
+    }
+
+    override fun listExperienceReuseEvents(experienceId: String, limit: Int): List<ExperienceReuseEventEntity> {
+        val list = mutableListOf<ExperienceReuseEventEntity>()
+        dbHelper.readableDatabase.query(
+            "experience_reuse_events", null, "experience_id = ?", arrayOf(experienceId), null, null, "timestamp_ms DESC", limit.coerceAtLeast(0).toString(),
+        ).use { c -> while (c.moveToNext()) list.add(c.toExperienceReuseEventEntity()) }
+        return list
+    }
+
+    override fun insertLearningEvent(event: LearningEventEntity) {
+        val cv = ContentValues().apply {
+            put("event_id", event.eventId)
+            put("owner_id", event.ownerId)
+            put("project_id", event.projectId)
+            put("task_id", event.taskId)
+            put("experience_id", event.experienceId)
+            put("event_type", event.eventType.name)
+            put("summary", SecretSanitizer.sanitize(event.summary))
+            put("details", SecretSanitizer.sanitize(event.details))
+            put("timestamp_ms", event.timestampMs)
+        }
+        upsertSafe("learning_events", cv, "event_id = ?", arrayOf(event.eventId))
+    }
+
+    override fun listLearningEvents(ownerId: String, projectId: String?, limit: Int): List<LearningEventEntity> {
+        val list = mutableListOf<LearningEventEntity>()
+        val sel = if (projectId == null) "owner_id = ?" else "owner_id = ? AND project_id = ?"
+        val args = if (projectId == null) arrayOf(ownerId) else arrayOf(ownerId, projectId)
+        dbHelper.readableDatabase.query(
+            "learning_events", null, sel, args, null, null, "timestamp_ms DESC", limit.coerceAtLeast(0).toString(),
+        ).use { c -> while (c.moveToNext()) list.add(c.toLearningEventEntity()) }
+        return list
+    }
+
+    override fun upsertProjectKnowledgePolicy(policy: ProjectKnowledgePolicyEntity) {
+        val cv = ContentValues().apply {
+            put("owner_id", policy.ownerId)
+            put("project_id", policy.projectId)
+            put("learning_enabled", if (policy.learningEnabled) 1 else 0)
+            put("learning_mode", policy.learningMode.name)
+            put("cross_project_approval_mode", policy.crossProjectApprovalMode.name)
+            put("allow_cross_project_export", if (policy.allowCrossProjectExport) 1 else 0)
+            put("allow_cross_project_import", if (policy.allowCrossProjectImport) 1 else 0)
+            put("max_experiences_retained", policy.maxExperiencesRetained)
+            put("retention_days", policy.retentionDays)
+            put("updated_at_ms", policy.updatedAtMs)
+        }
+        upsertSafe("project_knowledge_policies", cv, "owner_id = ? AND project_id = ?", arrayOf(policy.ownerId, policy.projectId))
+    }
+
+    override fun getProjectKnowledgePolicy(ownerId: String, projectId: String): ProjectKnowledgePolicyEntity? {
+        return dbHelper.readableDatabase.query(
+            "project_knowledge_policies", null, "owner_id = ? AND project_id = ?", arrayOf(ownerId, projectId), null, null, null,
+        ).use { c -> if (c.moveToFirst()) c.toProjectKnowledgePolicyEntity() else null }
+    }
+
+    override fun listProjectKnowledgePolicies(ownerId: String): List<ProjectKnowledgePolicyEntity> {
+        val list = mutableListOf<ProjectKnowledgePolicyEntity>()
+        dbHelper.readableDatabase.query(
+            "project_knowledge_policies", null, "owner_id = ?", arrayOf(ownerId), null, null, "updated_at_ms DESC",
+        ).use { c -> while (c.moveToNext()) list.add(c.toProjectKnowledgePolicyEntity()) }
+        return list
+    }
+
+    override fun insertAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {
+        val cv = ContentValues().apply {
+            put("history_id", entry.historyId)
+            put("owner_id", entry.ownerId)
+            put("project_id", entry.projectId)
+            put("preset", entry.preset.name)
+            put("mode", entry.mode.name)
+            put("config_snapshot_json", entry.configSnapshotJson)
+            put("reason", SecretSanitizer.sanitize(entry.reason))
+            put("applied", if (entry.applied) 1 else 0)
+            put("rolled_back", if (entry.rolledBack) 1 else 0)
+            put("timestamp_ms", entry.timestampMs)
+        }
+        upsertSafe("adaptive_config_history", cv, "history_id = ?", arrayOf(entry.historyId))
+    }
+
+    override fun listAdaptiveConfigHistory(
+        ownerId: String,
+        projectId: String?,
+        limit: Int,
+    ): List<AdaptiveConfigurationHistoryEntity> {
+        val list = mutableListOf<AdaptiveConfigurationHistoryEntity>()
+        val sel = if (projectId == null) "owner_id = ?" else "owner_id = ? AND project_id = ?"
+        val args = if (projectId == null) arrayOf(ownerId) else arrayOf(ownerId, projectId)
+        dbHelper.readableDatabase.query(
+            "adaptive_config_history", null, sel, args, null, null, "timestamp_ms DESC", limit.coerceAtLeast(0).toString(),
+        ).use { c -> while (c.moveToNext()) list.add(c.toAdaptiveConfigHistoryEntity()) }
+        return list
+    }
+
+    override fun updateAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {
+        insertAdaptiveConfigHistory(entry)
+    }
+
     // --- Cursor & JSON helpers ---
 
     private fun Cursor.toProjectEntity() = ProjectEntity(
@@ -1601,6 +2122,244 @@ class SqliteOrqenTaskStore(
         revision = getLongOrNull("revision") ?: 0L,
         updatedAtMs = getLong(getColumnIndexOrThrow("updated_at_ms")),
     )
+
+    private fun Cursor.toDeveloperPreferenceEntity() = DeveloperPreferenceEntity(
+        preferenceId = getString(getColumnIndexOrThrow("preference_id")),
+        profileId = getString(getColumnIndexOrThrow("profile_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        schemaVersion = getIntOrNull("schema_version") ?: 1,
+        category = runCatching { PreferenceCategory.valueOf(getString(getColumnIndexOrThrow("category"))) }
+            .getOrDefault(PreferenceCategory.DEVELOPMENT_STYLE),
+        key = getString(getColumnIndexOrThrow("pref_key")),
+        value = getString(getColumnIndexOrThrow("pref_value")),
+        confidenceScore = getDouble(getColumnIndexOrThrow("confidence_score")),
+        evidenceCount = getInt(getColumnIndexOrThrow("evidence_count")),
+        sourceType = runCatching { PreferenceSourceType.valueOf(getString(getColumnIndexOrThrow("source_type"))) }
+            .getOrDefault(PreferenceSourceType.REPEATED_OBSERVATION),
+        firstObservedAtMs = getLong(getColumnIndexOrThrow("first_observed_at_ms")),
+        lastObservedAtMs = getLong(getColumnIndexOrThrow("last_observed_at_ms")),
+        explicitlyConfirmed = getInt(getColumnIndexOrThrow("explicitly_confirmed")) == 1,
+        userOverride = getInt(getColumnIndexOrThrow("user_override")) == 1,
+        active = getInt(getColumnIndexOrThrow("active")) == 1,
+        reviewAfterMs = getLongOrNull("review_after_ms"),
+        expiresAtMs = getLongOrNull("expires_at_ms"),
+        conflictingValuesObserved = decodeStringList(getStringOrNull("conflicting_values_json")),
+        notes = getStringOrNull("notes") ?: "",
+    )
+
+    private fun Cursor.toExperienceMemoryEntity() = ExperienceMemoryEntity(
+        experienceId = getString(getColumnIndexOrThrow("experience_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        sourceProjectId = getString(getColumnIndexOrThrow("source_project_id")),
+        sourceTaskId = getStringOrNull("source_task_id"),
+        sourceExecutionId = getStringOrNull("source_execution_id"),
+        category = runCatching { ExperienceCategory.valueOf(getString(getColumnIndexOrThrow("category"))) }
+            .getOrDefault(ExperienceCategory.SOLUTION),
+        title = getString(getColumnIndexOrThrow("title")),
+        problemDescription = getString(getColumnIndexOrThrow("problem_description")),
+        errorSymptoms = getStringOrNull("error_symptoms") ?: "",
+        rootCause = getStringOrNull("root_cause") ?: "",
+        bugFingerprint = decodeBugFingerprint(getStringOrNull("bug_fingerprint_json")),
+        techStack = decodeStringList(getStringOrNull("tech_stack_json")),
+        frameworkVersions = decodeStringMap(getStringOrNull("framework_versions_json")),
+        relevantSymbols = decodeStringList(getStringOrNull("relevant_symbols_json")),
+        diagnosticProcedure = getStringOrNull("diagnostic_procedure") ?: "",
+        solution = getStringOrNull("solution") ?: "",
+        alternativeSolutions = decodeStringList(getStringOrNull("alternative_solutions_json")),
+        failedAttemptDetails = getStringOrNull("failed_attempt_details") ?: "",
+        verificationMethod = getStringOrNull("verification_method") ?: "",
+        verificationEvidenceRefs = decodeVerificationEvidenceRefs(getStringOrNull("verification_evidence_json")),
+        confidenceScore = getDouble(getColumnIndexOrThrow("confidence_score")),
+        reusabilityScore = getDouble(getColumnIndexOrThrow("reusability_score")),
+        tags = decodeStringList(getStringOrNull("tags_json")),
+        contentSha256 = getStringOrNull("content_sha256") ?: "",
+        createdAtMs = getLong(getColumnIndexOrThrow("created_at_ms")),
+        lastVerifiedAtMs = getLongOrNull("last_verified_at_ms"),
+        lastReusedAtMs = getLongOrNull("last_reused_at_ms"),
+        reuseCount = getIntOrNull("reuse_count") ?: 0,
+        successfulReuseCount = getIntOrNull("successful_reuse_count") ?: 0,
+        failedReuseCount = getIntOrNull("failed_reuse_count") ?: 0,
+        incompatibleEnvironments = decodeStringList(getStringOrNull("incompatible_envs_json")),
+        status = runCatching { KnowledgeStatus.valueOf(getString(getColumnIndexOrThrow("status"))) }
+            .getOrDefault(KnowledgeStatus.CANDIDATE),
+        supersededByExperienceId = getStringOrNull("superseded_by_experience_id"),
+        isDeleted = getIntOrNull("is_deleted") == 1,
+    )
+
+    private fun Cursor.toExperienceRevisionEntity() = ExperienceRevisionEntity(
+        revisionId = getString(getColumnIndexOrThrow("revision_id")),
+        experienceId = getString(getColumnIndexOrThrow("experience_id")),
+        previousExperienceId = getStringOrNull("previous_experience_id"),
+        revisionNumber = getIntOrNull("revision_number") ?: 1,
+        reason = getString(getColumnIndexOrThrow("reason")),
+        previousSolutionSummary = getStringOrNull("previous_solution_summary") ?: "",
+        newSolutionSummary = getStringOrNull("new_solution_summary") ?: "",
+        createdAtMs = getLong(getColumnIndexOrThrow("created_at_ms")),
+    )
+
+    private fun Cursor.toKnowledgeReviewEntity() = KnowledgeReviewEntity(
+        reviewId = getString(getColumnIndexOrThrow("review_id")),
+        experienceId = getString(getColumnIndexOrThrow("experience_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        sourceProjectId = getString(getColumnIndexOrThrow("source_project_id")),
+        targetProjectId = getString(getColumnIndexOrThrow("target_project_id")),
+        targetTaskId = getStringOrNull("target_task_id"),
+        decision = runCatching { CrossProjectReviewDecision.valueOf(getString(getColumnIndexOrThrow("decision"))) }
+            .getOrDefault(CrossProjectReviewDecision.REQUIRES_HUMAN_REVIEW),
+        compatibilityScore = getDouble(getColumnIndexOrThrow("compatibility_score")),
+        rationale = getString(getColumnIndexOrThrow("rationale")),
+        environmentDifferences = decodeStringList(getStringOrNull("environment_differences_json")),
+        reviewerId = getString(getColumnIndexOrThrow("reviewer_id")),
+        reviewedAtMs = getLong(getColumnIndexOrThrow("reviewed_at_ms")),
+    )
+
+    private fun Cursor.toExperienceReuseEventEntity() = ExperienceReuseEventEntity(
+        reuseEventId = getString(getColumnIndexOrThrow("reuse_event_id")),
+        experienceId = getString(getColumnIndexOrThrow("experience_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        sourceProjectId = getString(getColumnIndexOrThrow("source_project_id")),
+        targetProjectId = getString(getColumnIndexOrThrow("target_project_id")),
+        targetTaskId = getStringOrNull("target_task_id"),
+        requestingAgentId = getString(getColumnIndexOrThrow("requesting_agent_id")),
+        succeeded = getInt(getColumnIndexOrThrow("succeeded")) == 1,
+        environmentSummary = getStringOrNull("environment_summary") ?: "",
+        outcomeNotes = getStringOrNull("outcome_notes") ?: "",
+        timestampMs = getLong(getColumnIndexOrThrow("timestamp_ms")),
+    )
+
+    private fun Cursor.toLearningEventEntity() = LearningEventEntity(
+        eventId = getString(getColumnIndexOrThrow("event_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        projectId = getStringOrNull("project_id"),
+        taskId = getStringOrNull("task_id"),
+        experienceId = getStringOrNull("experience_id"),
+        eventType = runCatching { LearningEventType.valueOf(getString(getColumnIndexOrThrow("event_type"))) }
+            .getOrDefault(LearningEventType.KNOWLEDGE_DISCOVERED),
+        summary = getString(getColumnIndexOrThrow("summary")),
+        details = getStringOrNull("details") ?: "",
+        timestampMs = getLong(getColumnIndexOrThrow("timestamp_ms")),
+    )
+
+    private fun Cursor.toProjectKnowledgePolicyEntity() = ProjectKnowledgePolicyEntity(
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        projectId = getString(getColumnIndexOrThrow("project_id")),
+        learningEnabled = getInt(getColumnIndexOrThrow("learning_enabled")) == 1,
+        learningMode = runCatching { LearningMode.valueOf(getString(getColumnIndexOrThrow("learning_mode"))) }
+            .getOrDefault(LearningMode.HYBRID),
+        crossProjectApprovalMode = runCatching {
+            CrossProjectApprovalMode.valueOf(getString(getColumnIndexOrThrow("cross_project_approval_mode")))
+        }.getOrDefault(CrossProjectApprovalMode.REVIEW),
+        allowCrossProjectExport = getInt(getColumnIndexOrThrow("allow_cross_project_export")) == 1,
+        allowCrossProjectImport = getInt(getColumnIndexOrThrow("allow_cross_project_import")) == 1,
+        maxExperiencesRetained = getIntOrNull("max_experiences_retained") ?: 500,
+        retentionDays = getIntOrNull("retention_days") ?: 365,
+        updatedAtMs = getLong(getColumnIndexOrThrow("updated_at_ms")),
+    )
+
+    private fun Cursor.toAdaptiveConfigHistoryEntity() = AdaptiveConfigurationHistoryEntity(
+        historyId = getString(getColumnIndexOrThrow("history_id")),
+        ownerId = getString(getColumnIndexOrThrow("owner_id")),
+        projectId = getString(getColumnIndexOrThrow("project_id")),
+        preset = runCatching { AdaptiveTaskPreset.valueOf(getString(getColumnIndexOrThrow("preset"))) }
+            .getOrDefault(AdaptiveTaskPreset.GENERAL_TASKS),
+        mode = runCatching { AdaptiveConfigMode.valueOf(getString(getColumnIndexOrThrow("mode"))) }
+            .getOrDefault(AdaptiveConfigMode.AUTO),
+        configSnapshotJson = getStringOrNull("config_snapshot_json") ?: "{}",
+        reason = getString(getColumnIndexOrThrow("reason")),
+        applied = getInt(getColumnIndexOrThrow("applied")) == 1,
+        rolledBack = getInt(getColumnIndexOrThrow("rolled_back")) == 1,
+        timestampMs = getLong(getColumnIndexOrThrow("timestamp_ms")),
+    )
+
+    private fun encodeBugFingerprint(fp: BugFingerprint): String {
+        val env = JSONObject()
+            .put("language", fp.environment.language)
+            .put("framework", fp.environment.framework)
+            .put("frameworkVersion", fp.environment.frameworkVersion)
+            .put("dependencyVersions", JSONObject(fp.environment.dependencyVersions))
+            .put("runtimeEnvironment", fp.environment.runtimeEnvironment)
+            .put("operatingSystem", fp.environment.operatingSystem)
+            .put("buildTool", fp.environment.buildTool)
+            .put("apiOrProtocol", fp.environment.apiOrProtocol)
+            .put("affectedComponent", fp.environment.affectedComponent)
+        return JSONObject()
+            .put("exceptionType", fp.exceptionType)
+            .put("errorCode", fp.errorCode)
+            .put("normalizedErrorMessage", fp.normalizedErrorMessage)
+            .put("stackTraceSignature", fp.stackTraceSignature)
+            .put("failingOperation", fp.failingOperation)
+            .put("fingerprintSha256", fp.fingerprintSha256)
+            .put("environment", env)
+            .toString()
+    }
+
+    private fun decodeBugFingerprint(json: String?): BugFingerprint {
+        if (json.isNullOrBlank()) return BugFingerprint()
+        return runCatching {
+            val o = JSONObject(json)
+            val envObj = o.optJSONObject("environment")
+            val env = if (envObj != null) {
+                EnvironmentFingerprint(
+                    language = envObj.optString("language"),
+                    framework = envObj.optString("framework"),
+                    frameworkVersion = envObj.optString("frameworkVersion"),
+                    dependencyVersions = decodeStringMap(envObj.optJSONObject("dependencyVersions")?.toString()),
+                    runtimeEnvironment = envObj.optString("runtimeEnvironment"),
+                    operatingSystem = envObj.optString("operatingSystem"),
+                    buildTool = envObj.optString("buildTool"),
+                    apiOrProtocol = envObj.optString("apiOrProtocol"),
+                    affectedComponent = envObj.optString("affectedComponent"),
+                )
+            } else EnvironmentFingerprint()
+            BugFingerprint(
+                exceptionType = o.optString("exceptionType"),
+                errorCode = o.optString("errorCode"),
+                normalizedErrorMessage = o.optString("normalizedErrorMessage"),
+                stackTraceSignature = o.optString("stackTraceSignature"),
+                failingOperation = o.optString("failingOperation"),
+                environment = env,
+                fingerprintSha256 = o.optString("fingerprintSha256"),
+            )
+        }.getOrDefault(BugFingerprint())
+    }
+
+    private fun encodeVerificationEvidenceRefs(refs: List<VerificationEvidenceRef>): String {
+        val arr = JSONArray()
+        refs.forEach { r ->
+            arr.put(
+                JSONObject()
+                    .put("evidenceId", r.evidenceId)
+                    .put("evidenceType", r.evidenceType)
+                    .put("passed", r.passed)
+                    .put("summary", SecretSanitizer.sanitize(r.summary))
+                    .put("exitCode", r.exitCode ?: JSONObject.NULL)
+                    .put("timestampMs", r.timestampMs),
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeVerificationEvidenceRefs(json: String?): List<VerificationEvidenceRef> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        VerificationEvidenceRef(
+                            evidenceId = o.optString("evidenceId"),
+                            evidenceType = o.optString("evidenceType"),
+                            passed = o.optBoolean("passed", false),
+                            summary = o.optString("summary"),
+                            exitCode = if (o.isNull("exitCode")) null else o.optInt("exitCode"),
+                            timestampMs = o.optLong("timestampMs", 0L),
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
 
     private fun Cursor.getStringOrNull(col: String): String? {
         val idx = getColumnIndex(col)

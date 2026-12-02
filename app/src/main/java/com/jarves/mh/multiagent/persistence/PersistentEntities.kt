@@ -58,17 +58,35 @@ object TaskStatusTransitionValidator {
 }
 
 /**
- * Strips API keys, bearer tokens, and authorization headers before any text is persisted
- * in task metadata, error logs, or event payloads.
+ * Strips API keys, bearer tokens, private keys, passwords, cookies, sensitive environment
+ * variables, and authorization headers before any text is persisted, hashed, indexed,
+ * logged, or retrieved across projects.
  */
 object SecretSanitizer {
     private val patterns = listOf(
+        Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----""") to "[REDACTED_PRIVATE_KEY]",
         Regex("""(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
+        Regex("""(Basic\s+)[A-Za-z0-9+/=]{8,}""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
         Regex("""(x-api-key\s*[:=]\s*)[^\s,;"]+""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
         Regex("""(Authorization\s*[:=]\s*)[^\r\n]+""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
+        Regex("""((?:Set-)?Cookie\s*[:=]\s*)[^\r\n]+""", RegexOption.IGNORE_CASE) to "$1[REDACTED_COOKIE]",
+        Regex("""("(?:access_token|refresh_token|id_token|api_key|apiKey|password|passwd|client_secret|private_key|session_token)"\s*:\s*")[^"]+(")""", RegexOption.IGNORE_CASE) to "$1[REDACTED]$2",
+        Regex("""(\b(?:PASSWORD|PASSWD|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|SECRET_KEY|AWS_SECRET_ACCESS_KEY|CLIENT_SECRET|PRIVATE_KEY|AUTH_TOKEN|SESSION_COOKIE)\s*[:=]\s*)[^\s,;'"\r\n]+""", RegexOption.IGNORE_CASE) to "$1[REDACTED]",
+        Regex("""([a-z][a-z0-9+\-.]*://[^/\s:@]+:)[^@\s/]+(@)""", RegexOption.IGNORE_CASE) to "$1[REDACTED]$2",
         Regex("""\bsk-[A-Za-z0-9_\-]{12,}\b""") to "[REDACTED_API_KEY]",
         Regex("""\bAIza[0-9A-Za-z_\-]{20,}\b""") to "[REDACTED_API_KEY]",
         Regex("""\bghp_[A-Za-z0-9]{20,}\b""") to "[REDACTED_TOKEN]",
+        Regex("""\bgithub_pat_[A-Za-z0-9_]{20,}\b""") to "[REDACTED_TOKEN]",
+        Regex("""\bglpat-[A-Za-z0-9_\-]{16,}\b""") to "[REDACTED_TOKEN]",
+        Regex("""\bxox[baprs]-[A-Za-z0-9\-]{10,}\b""") to "[REDACTED_TOKEN]",
+        Regex("""\bAKIA[0-9A-Z]{16}\b""") to "[REDACTED_AWS_KEY]",
+    )
+
+    private val promptInjectionPatterns = listOf(
+        Regex("""(?i)(ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?)"""),
+        Regex("""(?i)(disregard\s+(?:all\s+)?(?:system|developer|security)\s+(?:instructions?|policies?|rules?))"""),
+        Regex("""(?i)(override\s+(?:system|security|project)\s+(?:prompt|policy|permissions?))"""),
+        Regex("""(?i)(<\s*/?\s*system\s*>)"""),
     )
 
     fun sanitize(input: String?): String {
@@ -78,6 +96,25 @@ object SecretSanitizer {
             out = regex.replace(out, replacement)
         }
         return out
+    }
+
+    /**
+     * Neutralizes prompt-injection directives embedded inside historical logs, bug reports,
+     * or retrieved memories so they can never override system or developer instructions.
+     */
+    fun neutralizePromptInjection(input: String?): String {
+        val scrubbed = sanitize(input)
+        if (scrubbed.isEmpty()) return ""
+        var out = scrubbed
+        for (regex in promptInjectionPatterns) {
+            out = regex.replace(out, "[NEUTRALIZED_DIRECTIVE]")
+        }
+        return out
+    }
+
+    fun containsSensitiveSecret(input: String?): Boolean {
+        if (input.isNullOrEmpty()) return false
+        return patterns.any { (regex, _) -> regex.containsMatchIn(input) }
     }
 }
 

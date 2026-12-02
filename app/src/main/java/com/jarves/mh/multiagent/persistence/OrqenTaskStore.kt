@@ -1,5 +1,7 @@
 package com.jarves.mh.multiagent.persistence
 
+import com.jarves.mh.multiagent.intelligence.*
+
 /**
  * Durable storage abstraction for ORQEN's autonomous multi-agent platform.
  *
@@ -94,6 +96,51 @@ interface OrqenTaskStore {
     fun deleteChatDraft(draftKey: String) {}
     fun listAllChatDrafts(): List<PersistentChatDraftEntity> = emptyList()
 
+    // Developer Intelligence & Persistent Experience (v9)
+    fun upsertDeveloperPreference(preference: DeveloperPreferenceEntity) {}
+    fun getDeveloperPreference(preferenceId: String): DeveloperPreferenceEntity? = null
+    fun listDeveloperPreferences(ownerId: String, includeInactive: Boolean = false): List<DeveloperPreferenceEntity> = emptyList()
+    fun deleteDeveloperPreference(preferenceId: String) {}
+    fun deleteAllDeveloperPreferences(ownerId: String) {}
+
+    fun upsertExperienceMemory(experience: ExperienceMemoryEntity) {}
+    fun getExperienceMemory(experienceId: String): ExperienceMemoryEntity? = null
+    fun listExperienceMemories(
+        ownerId: String,
+        includeDeleted: Boolean = false,
+        limit: Int = 500,
+        offset: Int = 0,
+    ): List<ExperienceMemoryEntity> = emptyList()
+    fun listExperienceMemoriesForProject(
+        ownerId: String,
+        projectId: String,
+        includeDeleted: Boolean = false,
+    ): List<ExperienceMemoryEntity> = emptyList()
+    fun deleteExperienceMemory(experienceId: String) {}
+    fun deleteExperiencesForProject(ownerId: String, projectId: String) {}
+    fun deleteAllExperiencesForOwner(ownerId: String) {}
+
+    fun insertExperienceRevision(revision: ExperienceRevisionEntity) {}
+    fun listExperienceRevisions(experienceId: String): List<ExperienceRevisionEntity> = emptyList()
+
+    fun insertKnowledgeReview(review: KnowledgeReviewEntity) {}
+    fun listKnowledgeReviewsForExperience(experienceId: String): List<KnowledgeReviewEntity> = emptyList()
+    fun listKnowledgeReviewsForProject(targetProjectId: String, limit: Int = 200): List<KnowledgeReviewEntity> = emptyList()
+
+    fun insertExperienceReuseEvent(event: ExperienceReuseEventEntity) {}
+    fun listExperienceReuseEvents(experienceId: String, limit: Int = 100): List<ExperienceReuseEventEntity> = emptyList()
+
+    fun insertLearningEvent(event: LearningEventEntity) {}
+    fun listLearningEvents(ownerId: String, projectId: String? = null, limit: Int = 200): List<LearningEventEntity> = emptyList()
+
+    fun upsertProjectKnowledgePolicy(policy: ProjectKnowledgePolicyEntity) {}
+    fun getProjectKnowledgePolicy(ownerId: String, projectId: String): ProjectKnowledgePolicyEntity? = null
+    fun listProjectKnowledgePolicies(ownerId: String): List<ProjectKnowledgePolicyEntity> = emptyList()
+
+    fun insertAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {}
+    fun listAdaptiveConfigHistory(ownerId: String, projectId: String? = null, limit: Int = 100): List<AdaptiveConfigurationHistoryEntity> = emptyList()
+    fun updateAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {}
+
     /**
      * Transaction-safe step completion + task progress update + optional checkpoint + event.
      */
@@ -142,6 +189,14 @@ class InMemoryOrqenTaskStore(
     private val agentSessions = LinkedHashMap<String, AgentSessionEntity>()
     private val verificationEvidence = mutableListOf<VerificationEvidenceEntity>()
     private val chatDrafts = LinkedHashMap<String, PersistentChatDraftEntity>()
+    private val developerPreferences = LinkedHashMap<String, DeveloperPreferenceEntity>()
+    private val experienceMemories = LinkedHashMap<String, ExperienceMemoryEntity>()
+    private val experienceRevisions = mutableListOf<ExperienceRevisionEntity>()
+    private val knowledgeReviews = mutableListOf<KnowledgeReviewEntity>()
+    private val reuseEvents = mutableListOf<ExperienceReuseEventEntity>()
+    private val learningEvents = mutableListOf<LearningEventEntity>()
+    private val knowledgePolicies = LinkedHashMap<String, ProjectKnowledgePolicyEntity>()
+    private val adaptiveConfigHistory = mutableListOf<AdaptiveConfigurationHistoryEntity>()
 
     fun migrateToLatest(): Int = synchronized(lock) {
         if (_schemaVersion < 2) {
@@ -173,6 +228,11 @@ class InMemoryOrqenTaskStore(
             // v4 -> v8 adds owner_approvals, preferred_tools_json, MCP tables, agent_sessions,
             // verification_evidence, chat_drafts, project metadata, and plan version tracking
             _schemaVersion = 8
+        }
+        if (_schemaVersion < 9) {
+            // v8 -> v9 adds Developer Intelligence & Persistent Experience tables non-destructively
+            // while preserving all existing projects, tasks, conversations, and MEMORY_INDEX records.
+            _schemaVersion = 9
         }
         _schemaVersion
     }
@@ -502,7 +562,204 @@ class InMemoryOrqenTaskStore(
         chatDrafts.values.sortedByDescending { it.updatedAtMs }
     }
 
+    // --- Developer Intelligence & Persistent Experience (v9) ---
+
+    override fun upsertDeveloperPreference(preference: DeveloperPreferenceEntity) = synchronized(lock) {
+        developerPreferences[preference.preferenceId] = preference.copy(
+            value = SecretSanitizer.sanitize(preference.value),
+            notes = SecretSanitizer.sanitize(preference.notes),
+        )
+    }
+
+    override fun getDeveloperPreference(preferenceId: String): DeveloperPreferenceEntity? = synchronized(lock) {
+        developerPreferences[preferenceId]
+    }
+
+    override fun listDeveloperPreferences(ownerId: String, includeInactive: Boolean): List<DeveloperPreferenceEntity> =
+        synchronized(lock) {
+            developerPreferences.values
+                .filter { it.ownerId == ownerId && (includeInactive || it.active) }
+                .sortedByDescending { it.lastObservedAtMs }
+        }
+
+    override fun deleteDeveloperPreference(preferenceId: String) {
+        synchronized(lock) { developerPreferences.remove(preferenceId) }
+    }
+
+    override fun deleteAllDeveloperPreferences(ownerId: String) {
+        synchronized(lock) {
+            val keys = developerPreferences.values.filter { it.ownerId == ownerId }.map { it.preferenceId }
+            keys.forEach { developerPreferences.remove(it) }
+        }
+    }
+
+    override fun upsertExperienceMemory(experience: ExperienceMemoryEntity) = synchronized(lock) {
+        experienceMemories[experience.experienceId] = experience.copy(
+            title = SecretSanitizer.sanitize(experience.title),
+            problemDescription = SecretSanitizer.sanitize(experience.problemDescription),
+            errorSymptoms = SecretSanitizer.sanitize(experience.errorSymptoms),
+            rootCause = SecretSanitizer.sanitize(experience.rootCause),
+            diagnosticProcedure = SecretSanitizer.sanitize(experience.diagnosticProcedure),
+            solution = SecretSanitizer.sanitize(experience.solution),
+            failedAttemptDetails = SecretSanitizer.sanitize(experience.failedAttemptDetails),
+        )
+    }
+
+    override fun getExperienceMemory(experienceId: String): ExperienceMemoryEntity? = synchronized(lock) {
+        experienceMemories[experienceId]
+    }
+
+    override fun listExperienceMemories(
+        ownerId: String,
+        includeDeleted: Boolean,
+        limit: Int,
+        offset: Int,
+    ): List<ExperienceMemoryEntity> = synchronized(lock) {
+        experienceMemories.values
+            .filter { it.ownerId == ownerId && (includeDeleted || !it.isDeleted) }
+            .sortedByDescending { it.createdAtMs }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override fun listExperienceMemoriesForProject(
+        ownerId: String,
+        projectId: String,
+        includeDeleted: Boolean,
+    ): List<ExperienceMemoryEntity> = synchronized(lock) {
+        experienceMemories.values
+            .filter { it.ownerId == ownerId && it.sourceProjectId == projectId && (includeDeleted || !it.isDeleted) }
+            .sortedByDescending { it.createdAtMs }
+    }
+
+    override fun deleteExperienceMemory(experienceId: String) {
+        synchronized(lock) {
+            experienceMemories.remove(experienceId)
+            experienceRevisions.removeAll { it.experienceId == experienceId }
+            knowledgeReviews.removeAll { it.experienceId == experienceId }
+            reuseEvents.removeAll { it.experienceId == experienceId }
+        }
+    }
+
+    override fun deleteExperiencesForProject(ownerId: String, projectId: String) {
+        synchronized(lock) {
+            val ids = experienceMemories.values
+                .filter { it.ownerId == ownerId && it.sourceProjectId == projectId }
+                .map { it.experienceId }
+                .toSet()
+            ids.forEach { experienceMemories.remove(it) }
+            experienceRevisions.removeAll { it.experienceId in ids }
+            knowledgeReviews.removeAll { it.experienceId in ids }
+            reuseEvents.removeAll { it.experienceId in ids }
+        }
+    }
+
+    override fun deleteAllExperiencesForOwner(ownerId: String) {
+        synchronized(lock) {
+            val ids = experienceMemories.values
+                .filter { it.ownerId == ownerId }
+                .map { it.experienceId }
+                .toSet()
+            ids.forEach { experienceMemories.remove(it) }
+            experienceRevisions.removeAll { it.experienceId in ids }
+            knowledgeReviews.removeAll { it.experienceId in ids }
+            reuseEvents.removeAll { it.experienceId in ids }
+            learningEvents.removeAll { it.ownerId == ownerId }
+        }
+    }
+
+    override fun insertExperienceRevision(revision: ExperienceRevisionEntity) {
+        synchronized(lock) { experienceRevisions.add(revision) }
+    }
+
+    override fun listExperienceRevisions(experienceId: String): List<ExperienceRevisionEntity> = synchronized(lock) {
+        experienceRevisions.filter { it.experienceId == experienceId || it.previousExperienceId == experienceId }
+            .sortedBy { it.createdAtMs }
+    }
+
+    override fun insertKnowledgeReview(review: KnowledgeReviewEntity) {
+        synchronized(lock) { knowledgeReviews.add(review) }
+    }
+
+    override fun listKnowledgeReviewsForExperience(experienceId: String): List<KnowledgeReviewEntity> = synchronized(lock) {
+        knowledgeReviews.filter { it.experienceId == experienceId }.sortedByDescending { it.reviewedAtMs }
+    }
+
+    override fun listKnowledgeReviewsForProject(targetProjectId: String, limit: Int): List<KnowledgeReviewEntity> =
+        synchronized(lock) {
+            knowledgeReviews.filter { it.targetProjectId == targetProjectId }
+                .sortedByDescending { it.reviewedAtMs }
+                .take(limit.coerceAtLeast(0))
+        }
+
+    override fun insertExperienceReuseEvent(event: ExperienceReuseEventEntity) {
+        synchronized(lock) { reuseEvents.add(event) }
+    }
+
+    override fun listExperienceReuseEvents(experienceId: String, limit: Int): List<ExperienceReuseEventEntity> =
+        synchronized(lock) {
+            reuseEvents.filter { it.experienceId == experienceId }
+                .sortedByDescending { it.timestampMs }
+                .take(limit.coerceAtLeast(0))
+        }
+
+    override fun insertLearningEvent(event: LearningEventEntity) {
+        synchronized(lock) {
+            learningEvents.add(
+                event.copy(
+                    summary = SecretSanitizer.sanitize(event.summary),
+                    details = SecretSanitizer.sanitize(event.details),
+                ),
+            )
+            if (learningEvents.size > MAX_IN_MEMORY_LEARNING_EVENTS) {
+                learningEvents.removeAt(0)
+            }
+        }
+    }
+
+    override fun listLearningEvents(ownerId: String, projectId: String?, limit: Int): List<LearningEventEntity> =
+        synchronized(lock) {
+            learningEvents
+                .filter { it.ownerId == ownerId && (projectId == null || it.projectId == projectId) }
+                .sortedByDescending { it.timestampMs }
+                .take(limit.coerceAtLeast(0))
+        }
+
+    override fun upsertProjectKnowledgePolicy(policy: ProjectKnowledgePolicyEntity) = synchronized(lock) {
+        knowledgePolicies["${policy.ownerId}::${policy.projectId}"] = policy
+    }
+
+    override fun getProjectKnowledgePolicy(ownerId: String, projectId: String): ProjectKnowledgePolicyEntity? =
+        synchronized(lock) { knowledgePolicies["$ownerId::$projectId"] }
+
+    override fun listProjectKnowledgePolicies(ownerId: String): List<ProjectKnowledgePolicyEntity> = synchronized(lock) {
+        knowledgePolicies.values.filter { it.ownerId == ownerId }.sortedByDescending { it.updatedAtMs }
+    }
+
+    override fun insertAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {
+        synchronized(lock) { adaptiveConfigHistory.add(entry) }
+    }
+
+    override fun listAdaptiveConfigHistory(
+        ownerId: String,
+        projectId: String?,
+        limit: Int,
+    ): List<AdaptiveConfigurationHistoryEntity> = synchronized(lock) {
+        adaptiveConfigHistory
+            .filter { it.ownerId == ownerId && (projectId == null || it.projectId == projectId) }
+            .sortedByDescending { it.timestampMs }
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override fun updateAdaptiveConfigHistory(entry: AdaptiveConfigurationHistoryEntity) {
+        synchronized(lock) {
+            val idx = adaptiveConfigHistory.indexOfFirst { it.historyId == entry.historyId }
+            if (idx >= 0) adaptiveConfigHistory[idx] = entry else adaptiveConfigHistory.add(entry)
+        }
+    }
+
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 8
+        const val CURRENT_SCHEMA_VERSION = 9
+        private const val MAX_IN_MEMORY_LEARNING_EVENTS = 2_000
     }
 }

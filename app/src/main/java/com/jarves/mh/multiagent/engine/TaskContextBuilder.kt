@@ -28,6 +28,8 @@ object TaskContextBuilder {
         reviewFeedback: List<AgentReviewEntity> = emptyList(),
         maxChars: Int = 16_000,
         memoryManager: com.jarves.mh.multiagent.session.HierarchicalMemoryManager? = null,
+        intelligenceCoordinator: com.jarves.mh.multiagent.intelligence.DeveloperIntelligenceCoordinator? = null,
+        ownerId: String = com.jarves.mh.multiagent.intelligence.DeveloperPreferenceEntity.DEFAULT_OWNER_ID,
     ): String {
         require(task.projectId == project.projectId) {
             "Cross-project context violation: task ${task.taskId} belongs to ${task.projectId}, not ${project.projectId}"
@@ -109,6 +111,28 @@ object TaskContextBuilder {
             if (relevantMemBlock.isNotBlank()) {
                 appendLine(relevantMemBlock)
                 appendLine()
+            }
+            if (intelligenceCoordinator != null) {
+                val role = intelligenceCoordinator.roleForAgentId(step.assignedAgentId, step.requiresReview)
+                val (intelBlock, _) = intelligenceCoordinator.retrievalEngine.buildRoleFilteredContextBlock(
+                    query = com.jarves.mh.multiagent.intelligence.CrossProjectSearchQuery(
+                        ownerId = ownerId,
+                        targetProjectId = project.projectId,
+                        targetTaskId = task.taskId,
+                        requestingAgentId = step.assignedAgentId,
+                        role = role,
+                        queryText = "${task.title} ${step.title} ${step.description.take(300)}",
+                        targetEnvironment = com.jarves.mh.multiagent.intelligence.EnvironmentFingerprint(
+                            framework = project.projectType,
+                        ),
+                        limit = 4,
+                    ),
+                    maxChars = (maxChars / 6).coerceIn(800, 2_400),
+                )
+                if (intelBlock.isNotBlank()) {
+                    appendLine(intelBlock)
+                    appendLine()
+                }
             }
             if (allSteps.size > 1) {
                 appendLine("## Task Plan Overview (${allSteps.count { it.status == StepStatus.COMPLETED }}/${allSteps.size} completed)")
@@ -200,6 +224,8 @@ object TaskContextBuilder {
         reviewFeedback: List<AgentReviewEntity> = emptyList(),
         maxChars: Int = 16_000,
         memoryManager: com.jarves.mh.multiagent.session.HierarchicalMemoryManager? = null,
+        intelligenceCoordinator: com.jarves.mh.multiagent.intelligence.DeveloperIntelligenceCoordinator? = null,
+        ownerId: String = com.jarves.mh.multiagent.intelligence.DeveloperPreferenceEntity.DEFAULT_OWNER_ID,
     ): String {
         val isolatedMessages = communicationManager.getIsolatedContextMessages(
             projectId = project.projectId,
@@ -216,6 +242,8 @@ object TaskContextBuilder {
             reviewFeedback = reviewFeedback,
             maxChars = maxChars,
             memoryManager = memoryManager,
+            intelligenceCoordinator = intelligenceCoordinator,
+            ownerId = ownerId,
         )
     }
 }
