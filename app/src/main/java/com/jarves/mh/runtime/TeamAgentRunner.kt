@@ -94,8 +94,11 @@ class TeamAgentRunner(
 
     fun cancelRequest(requestId: String): Boolean {
         val proc = activeProcesses.remove(requestId) ?: return false
-        runCatching { proc.destroy() }
-        runCatching { if (proc.isAlive) proc.destroyForcibly() }
+        ProcessLifecycleManager.shared.terminateAndConfirm(
+            executionId = requestId,
+            process = proc,
+            reasonStatus = ManagedProcessStatus.CANCELLED,
+        )
         return true
     }
 
@@ -208,6 +211,9 @@ class TeamAgentRunner(
                 requestId = requestId,
                 nativeConversationId = nativeConversationId,
                 disallowFileWrites = !enableWorkspaceTools || readOnlyTools,
+                taskId = taskId,
+                stepId = stepId,
+                agentId = agentId ?: agent.config.slot.id,
                 onProgress = onProgress,
             )
             // Record real Antigravity usage (tokens & requests) into ProviderManager for accurate Quota & Cost tracking!
@@ -282,6 +288,9 @@ class TeamAgentRunner(
         requestId: String? = null,
         nativeConversationId: String? = null,
         disallowFileWrites: Boolean = false,
+        taskId: String? = null,
+        stepId: String? = null,
+        agentId: String? = null,
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult {
         if (!installer.isAgentInstalled(AgentKind.ANTIGRAVITY)) {
@@ -330,6 +339,18 @@ class TeamAgentRunner(
 
         val beforeMtimes = snapshotWorkspaceFiles(workspaceDir)
         val outputFile = File(context.cacheDir, "team-agy-${slotKey}-${System.nanoTime()}.log")
+        val procExecId = requestId?.takeIf { it.isNotBlank() } ?: "agy-${slotKey}-${System.nanoTime()}"
+        // Ensure no stale process from a previous attempt on the same step is still mutating the workspace
+        if (!stepId.isNullOrBlank()) {
+            ProcessLifecycleManager.shared.listActiveExecutions()
+                .filter { it.taskId == taskId && it.stepId == stepId && it.executionId != procExecId }
+                .forEach { stale ->
+                    ProcessLifecycleManager.shared.terminateAndConfirm(
+                        executionId = stale.executionId,
+                        reasonStatus = ManagedProcessStatus.CANCELLED,
+                    )
+                }
+        }
         val process = installer.process(
             installed.proot,
             installed.rootfs,
@@ -340,6 +361,16 @@ class TeamAgentRunner(
             emulateHardLinks = false,
             outputFile = outputFile,
         )
+        ProcessLifecycleManager.shared.registerExecution(
+            process = process,
+            workspaceDir = workspaceDir,
+            command = command.joinToString(" ").take(200),
+            taskId = taskId,
+            stepId = stepId,
+            agentId = agentId ?: slotKey,
+            executionId = procExecId,
+            allowSharedWorkspace = true,
+        )
         if (!requestId.isNullOrBlank()) {
             activeProcesses[requestId] = process
         }
@@ -347,9 +378,10 @@ class TeamAgentRunner(
         val capturedToolEvidence = mutableListOf<ToolExecutionEvidence>()
         var capturedConversationId: String? = nativeConversationId
         var activeToolDetail = ""
+        var finalProcStatus = ManagedProcessStatus.EXITED
 
         return try {
-            withTimeout(defaultPolicy.requestTimeoutMs) {
+            run {
                 val request = JSONObject()
                     .put("event", "user")
                     .put("message", JSONObject().put("content", prompt))
@@ -359,12 +391,18 @@ class TeamAgentRunner(
                 process.outputStream.close()
 
                 var offset = 0L
-                var lastActivityAtMs = System.currentTimeMillis()
-                var lastWorkspaceCheckAtMs = lastActivityAtMs
+                val watchdog = ToolExecutionWatchdog(
+                    policy = ToolTimeoutPolicy(
+                        requestTimeoutMs = defaultPolicy.requestTimeoutMs,
+                        toolInactivityTimeoutMs = (defaultPolicy.idleStreamTimeoutMs * 2L).coerceAtLeast(600_000L),
+                        idleStreamTimeoutMs = defaultPolicy.idleStreamTimeoutMs,
+                        hardSafetyLimitMs = 7_200_000L,
+                    ),
+                )
+                var lastWorkspaceCheckAtMs = watchdog.startedAtMs
                 var lastWorkspaceSnapshot = beforeMtimes
                 var activeToolName: String? = null
                 var toolStartedAtMs = 0L
-                val toolTimeoutMs = (defaultPolicy.idleStreamTimeoutMs * 2L).coerceAtLeast(480_000L)
                 val pending = StringBuilder()
                 val textAccumulator = StringBuilder()
                 var finalResponse: String? = null
@@ -376,25 +414,21 @@ class TeamAgentRunner(
                     if (available <= 0L) {
                         val now = System.currentTimeMillis()
                         if (process.isAlive) {
-                            // Periodically check workspace file modifications so active disk writes reset the idle timer!
+                            // Periodically check workspace file modifications so active disk writes reset the inactivity timer!
                             if (now - lastWorkspaceCheckAtMs >= 5_000L) {
                                 lastWorkspaceCheckAtMs = now
                                 val currentSnapshot = snapshotWorkspaceFiles(workspaceDir)
                                 if (currentSnapshot != lastWorkspaceSnapshot) {
                                     lastWorkspaceSnapshot = currentSnapshot
-                                    lastActivityAtMs = now
-                                    if (activeToolName != null) toolStartedAtMs = now
+                                    watchdog.onWorkspaceChanged()
+                                    ProcessLifecycleManager.shared.recordActivity(procExecId)
                                     onProgress("Updating workspace files…")
                                 }
                             }
-                            if (activeToolName != null) {
-                                if ((now - toolStartedAtMs) >= toolTimeoutMs) {
-                                    errorMessage = "Tool execution timeout (${toolTimeoutMs / 1000}s running $activeToolName)"
-                                    done = true
-                                    break
-                                }
-                            } else if ((now - lastActivityAtMs) >= defaultPolicy.idleStreamTimeoutMs) {
-                                errorMessage = "Idle stream timeout (${defaultPolicy.idleStreamTimeoutMs / 1000}s without output)"
+                            val decision = watchdog.evaluate(processAlive = true)
+                            if (decision.shouldTerminate) {
+                                errorMessage = decision.reason
+                                finalProcStatus = ManagedProcessStatus.TIMED_OUT
                                 done = true
                                 break
                             }
@@ -402,7 +436,6 @@ class TeamAgentRunner(
                         delay(150)
                         continue
                     }
-                    lastActivityAtMs = System.currentTimeMillis()
                     val bytes = ByteArray(minOf(available, 16L * 1024).toInt())
                     val count = RandomAccessFile(outputFile, "r").use { file ->
                         file.seek(offset)
@@ -410,6 +443,8 @@ class TeamAgentRunner(
                     }
                     if (count <= 0) continue
                     offset += count
+                    watchdog.onOutputBytes(count.toLong())
+                    ProcessLifecycleManager.shared.recordActivity(procExecId)
                     pending.append(bytes.decodeToString(0, count))
                     var newline = pending.indexOf("\n")
                     while (newline >= 0) {
@@ -425,10 +460,12 @@ class TeamAgentRunner(
                                 activeToolName = event.name
                                 activeToolDetail = event.detail
                                 toolStartedAtMs = System.currentTimeMillis()
+                                watchdog.onToolStarted(event.name)
                                 onProgress("TOOL_STARTED:${event.name}:${event.detail.take(80)}")
                             }
                             is AntigravityParsedEvent.ToolCompleted -> {
                                 val finishedAt = System.currentTimeMillis()
+                                watchdog.onToolCompleted()
                                 capturedToolEvidence.add(
                                     ToolExecutionEvidence(
                                         toolName = event.name,
@@ -533,12 +570,25 @@ class TeamAgentRunner(
                             errorSummary = if (code == 0) null else be.stderr.ifBlank { "Build exited with code $code" },
                         )
                     }
+                    val hasPassingVerification = derivedTestEvidence.any { it.outcome == TestExecutionOutcome.TESTS_PASSED } ||
+                        derivedBuildEvidence.any { it.success }
+                    val isIncompleteReply = reply.isBlank() && !hasPassingVerification
+                    val effectiveText = if (reply.isNotBlank()) {
+                        reply
+                    } else if (hasPassingVerification) {
+                        "Verified in /workspace/$projectSlug (${changedFiles.size} file(s) modified, tests/build passed)."
+                    } else {
+                        "No final answer was produced by the agent; the step is not verified."
+                    }
                     TeamAgentExecutionResult(
-                        responseText = reply.ifBlank { "Task step completed in /workspace/$projectSlug." },
+                        responseText = effectiveText,
                         writtenFiles = if (disallowFileWrites) emptyList() else changedFiles,
-                        isError = false,
-                        isRecoverable = false,
-                        exitCode = exitCode ?: 0,
+                        isError = isIncompleteReply,
+                        isRecoverable = isIncompleteReply,
+                        exitCode = if (isIncompleteReply) 1 else (exitCode ?: 0),
+                        classifiedError = if (isIncompleteReply) {
+                            StructuredErrorClassifier.classify(effectiveText, isIdleStream = true)
+                        } else null,
                         toolEvidence = toolList,
                         testEvidence = derivedTestEvidence,
                         buildEvidence = derivedBuildEvidence,
@@ -547,6 +597,7 @@ class TeamAgentRunner(
                 }
             }
         } catch (timeout: TimeoutCancellationException) {
+            finalProcStatus = ManagedProcessStatus.TIMED_OUT
             val changedFiles = diffWorkspaceFiles(workspaceDir, beforeMtimes)
             val msg = "Timed out waiting for step response (${defaultPolicy.requestTimeoutMs / 1000}s limit)"
             val classified = StructuredErrorClassifier.classify(msg, isTimeout = true)
@@ -558,8 +609,10 @@ class TeamAgentRunner(
                 classifiedError = classified,
             )
         } catch (cancel: CancellationException) {
+            finalProcStatus = ManagedProcessStatus.CANCELLED
             throw cancel
         } catch (err: Throwable) {
+            finalProcStatus = ManagedProcessStatus.KILLED
             val msg = err.message?.take(240) ?: "Antigravity execution failed"
             val classified = StructuredErrorClassifier.classify(msg)
             TeamAgentExecutionResult(
@@ -573,8 +626,11 @@ class TeamAgentRunner(
             if (!requestId.isNullOrBlank()) {
                 activeProcesses.remove(requestId)
             }
-            runCatching { process.destroy() }
-            runCatching { if (process.isAlive) process.destroyForcibly() }
+            ProcessLifecycleManager.shared.terminateAndConfirm(
+                executionId = procExecId,
+                process = process,
+                reasonStatus = finalProcStatus,
+            )
             runCatching { outputFile.delete() }
         }
     }

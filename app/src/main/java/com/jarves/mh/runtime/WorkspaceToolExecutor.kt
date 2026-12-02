@@ -127,6 +127,7 @@ class ProotWorkspaceCommandRunner(
         val started = System.currentTimeMillis()
         val installed = installer.installedRuntime()
         val outFile = File(cacheDir, "orqen-tool-cmd-${System.nanoTime()}.log")
+        val execId = "bash-${System.nanoTime()}"
         val proc = installer.process(
             proot = installed.proot,
             rootfs = installed.rootfs,
@@ -137,20 +138,60 @@ class ProotWorkspaceCommandRunner(
             emulateHardLinks = false,
             outputFile = outFile,
         )
+        ProcessLifecycleManager.shared.registerExecution(
+            process = proc,
+            workspaceDir = workspaceDir,
+            command = command,
+            executionId = execId,
+            allowSharedWorkspace = true,
+        )
+        val inactivityLimitMs = if (timeoutMs > 0L) timeoutMs else 0L
+        val watchdog = ToolExecutionWatchdog(
+            policy = ToolTimeoutPolicy(
+                toolInactivityTimeoutMs = inactivityLimitMs,
+                hardSafetyLimitMs = if (timeoutMs > 0L) maxOf(timeoutMs * 4L, 7_200_000L) else 0L,
+            ),
+        )
+        watchdog.onToolStarted("Bash")
+        var finalStatus = ManagedProcessStatus.EXITED
         try {
             proc.outputStream.close()
-            val exitCode: Int = if (timeoutMs > 0L) {
-                withTimeout(timeoutMs) { proc.waitFor() }
-            } else {
-                // Completion-driven: wait until the process really exits. A build that takes an hour
-                // but keeps writing output must never be killed by a fixed timer. Cancellation
-                // (the Owner pressing stop) still ends it through coroutine cancellation below.
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    if (proc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) break
+            var lastOutLen = 0L
+            var watchdogTerminatedReason: String? = null
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val curLen = outFile.length()
+                if (curLen > lastOutLen) {
+                    watchdog.onOutputBytes(curLen - lastOutLen)
+                    ProcessLifecycleManager.shared.recordActivity(execId)
+                    lastOutLen = curLen
                 }
-                proc.exitValue()
+                if (proc.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) break
+                val decision = watchdog.evaluate(processAlive = proc.isAlive)
+                if (decision.shouldTerminate) {
+                    watchdogTerminatedReason = decision.reason
+                    finalStatus = ManagedProcessStatus.TIMED_OUT
+                    ProcessLifecycleManager.shared.terminateAndConfirm(
+                        executionId = execId,
+                        process = proc,
+                        reasonStatus = ManagedProcessStatus.TIMED_OUT,
+                    )
+                    break
+                }
             }
+            if (watchdogTerminatedReason != null) {
+                val partialOut = runCatching { outFile.readTailText(16 * 1024) }.getOrDefault("")
+                return@withContext CommandExecutionResult(
+                    command = command,
+                    exitCode = -1,
+                    stdout = SecretSanitizer.sanitize(partialOut),
+                    stderr = SecretSanitizer.sanitize("$watchdogTerminatedReason Partial output preserved."),
+                    startedAtMs = started,
+                    completedAtMs = System.currentTimeMillis(),
+                    timedOut = true,
+                )
+            }
+            val exitCode = proc.exitValue()
             val rawOut = runCatching { outFile.readTailText(64 * 1024) }.getOrDefault("")
             CommandExecutionResult(
                 command = command,
@@ -161,12 +202,20 @@ class ProotWorkspaceCommandRunner(
                 completedAtMs = System.currentTimeMillis(),
             )
         } catch (err: Throwable) {
-            runCatching { proc.destroy() }
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            finalStatus = if (err is kotlinx.coroutines.CancellationException) {
+                ManagedProcessStatus.CANCELLED
+            } else {
+                ManagedProcessStatus.KILLED
+            }
+            ProcessLifecycleManager.shared.terminateAndConfirm(
+                executionId = execId,
+                process = proc,
+                reasonStatus = finalStatus,
+            )
+            if (err is kotlinx.coroutines.CancellationException && err !is kotlinx.coroutines.TimeoutCancellationException) {
+                throw err
+            }
             val partialOut = runCatching { outFile.readTailText(16 * 1024) }.getOrDefault("")
-            // Distinguish "our deadline killed it" from "the caller cancelled us" and from
-            // "the process crashed". Only the first is a timeout; the others must propagate as
-            // cancellation or a genuine failure, never be disguised as evidence.
             val causedByDeadline = err is kotlinx.coroutines.TimeoutCancellationException
             CommandExecutionResult(
                 command = command,
@@ -184,7 +233,11 @@ class ProotWorkspaceCommandRunner(
                 timedOut = causedByDeadline,
             )
         } finally {
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            ProcessLifecycleManager.shared.terminateAndConfirm(
+                executionId = execId,
+                process = proc,
+                reasonStatus = finalStatus,
+            )
             runCatching { outFile.delete() }
         }
     }
