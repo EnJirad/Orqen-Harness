@@ -248,6 +248,14 @@ class InMemoryOrqenTaskStore(
         val snapAgentMsgs = ArrayList(agentMessages)
         val snapEvents = ArrayList(taskEvents)
         val snapIdem = LinkedHashMap(idempotencyRecords)
+        val snapDevPrefs = LinkedHashMap(developerPreferences)
+        val snapExps = LinkedHashMap(experienceMemories)
+        val snapExpRevs = ArrayList(experienceRevisions)
+        val snapReviews = ArrayList(knowledgeReviews)
+        val snapReuseEvents = ArrayList(reuseEvents)
+        val snapLearningEvents = ArrayList(learningEvents)
+        val snapPolicies = LinkedHashMap(knowledgePolicies)
+        val snapAdaptiveCfg = ArrayList(adaptiveConfigHistory)
         try {
             block()
         } catch (t: Throwable) {
@@ -261,6 +269,14 @@ class InMemoryOrqenTaskStore(
             agentMessages.clear(); agentMessages.addAll(snapAgentMsgs)
             taskEvents.clear(); taskEvents.addAll(snapEvents)
             idempotencyRecords.clear(); idempotencyRecords.putAll(snapIdem)
+            developerPreferences.clear(); developerPreferences.putAll(snapDevPrefs)
+            experienceMemories.clear(); experienceMemories.putAll(snapExps)
+            experienceRevisions.clear(); experienceRevisions.addAll(snapExpRevs)
+            knowledgeReviews.clear(); knowledgeReviews.addAll(snapReviews)
+            reuseEvents.clear(); reuseEvents.addAll(snapReuseEvents)
+            learningEvents.clear(); learningEvents.addAll(snapLearningEvents)
+            knowledgePolicies.clear(); knowledgePolicies.putAll(snapPolicies)
+            adaptiveConfigHistory.clear(); adaptiveConfigHistory.addAll(snapAdaptiveCfg)
             throw t
         }
     }

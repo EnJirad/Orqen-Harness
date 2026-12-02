@@ -614,4 +614,35 @@ class DeveloperIntelligenceCoreTest {
         assertNotNull(store.getProject("proj-legacy"))
         assertEquals(1, memMgr.listMemoriesForProject("proj-legacy").size)
     }
+
+    @Test
+    fun `InMemoryOrqenTaskStore rolls back v9 intelligence entities atomically on transaction failure`() {
+        val store = InMemoryOrqenTaskStore()
+        val repo = ExperienceRepositoryEngine(store)
+        val profile = DeveloperProfileEngine(store)
+
+        runCatching {
+            store.runInTransaction {
+                profile.setExplicitPreference(
+                    category = PreferenceCategory.CODE_QUALITY,
+                    key = "rollback_test_pref",
+                    value = "true",
+                )
+                repo.saveExperience(
+                    ExperienceMemoryEntity(
+                        sourceProjectId = "proj-tx",
+                        category = ExperienceCategory.BUG,
+                        title = "Transient experience that must roll back",
+                        problemDescription = "Problem description created inside failing transaction",
+                        rootCause = "Simulated failure",
+                        solution = "Should not persist",
+                    ),
+                )
+                error("Simulated transaction abort")
+            }
+        }
+
+        assertTrue(store.listDeveloperPreferences(DeveloperPreferenceEntity.DEFAULT_OWNER_ID, includeInactive = true).isEmpty())
+        assertTrue(store.listExperienceMemories(DeveloperPreferenceEntity.DEFAULT_OWNER_ID, includeDeleted = true).isEmpty())
+    }
 }
