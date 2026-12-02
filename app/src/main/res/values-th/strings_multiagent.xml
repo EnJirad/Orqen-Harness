@@ -144,6 +144,11 @@
     <string name="agent_detail_release_lock">ปลดล็อก</string>
     <string name="agent_detail_chat_btn">เปิดแชทส่วนตัว</string>
     <string name="agent_detail_save_btn">บันทึกการตั้งค่า</string>
+    <string name="agent_detail_save_verify_resume_btn">บันทึก ตรวจสอบ และทำงานต่อทันที</string>
+    <string name="agent_detail_instant_resume_hint">เมื่อกดบันทึก ระบบจะตรวจสอบโมเดลนี้ทันที และเริ่มทำงานต่อทันทีหากพร้อมใช้งาน</string>
+    <string name="model_verify_checking_label">กำลังตรวจสอบโมเดลใหม่...</string>
+    <string name="model_verify_ready_label">โมเดลพร้อมใช้งาน — ทำงานต่อทันที</string>
+    <string name="model_verify_unusable_label">โมเดลยังไม่พร้อมใช้งาน</string>
 
     <!-- Quota Management Screen (ภาษาไทย) -->
     <string name="quota_mgmt_title">ระบบติดตามโควตาและค่าใช้จ่าย</string>

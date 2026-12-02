@@ -1,7 +1,10 @@
 package com.jarves.mh.multiagent.ui
 
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.multiagent.persistence.SecretSanitizer
 import com.jarves.mh.multiagent.supervisor.AgentHealthState
+import com.jarves.mh.ui.ChatTextSanitizer
 
 /**
  * Pure-Kotlin UI display safety, bounded-memory windowing, and thumbnail sizing helpers.
@@ -32,7 +35,10 @@ object UiDisplaySafety {
 
     private val HEAD_TAG_REGEX = Regex("<head>", RegexOption.IGNORE_CASE)
 
-    fun sanitizeForDisplay(raw: String?): String = SecretSanitizer.sanitize(raw)
+    fun sanitizeForDisplay(raw: String?): String {
+        val redacted = SecretSanitizer.sanitize(raw)
+        return ChatTextSanitizer.stripCorruptedNullRuns(redacted)
+    }
 
     fun sanitizeAndBoundLine(
         raw: String,
@@ -166,6 +172,26 @@ object UiDisplaySafety {
             "$base ($consecutiveFailures)"
         } else {
             base
+        }
+    }
+
+    /**
+     * Emoji-free, secret-safe single-line label for an agent's instant model-switch verification
+     * state, suitable for compact badges on agent cards and detail banners.
+     */
+    fun formatModelVerificationBadgeLabel(state: ModelVerificationState): String {
+        val safeModel = sanitizeForDisplay(state.modelId).trim()
+        val safeMsg = sanitizeForDisplay(state.message).trim()
+        return when (state.phase) {
+            ModelVerificationPhase.IDLE -> ""
+            ModelVerificationPhase.CHECKING ->
+                if (safeModel.isNotBlank()) "Verifying $safeModel..." else "Verifying model..."
+            ModelVerificationPhase.READY ->
+                if (safeModel.isNotBlank()) "Ready · Resumed ($safeModel)" else "Ready · Resumed"
+            ModelVerificationPhase.UNUSABLE -> {
+                val reason = safeMsg.ifBlank { "Model unavailable" }.take(96)
+                "Unavailable · $reason"
+            }
         }
     }
 }

@@ -144,6 +144,11 @@
     <string name="agent_detail_release_lock">Release</string>
     <string name="agent_detail_chat_btn">Open Private Chat</string>
     <string name="agent_detail_save_btn">Save Configuration</string>
+    <string name="agent_detail_save_verify_resume_btn">Save, Verify &amp; Resume Immediately</string>
+    <string name="agent_detail_instant_resume_hint">Saving verifies this model right away and resumes work immediately if usable.</string>
+    <string name="model_verify_checking_label">Verifying new model...</string>
+    <string name="model_verify_ready_label">Model ready — resumed immediately</string>
+    <string name="model_verify_unusable_label">Model unavailable</string>
 
     <!-- Quota Management Screen -->
     <string name="quota_mgmt_title">Quota &amp; Expense Monitor</string>

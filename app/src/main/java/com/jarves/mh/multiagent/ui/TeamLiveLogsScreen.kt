@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import com.jarves.mh.multiagent.model.ActivityType
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.multiagent.supervisor.AgentHealthRecord
 import com.jarves.mh.multiagent.supervisor.AgentHealthState
 import com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot
@@ -74,6 +76,7 @@ fun TeamLiveLogsScreen(
     agentLiveLogs: Map<AgentSlot, List<String>>,
     isTeamRunning: Boolean,
     supervisorSnapshot: SupervisorUiSnapshot? = null,
+    modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
     onClose: () -> Unit,
 ) {
     var selectedFilter by remember { mutableStateOf<AgentSlot?>(null) }
@@ -262,6 +265,7 @@ fun TeamLiveLogsScreen(
                     agent = agent,
                     logs = logs,
                     healthRecord = healthRecord,
+                    modelVerificationState = modelVerificationStates[agent.config.slot.id] ?: ModelVerificationState(),
                     expanded = isExpanded,
                     onToggleExpand = {
                         expandedCards[agent.config.slot] = !isExpanded
@@ -317,6 +321,7 @@ private fun AgentLiveLogCard(
     agent: AgentState,
     logs: List<String>,
     healthRecord: AgentHealthRecord? = null,
+    modelVerificationState: ModelVerificationState = ModelVerificationState(),
     expanded: Boolean,
     onToggleExpand: () -> Unit,
 ) {
@@ -498,6 +503,9 @@ private fun AgentLiveLogCard(
                         }
                     }
                 }
+            }
+            if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
+                ModelVerificationStatusChip(state = modelVerificationState)
             }
             if (currentTask.isNotBlank() || lastAction.isNotBlank()) {
                 Column(

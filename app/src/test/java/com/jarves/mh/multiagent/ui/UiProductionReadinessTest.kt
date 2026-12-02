@@ -9,6 +9,13 @@ import com.jarves.mh.multiagent.engine.StepExecutionInput
 import com.jarves.mh.multiagent.engine.StepExecutionOutput
 import com.jarves.mh.multiagent.host.LocalAndroidExecutionHost
 import com.jarves.mh.multiagent.locks.FileLockManager
+import com.jarves.mh.multiagent.model.AgentConfig
+import com.jarves.mh.multiagent.model.AgentRole
+import com.jarves.mh.multiagent.model.AgentRoleType
+import com.jarves.mh.multiagent.model.AgentSlot
+import com.jarves.mh.multiagent.model.ModelSwitchVerification
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.multiagent.persistence.InMemoryOrqenTaskStore
 import com.jarves.mh.multiagent.session.MultiSessionChatController
 import com.jarves.mh.multiagent.supervisor.AgentHealthState
@@ -189,5 +196,49 @@ class UiProductionReadinessTest {
         assertFalse(ctrl.submitMessageOnce("tok-$totalToSubmit", conv.conversationId, "p-ui", "Owner", "dup"))
         // Oldest token (tok-1) was evicted so bounded set never grows past MAX_SUBMISSION_TOKENS
         assertTrue(ctrl.submitMessageOnce("tok-1", conv.conversationId, "p-ui", "Owner", "re-allowed-after-eviction"))
+    }
+
+    @Test
+    fun sanitizeForDisplayStripsCorruptedNullRunsAndPreservesValidSingleNull(): Unit {
+        assertEquals("", UiDisplaySafety.sanitizeForDisplay("nullnullnullnullnull"))
+        val mixed = "nullnullnull Completed UI update; value can be null when unset."
+        val cleaned = UiDisplaySafety.sanitizeForDisplay(mixed)
+        assertFalse(cleaned.contains("nullnull"))
+        assertTrue(cleaned.contains("Completed UI update; value can be null when unset."))
+    }
+
+    @Test
+    fun formatModelVerificationBadgeLabelCoversAllPhasesAndRedactsSecrets(): Unit {
+        assertEquals("", UiDisplaySafety.formatModelVerificationBadgeLabel(ModelVerificationState()))
+
+        val checking = ModelSwitchVerification.checking("gemini-3.8-flash-high")
+        assertEquals(ModelVerificationPhase.CHECKING, checking.phase)
+        assertTrue(checking.isInProgress)
+        assertEquals("Verifying gemini-3.8-flash-high...", UiDisplaySafety.formatModelVerificationBadgeLabel(checking))
+
+        val ready = ModelSwitchVerification.resolve("gemini-3.8-flash-high", probeSucceeded = true, probeMessage = "OK")
+        assertEquals(ModelVerificationPhase.READY, ready.phase)
+        assertTrue(ready.isUsable)
+        assertEquals("Ready · Resumed (gemini-3.8-flash-high)", UiDisplaySafety.formatModelVerificationBadgeLabel(ready))
+
+        val unusable = ModelSwitchVerification.resolve(
+            modelId = "gpt-4o",
+            probeSucceeded = false,
+            probeMessage = "HTTP 401 Bearer secretTokenValue999",
+        )
+        assertEquals(ModelVerificationPhase.UNUSABLE, unusable.phase)
+        assertFalse(unusable.isUsable)
+        val badge = UiDisplaySafety.formatModelVerificationBadgeLabel(unusable)
+        assertTrue(badge.startsWith("Unavailable · "))
+        assertFalse(badge.contains("secretTokenValue999"))
+        assertTrue(badge.contains("[REDACTED"))
+
+        val fallbackCfg = AgentConfig(
+            slot = AgentSlot.AGENT_2,
+            role = AgentRole(AgentRoleType.SOFTWARE_ENGINEER, systemInstructions = "", responsibilities = emptyList()),
+            providerId = "preset-openai",
+            modelId = "",
+        )
+        assertEquals("preset-openai", ModelSwitchVerification.modelLabel(fallbackCfg))
     }
 }

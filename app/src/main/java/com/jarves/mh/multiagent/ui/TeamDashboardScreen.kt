@@ -90,6 +90,7 @@ fun TeamDashboardScreen(
     runningTeamProjectName: String? = null,
     activeSupervisedTaskId: String? = null,
     supervisorSnapshots: Map<String, com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot> = emptyMap(),
+    modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
     onBackToProjects: () -> Unit = {},
     onJumpToRunningProject: () -> Unit = {},
     onSelectProject: (Project) -> Unit = {},
@@ -723,6 +724,7 @@ fun TeamDashboardScreen(
                     connectionLevel = connStatus,
                     connectionDetail = connDetail,
                     connectionLoading = connLoading,
+                    modelVerificationState = modelVerificationStates[agent.config.slot.id] ?: ModelVerificationState(),
                     canRemove = agents.size > 1,
                     onCardClick = { onOpenAgentDetail(agent.config.slot) },
                     onChatClick = { onOpenAgentChat(agent.config.slot) },
@@ -865,6 +867,7 @@ fun AgentCard(
     connectionLevel: Int = 2,
     connectionDetail: String? = null,
     connectionLoading: Boolean = false,
+    modelVerificationState: ModelVerificationState = ModelVerificationState(),
     canRemove: Boolean = false,
     onCardClick: () -> Unit,
     onChatClick: () -> Unit,
@@ -983,6 +986,11 @@ fun AgentCard(
                         }
                     }
                 }
+            }
+
+            if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
+                Spacer(Modifier.height(8.dp))
+                ModelVerificationStatusChip(state = modelVerificationState)
             }
 
             Spacer(Modifier.height(10.dp))

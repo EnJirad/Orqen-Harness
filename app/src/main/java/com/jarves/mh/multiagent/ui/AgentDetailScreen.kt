@@ -60,6 +60,7 @@ fun AgentDetailScreen(
     antigravityModels: List<String> = emptyList(),
     antigravityModelsLoading: Boolean = false,
     antigravityAuth: AntigravityAuthState = AntigravityAuthState(),
+    modelVerificationState: ModelVerificationState = ModelVerificationState(),
     canRemoveAgent: Boolean = false,
     onDiscoverProviderModels: suspend (String) -> List<ModelInfo> = { emptyList() },
     onTestProviderConnection: suspend (String) -> ConnectionTestResult = { ConnectionTestResult(false, message = "") },
@@ -895,6 +896,42 @@ fun AgentDetailScreen(
                             }
                         }
 
+                        val hasModelOrProviderChanged = selectedProvider != agentState.config.providerId ||
+                            selectedModel.trim() != agentState.config.modelId.trim()
+                        if (hasModelOrProviderChanged) {
+                            Spacer(Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = OrqenSemanticColors.Running.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, OrqenSemanticColors.Running.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        tint = OrqenSemanticColors.Running,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.agent_detail_instant_resume_hint),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
+                            Spacer(Modifier.height(10.dp))
+                            ModelVerificationStatusBanner(state = modelVerificationState)
+                        }
+
                         Spacer(Modifier.height(12.dp))
 
                         Text(
@@ -1146,6 +1183,8 @@ fun AgentDetailScreen(
 
             // 6. Save Configuration Button
             item {
+                val hasModelOrProviderChanged = selectedProvider != agentState.config.providerId ||
+                    selectedModel.trim() != agentState.config.modelId.trim()
                 Button(
                     onClick = {
                         val updatedConfig = agentState.config.copy(
@@ -1172,9 +1211,19 @@ fun AgentDetailScreen(
                         .height(50.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) {
-                    Icon(Icons.Default.Save, contentDescription = null, Modifier.size(18.dp))
+                    Icon(
+                        imageVector = if (hasModelOrProviderChanged) Icons.Default.PlayArrow else Icons.Default.Save,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.agent_detail_save_btn), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = stringResource(
+                            if (hasModelOrProviderChanged) R.string.agent_detail_save_verify_resume_btn
+                            else R.string.agent_detail_save_btn,
+                        ),
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
         }

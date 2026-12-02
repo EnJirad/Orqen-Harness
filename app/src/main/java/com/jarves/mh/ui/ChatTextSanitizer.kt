@@ -41,11 +41,44 @@ object ChatTextSanitizer {
     )
     private val DSML_TAG = Regex("""<\|?\s*DSML[^>]*>""", setOf(RegexOption.IGNORE_CASE))
 
+    /**
+     * Repeated literal "null" runs ("nullnullnull...") emitted when an SSE/JSON stream parser
+     * accidentally coerces JSON null content fields via org.json.JSONObject.optString().
+     * Requires at least 2 consecutive "null" tokens so legitimate prose/code like "val x = null"
+     * is never touched.
+     */
+    private val REPEATED_NULL_RUN = Regex("""(?i)(?:\bnull(?:\s*null)+)""")
+    private val BARE_NULL_LINE = Regex("""(?i)^\s*null\s*$""")
+
+    /**
+     * Removes corrupted "nullnullnull..." stream artifacts and standalone bare "null" lines
+     * while preserving legitimate single mentions of `null` in prose or code.
+     */
+    fun stripCorruptedNullRuns(text: String): String {
+        if (text.isBlank()) return text
+        if (!text.contains("null", ignoreCase = true)) return text
+        val lines = text.lines()
+        val lastIdx = lines.lastIndex
+        val stripped = lines
+            .map { line ->
+                val withoutRuns = REPEATED_NULL_RUN.replace(line, " ")
+                if (BARE_NULL_LINE.matches(withoutRuns)) "" else withoutRuns.replace(WHITESPACE_RUN, " ").trimEnd()
+            }
+            .filterIndexed { idx, line ->
+                line.isNotBlank() || (idx > 0 && idx < lastIdx)
+            }
+            .joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+        return stripped
+    }
+
     /** Removes raw tool markers (and any trailing dangling text they leave) from displayed text. */
     fun stripRawToolMarkers(text: String): String {
-        val hasMarker = listOf("[TOOL_CALL", "[TOOL_RESULT", "DSML").any { text.contains(it, ignoreCase = true) }
-        if (!hasMarker) return text
-        var cleaned = DSML_BLOCK.replace(text, " ")
+        val nullCleaned = stripCorruptedNullRuns(text)
+        val hasMarker = listOf("[TOOL_CALL", "[TOOL_RESULT", "DSML").any { nullCleaned.contains(it, ignoreCase = true) }
+        if (!hasMarker) return nullCleaned
+        var cleaned = DSML_BLOCK.replace(nullCleaned, " ")
         cleaned = DSML_TAG.replace(cleaned, " ")
         cleaned = RAW_TOOL_BLOCK.replace(cleaned, " ")
         return cleaned
@@ -99,8 +132,11 @@ object ChatTextSanitizer {
 
     fun stripToolChatter(text: String): String {
         if (text.isBlank()) return text
+        val deNulled = stripCorruptedNullRuns(text)
+        // If the entire message was corrupted "nullnullnull..." stream garbage, never echo it back.
+        if (deNulled.isBlank()) return ""
 
-        val cleaned = text.lines()
+        val cleaned = deNulled.lines()
             .filterNot { TOOL_CHATTER_LINE.containsMatchIn(it) }
             .map { line -> stripFromLine(line) }
             .joinToString("\n")
@@ -108,9 +144,9 @@ object ChatTextSanitizer {
             .replace(Regex("\n{3,}"), "\n\n")
             .trim()
 
-        // Nothing readable survived (e.g. a reply made only of tool lines): keep the original
-        // rather than returning an empty bubble.
-        return cleaned.ifBlank { text.trim() }
+        // Nothing readable survived (e.g. a reply made only of tool lines): keep the de-nulled
+        // text rather than returning an empty bubble.
+        return cleaned.ifBlank { deNulled.trim() }
     }
 
     private fun stripFromLine(line: String): String {

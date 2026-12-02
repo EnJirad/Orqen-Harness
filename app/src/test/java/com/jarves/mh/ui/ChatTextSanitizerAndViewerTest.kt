@@ -65,6 +65,20 @@ class ChatTextSanitizerAndViewerTest {
         assertTrue("Fallback keeps the original instead of an empty message", cleaned.isNotBlank())
     }
 
+    @Test
+    fun `strips corrupted nullnullnull stream artifacts while keeping single null in code`() {
+        val pureGarbage = "null".repeat(60)
+        assertEquals("", ChatTextSanitizer.stripCorruptedNullRuns(pureGarbage))
+        assertEquals("", ChatTextSanitizer.stripToolChatter(pureGarbage))
+        assertEquals("", ChatTextSanitizer.stripRawToolMarkers("  null  "))
+
+        val mixed = "nullnullnullnull Updated AgentDetailScreen cleanly.\nval fallback: String? = null"
+        val cleaned = ChatTextSanitizer.stripToolChatter(mixed)
+        assertFalse("Repeated null run must be removed", cleaned.contains("nullnull"))
+        assertTrue("Real prose must survive", cleaned.contains("Updated AgentDetailScreen cleanly."))
+        assertTrue("Legitimate single null in Kotlin must survive", cleaned.contains("val fallback: String? = null"))
+    }
+
     // ── 2. GitHub skill installation parsing ──────────────────────────────────
 
     @Test
