@@ -86,8 +86,9 @@ data class VerificationCycleSnapshot(
 
 class VerificationCycleBudget(
     private val budget: VerificationBudget = VerificationBudget(),
-    private val startedAtMillis: Long = System.currentTimeMillis(),
+    startedAtMillis: Long = System.currentTimeMillis(),
 ) {
+    private var startedAtMillis: Long = startedAtMillis
     private var reviewAttempts = 0
     private var rejectedReviews = 0
     private var repairRounds = 0
@@ -95,6 +96,31 @@ class VerificationCycleBudget(
     private var evidenceRechecks = 0
     private var lastFindings: List<ActionableFinding> = emptyList()
     private val repairedSignatures = linkedSetOf<String>()
+
+    /**
+     * Resets the wall-clock anchor for continuous rolling execution (e.g., when a multi-hour
+     * autonomous project rolls over a checkpoint window or starts reviewing a new part).
+     */
+    @Synchronized
+    fun resetClock(nowMillis: Long = System.currentTimeMillis()) {
+        startedAtMillis = nowMillis
+    }
+
+    /**
+     * Resets counters and clock for a fresh verification cycle (e.g., after a review is approved
+     * and the project moves on to another part, or after Supervisor-guided unblock recovery).
+     */
+    @Synchronized
+    fun resetForNewCycle(nowMillis: Long = System.currentTimeMillis()) {
+        startedAtMillis = nowMillis
+        reviewAttempts = 0
+        rejectedReviews = 0
+        repairRounds = 0
+        expandedSteps = 0
+        evidenceRechecks = 0
+        lastFindings = emptyList()
+        repairedSignatures.clear()
+    }
 
     @Synchronized
     fun snapshot(nowMillis: Long = System.currentTimeMillis()): VerificationCycleSnapshot {

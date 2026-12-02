@@ -1292,6 +1292,8 @@ data class AgenticLoopResult(
     val turnsExecuted: Int,
     val estimatedPromptTokens: Int,
     val estimatedCompletionTokens: Int,
+    val isIncomplete: Boolean = false,
+    val incompleteReason: String? = null,
 )
 
 /**
@@ -1524,6 +1526,40 @@ object AgenticToolLoop {
                 parseToolCalls(reply, maxCalls = CoreAgentPolicy.MAX_TOOL_CALLS_PER_TURN)
             }
             if (toolCalls.isEmpty()) {
+                // If the model returned an empty final turn right after executing real tool calls,
+                // ask once (with tools disabled) for a concise summary so the step isn't lost as blank.
+                if (reply.isBlank() && allToolEvidence.isNotEmpty()) {
+                    messages.add(
+                        AiMessage(
+                            role = "user",
+                            content = "Summarize the concrete changes you made and the verification/test results you observed so far. Do not call any tools.",
+                        ),
+                    )
+                    val summaryText = StringBuilder()
+                    runCatching {
+                        withTimeout(perTurnTimeoutMs) {
+                            adapter.sendChatCompletion(
+                                config = config,
+                                apiKey = apiKey,
+                                messages = messages,
+                                systemInstruction = systemInstruction,
+                                modelId = modelId,
+                                temperature = temperature,
+                                maxTokens = maxTokens.coerceAtMost(1024),
+                                options = ProviderRequestOptions(tools = emptyList(), sessionId = sessionId),
+                            ).collect { chunk ->
+                                if (chunk.deltaText.isNotEmpty() && summaryText.length < maxResponseBytes) {
+                                    summaryText.append(chunk.deltaText)
+                                }
+                            }
+                        }
+                    }
+                    val synthesized = summaryText.toString().trim()
+                    if (synthesized.isNotBlank()) {
+                        lastReply = synthesized
+                        totalCompletionChars += synthesized.length
+                    }
+                }
                 break
             }
 
@@ -1619,6 +1655,38 @@ object AgenticToolLoop {
             pruneContextWindow(messages, maxContextMessages)
         }
 
+        var missingFinalSummary = false
+        if (lastReply.isBlank() && !budgetExhausted && allToolEvidence.isNotEmpty()) {
+            // Loop ended on a tool-call-only turn (e.g., maxTurns reached) or the follow-up summary
+            // was empty. Synthesize a truthful evidence summary and mark incomplete unless real
+            // verification (tests/build) already passed.
+            val hasPassingVerification = allTestEvidence.any { it.outcome == TestExecutionOutcome.TESTS_PASSED } || allBuildEvidence.any { it.success }
+            missingFinalSummary = !hasPassingVerification
+            lastReply = buildString {
+                append("Completed $turns tool-assisted turn(s) (${allToolEvidence.size} tool execution(s)).")
+                if (allModified.isNotEmpty()) {
+                    append(" Modified files: ${allModified.take(12).joinToString(", ")}.")
+                }
+                if (allTestEvidence.isNotEmpty()) {
+                    val passed = allTestEvidence.count { it.outcome == TestExecutionOutcome.TESTS_PASSED }
+                    append(" Test runs: $passed/${allTestEvidence.size} passed.")
+                }
+                if (allBuildEvidence.isNotEmpty()) {
+                    val passed = allBuildEvidence.count { it.success }
+                    append(" Build runs: $passed/${allBuildEvidence.size} passed.")
+                }
+            }
+        }
+
+        val noAnswerAtAll = lastReply.isBlank() && !budgetExhausted
+        val isIncomplete = budgetExhausted || noAnswerAtAll || missingFinalSummary
+        val incompleteReason = when {
+            budgetExhausted -> "Step budget of ${stepBudgetMs / 60_000} minutes exhausted after $turns turns."
+            noAnswerAtAll -> "No final answer was produced by the agent loop; the step is not verified."
+            missingFinalSummary -> "Model ended after tool execution without a final summary; verification pending."
+            else -> null
+        }
+
         return AgenticLoopResult(
             // Same rule as TeamAgentRunner: a blank final turn is not a completed verification, and
             // an exhausted step budget is reported as incomplete rather than as a finished step.
@@ -1637,6 +1705,8 @@ object AgenticToolLoop {
             turnsExecuted = turns,
             estimatedPromptTokens = (totalPromptChars / 4).coerceAtLeast(1),
             estimatedCompletionTokens = (totalCompletionChars / 4).coerceAtLeast(0),
+            isIncomplete = isIncomplete,
+            incompleteReason = incompleteReason,
         )
     }
 }

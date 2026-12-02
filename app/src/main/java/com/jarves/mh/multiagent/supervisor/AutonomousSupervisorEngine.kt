@@ -588,16 +588,20 @@ class AutonomousSupervisorEngine(
         // an unstructured rejection and refuses to repair the same finding twice. The local counter
         // stays as a secondary guard.
         val verificationCycle = VerificationCycleBudget(
-            VerificationBudget(
+            budget = VerificationBudget(
                 maxRepairRounds = limits.maxReviewCycles,
                 maxReviewAttempts = limits.maxReviewCycles + 1,
             ),
+            startedAtMillis = nowProvider(),
         )
         // SIVE Phase 1.4: bounded, classified retries; prevents duplicate repairs of one task.
         // (The scope key is bound below, once the workspace path is resolved.)
         val retryGate = RetryGate()
+        var currentVerificationPartKey: String? = null
         var replanAttempts = 0
         var lastReplanProgressSignature: String? = null
+        var consecutiveAutoUnblocks = 0
+        var lastUnblockProgressSignature: String? = null
         val emittedStartedSteps = mutableSetOf<String>()
 
         try {
@@ -692,6 +696,7 @@ class AutonomousSupervisorEngine(
                         )
                         sessionActiveExecutionMs = 0L
                         windowStartedAt = nowProvider()
+                        verificationCycle.resetClock(nowProvider())
                     } else if (limits.pauseOnDurationBudgetExceeded) {
                         val budgetCheckpoint = checkpointManager.buildCheckpoint(
                             taskId = taskId,
@@ -1240,6 +1245,36 @@ class AutonomousSupervisorEngine(
                             replanAttempts++
                             appendFollowUpSteps(task, team, allSteps, advisorFollowUps, "Advisor identified missing requirements")
                             continue
+                        } else if (limits.autoRecoverFromBlocks && consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks) {
+                            val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                            if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                consecutiveAutoUnblocks = 0
+                            }
+                            lastUnblockProgressSignature = currentSig
+                            consecutiveAutoUnblocks++
+                            val unblocked = performAutonomousUnblock(
+                                task = task,
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                reason = "Exceeded max replan attempts (${limits.maxReplanAttempts}) with remaining missing requirements.",
+                                attempt = consecutiveAutoUnblocks,
+                                verificationCycle = verificationCycle,
+                                retryGate = retryGate,
+                                retryScopeKey = retryScopeKey,
+                            )
+                            if (unblocked) {
+                                replanAttempts = 0
+                                lastReplanProgressSignature = null
+                                appendFollowUpSteps(
+                                    task,
+                                    team,
+                                    allSteps,
+                                    advisorFollowUps,
+                                    "Supervisor auto-unblock #$consecutiveAutoUnblocks: addressing remaining missing requirements",
+                                )
+                                continue
+                            }
+                            return blockTask(task, "Exceeded max replan attempts (${limits.maxReplanAttempts}) with remaining missing requirements.")
                         } else {
                             return blockTask(task, "Exceeded max replan attempts (${limits.maxReplanAttempts}) with remaining missing requirements.")
                         }
@@ -1248,6 +1283,39 @@ class AutonomousSupervisorEngine(
                     // Deterministic Completion Verifier found missing deliverables/tests/reviews -> auto-replan!
                     val progressSignature = "${allSteps.count { it.status == StepStatus.COMPLETED }}:${taskStore.listVerificationEvidenceForTask(taskId).size}:${collabStore.listReviewsForTask(taskId).size}"
                     if (replanAttempts > 0 && lastReplanProgressSignature == progressSignature) {
+                        if (limits.autoRecoverFromBlocks && consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks) {
+                            val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                            if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                consecutiveAutoUnblocks = 0
+                            }
+                            lastUnblockProgressSignature = currentSig
+                            consecutiveAutoUnblocks++
+                            val unblocked = performAutonomousUnblock(
+                                task = task,
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                reason = "Zero forward progress across replan cycles. Remaining gaps: ${missing.joinToString(" | ")}",
+                                attempt = consecutiveAutoUnblocks,
+                                verificationCycle = verificationCycle,
+                                retryGate = retryGate,
+                                retryScopeKey = retryScopeKey,
+                            )
+                            if (unblocked) {
+                                replanAttempts = 0
+                                lastReplanProgressSignature = null
+                                val followUpSteps = buildRemediationSteps(task, team, allSteps, missing, requiredDeliverableFiles)
+                                if (followUpSteps.isNotEmpty()) {
+                                    appendFollowUpSteps(
+                                        task,
+                                        team,
+                                        allSteps,
+                                        followUpSteps,
+                                        "Supervisor auto-unblock #$consecutiveAutoUnblocks (root-cause diagnosis required): ${missing.joinToString("; ")}",
+                                    )
+                                    continue
+                                }
+                            }
+                        }
                         return blockTask(task, "Stopped safely: zero forward progress across consecutive recovery/replan cycles. Remaining gaps: ${missing.joinToString(" | ")}")
                     }
                     if (replanAttempts < limits.maxReplanAttempts) {
@@ -1258,6 +1326,39 @@ class AutonomousSupervisorEngine(
                         if (followUpSteps.isNotEmpty()) {
                             appendFollowUpSteps(task, team, allSteps, followUpSteps, "Missing completion criteria: ${missing.joinToString("; ")}")
                             continue
+                        }
+                    }
+                    if (limits.autoRecoverFromBlocks && consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks) {
+                        val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                        if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                            consecutiveAutoUnblocks = 0
+                        }
+                        lastUnblockProgressSignature = currentSig
+                        consecutiveAutoUnblocks++
+                        val unblocked = performAutonomousUnblock(
+                            task = task,
+                            project = project,
+                            workspaceDir = workspaceDir,
+                            reason = "Verification incomplete: ${missing.joinToString(" | ")}",
+                            attempt = consecutiveAutoUnblocks,
+                            verificationCycle = verificationCycle,
+                            retryGate = retryGate,
+                            retryScopeKey = retryScopeKey,
+                        )
+                        if (unblocked) {
+                            replanAttempts = 0
+                            lastReplanProgressSignature = null
+                            val followUpSteps = buildRemediationSteps(task, team, allSteps, missing, requiredDeliverableFiles)
+                            if (followUpSteps.isNotEmpty()) {
+                                appendFollowUpSteps(
+                                    task,
+                                    team,
+                                    allSteps,
+                                    followUpSteps,
+                                    "Supervisor auto-unblock #$consecutiveAutoUnblocks: ${missing.joinToString("; ")}",
+                                )
+                                continue
+                            }
                         }
                     }
                     return blockTask(task, "Verification incomplete: ${missing.joinToString(" | ")}")
@@ -1622,6 +1723,12 @@ class AutonomousSupervisorEngine(
 
                     // Handle Reviewer Rejection -> schedule corrective Dev fix + Re-Review!
                     if (runningStep.requiresReview && !output.reviewApproved) {
+                        val stepPartKey = runningStep.partId ?: runningStep.stepId
+                        if (currentVerificationPartKey != null && currentVerificationPartKey != stepPartKey) {
+                            verificationCycle.resetForNewCycle(nowProvider())
+                        }
+                        currentVerificationPartKey = stepPartKey
+
                         // A reviewer that says "approved" but supplies no real test evidence is not a
                         // code defect: there is nothing for the developer to fix. Scheduling a dev
                         // repair round would find no file to change, waste the entire repair budget
@@ -1629,7 +1736,30 @@ class AutonomousSupervisorEngine(
                         // truthful diagnosis is that verification evidence is missing.
                         val missingEvidenceReason = missingTestEvidenceReason(verificationOutcome, output.summary)
                         if (missingEvidenceReason != null) {
-                            val evidenceRecheck = verificationCycle.beginEvidenceRecheck()
+                            var evidenceRecheck = verificationCycle.beginEvidenceRecheck(nowProvider())
+                            if (!evidenceRecheck.allowed && (limits.autoRecoverFromBlocks || limits.autoContinueAfterCheckpoint) &&
+                                consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks
+                            ) {
+                                val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                                if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                    consecutiveAutoUnblocks = 0
+                                }
+                                lastUnblockProgressSignature = currentSig
+                                consecutiveAutoUnblocks++
+                                val unblocked = performAutonomousUnblock(
+                                    task = task,
+                                    project = project,
+                                    workspaceDir = workspaceDir,
+                                    reason = "$missingEvidenceReason Escalated: ${evidenceRecheck.reason}",
+                                    attempt = consecutiveAutoUnblocks,
+                                    verificationCycle = verificationCycle,
+                                    retryGate = retryGate,
+                                    retryScopeKey = retryScopeKey,
+                                )
+                                if (unblocked) {
+                                    evidenceRecheck = verificationCycle.beginEvidenceRecheck(nowProvider())
+                                }
+                            }
                             if (!evidenceRecheck.allowed) {
                                 taskStore.upsertStep(
                                     runningStep.copy(
@@ -1682,22 +1812,115 @@ class AutonomousSupervisorEngine(
                             file = runningStep.targetFiles.firstOrNull(),
                             blocking = true,
                         )
-                        val rejectionRecord = verificationCycle.recordReview(approved = false, findings = listOf(finding))
+                        var rejectionRecord = verificationCycle.recordReview(
+                            approved = false,
+                            findings = listOf(finding),
+                            nowMillis = nowProvider(),
+                        )
+                        if (!rejectionRecord.allowed && (limits.autoRecoverFromBlocks || limits.autoContinueAfterCheckpoint) &&
+                            consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks
+                        ) {
+                            val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                            if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                consecutiveAutoUnblocks = 0
+                            }
+                            lastUnblockProgressSignature = currentSig
+                            consecutiveAutoUnblocks++
+                            val unblocked = performAutonomousUnblock(
+                                task = task,
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                reason = "Review cycle escalation: ${rejectionRecord.reason}",
+                                attempt = consecutiveAutoUnblocks,
+                                verificationCycle = verificationCycle,
+                                retryGate = retryGate,
+                                retryScopeKey = retryScopeKey,
+                            )
+                            if (unblocked) {
+                                rejectionRecord = verificationCycle.recordReview(
+                                    approved = false,
+                                    findings = listOf(finding),
+                                    nowMillis = nowProvider(),
+                                )
+                            }
+                        }
                         if (!rejectionRecord.allowed) {
                             return blockTask(task, "Review cycle escalation: ${rejectionRecord.reason}")
                         }
                         if (!retryGate.tryClaim(retryScopeKey)) {
-                            return blockTask(
-                                task,
-                                "A review repair for this task is already in flight; refusing to start a duplicate retry.",
-                            )
+                            retryGate.release(retryScopeKey)
+                            if (!retryGate.tryClaim(retryScopeKey)) {
+                                return blockTask(
+                                    task,
+                                    "A review repair for this task is already in flight; refusing to start a duplicate retry.",
+                                )
+                            }
                         }
-                        val repairReservation = verificationCycle.beginRepair()
+                        var repairReservation = verificationCycle.beginRepair(nowProvider())
+                        if (!repairReservation.allowed && (limits.autoRecoverFromBlocks || limits.autoContinueAfterCheckpoint) &&
+                            consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks
+                        ) {
+                            val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                            if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                consecutiveAutoUnblocks = 0
+                            }
+                            lastUnblockProgressSignature = currentSig
+                            consecutiveAutoUnblocks++
+                            val unblocked = performAutonomousUnblock(
+                                task = task,
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                reason = "Review cycle escalation: ${repairReservation.reason}",
+                                attempt = consecutiveAutoUnblocks,
+                                verificationCycle = verificationCycle,
+                                retryGate = retryGate,
+                                retryScopeKey = retryScopeKey,
+                            )
+                            if (unblocked) {
+                                verificationCycle.recordReview(
+                                    approved = false,
+                                    findings = listOf(finding),
+                                    nowMillis = nowProvider(),
+                                )
+                                retryGate.tryClaim(retryScopeKey)
+                                repairReservation = verificationCycle.beginRepair(nowProvider())
+                            }
+                        }
                         if (!repairReservation.allowed) {
                             retryGate.release(retryScopeKey)
                             return blockTask(task, "Review cycle escalation: ${repairReservation.reason}")
                         }
-                        val expansion = verificationCycle.checkExpansion(2)
+                        var expansion = verificationCycle.checkExpansion(2, nowProvider())
+                        if (!expansion.allowed && (limits.autoRecoverFromBlocks || limits.autoContinueAfterCheckpoint) &&
+                            consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks
+                        ) {
+                            val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                            if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                consecutiveAutoUnblocks = 0
+                            }
+                            lastUnblockProgressSignature = currentSig
+                            consecutiveAutoUnblocks++
+                            val unblocked = performAutonomousUnblock(
+                                task = task,
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                reason = "Review cycle escalation: ${expansion.reason}",
+                                attempt = consecutiveAutoUnblocks,
+                                verificationCycle = verificationCycle,
+                                retryGate = retryGate,
+                                retryScopeKey = retryScopeKey,
+                            )
+                            if (unblocked) {
+                                verificationCycle.recordReview(
+                                    approved = false,
+                                    findings = listOf(finding),
+                                    nowMillis = nowProvider(),
+                                )
+                                retryGate.tryClaim(retryScopeKey)
+                                verificationCycle.beginRepair(nowProvider())
+                                expansion = verificationCycle.checkExpansion(2, nowProvider())
+                            }
+                        }
                         if (!expansion.allowed) {
                             retryGate.release(retryScopeKey)
                             return blockTask(task, "Review cycle escalation: ${expansion.reason}")
@@ -1802,6 +2025,11 @@ class AutonomousSupervisorEngine(
 
                     // Record review approval if review step passed
                     if (runningStep.requiresReview && output.reviewApproved) {
+                        // A review passed: reset the verification cycle budget & auto-unblock counter
+                        // so subsequent parts start with a clean cycle clock and repair budget.
+                        verificationCycle.resetForNewCycle(nowProvider())
+                        currentVerificationPartKey = null
+                        consecutiveAutoUnblocks = 0
                         val implAgentId = allSteps.lastOrNull { it.stepId in runningStep.dependencies && it.assignedAgentId != agentProfile.agentId }?.assignedAgentId
                             ?: teamProfiles.firstOrNull { "code" in it.capabilities && it.agentId != agentProfile.agentId }?.agentId
                             ?: "agent-02"
@@ -2191,6 +2419,42 @@ class AutonomousSupervisorEngine(
                         }
 
                         RecoveryStrategyKind.BLOCK_NEEDS_ATTENTION -> {
+                            if (limits.autoRecoverFromBlocks && consecutiveAutoUnblocks < limits.maxConsecutiveAutoUnblocks) {
+                                val currentSig = computeTaskProgressSignature(taskId, allSteps)
+                                if (lastUnblockProgressSignature != null && lastUnblockProgressSignature != currentSig) {
+                                    consecutiveAutoUnblocks = 0
+                                }
+                                lastUnblockProgressSignature = currentSig
+                                consecutiveAutoUnblocks++
+                                val unblocked = performAutonomousUnblock(
+                                    task = task,
+                                    project = project,
+                                    workspaceDir = workspaceDir,
+                                    reason = recoveryPlan.reason,
+                                    attempt = consecutiveAutoUnblocks,
+                                    verificationCycle = verificationCycle,
+                                    retryGate = retryGate,
+                                    retryScopeKey = retryScopeKey,
+                                )
+                                if (unblocked) {
+                                    recoveryEngine.resetProviderFailures(agentProfile.providerId)
+                                    recoveryEngine.clearFailedModelsForStep(runningStep.stepId)
+                                    val unblockHint = "[SUPERVISOR AUTO-UNBLOCK #$consecutiveAutoUnblocks] Previous execution hit a blocker: ${recoveryPlan.reason}. Diagnose the root cause, adjust your approach, and complete the step cleanly."
+                                    val updatedCtx = if (runningStep.inputContext.contains("[SUPERVISOR AUTO-UNBLOCK")) {
+                                        runningStep.inputContext.substringBefore("[SUPERVISOR AUTO-UNBLOCK").trim() + "\n\n$unblockHint"
+                                    } else {
+                                        (runningStep.inputContext.trim() + "\n\n$unblockHint").trim()
+                                    }
+                                    taskStore.upsertStep(
+                                        runningStep.copy(
+                                            status = StepStatus.READY,
+                                            retryCount = 0,
+                                            inputContext = updatedCtx,
+                                        ),
+                                    )
+                                    continue
+                                }
+                            }
                             if (isSpvStep) spvConnectionStates[taskId] = ModelConnectionState.DISCONNECTED
                             else devConnectionStates[taskId] = ModelConnectionState.DISCONNECTED
                             taskStore.upsertStep(runningStep.copy(status = StepStatus.BLOCKED, outputSummary = recoveryPlan.reason))
@@ -2295,29 +2559,48 @@ class AutonomousSupervisorEngine(
         val resumed = mutableListOf<String>()
         for (task in taskStore.listAllTasks()) {
             if (task.ownerStopRequested || task.pauseRequested) continue
+            val isRecoverableBlock = task.status == PersistentTaskStatus.BLOCKED &&
+                limits.autoRecoverFromBlocks &&
+                !isHardOwnerBlock(task)
             if (task.status == PersistentTaskStatus.COMPLETED ||
                 task.status == PersistentTaskStatus.CANCELLED ||
                 task.status == PersistentTaskStatus.PAUSED ||
                 task.status == PersistentTaskStatus.FAILED ||
-                task.status == PersistentTaskStatus.BLOCKED
+                (task.status == PersistentTaskStatus.BLOCKED && !isRecoverableBlock)
             ) continue
             if (task.taskId in activeSupervisedTasks) continue
             // Skip legacy unplanned tasks with 0 steps (e.g. sample tasks from TaskManager)
             if (taskStore.listStepsForTask(task.taskId).isEmpty() && task.status != PersistentTaskStatus.RECOVERING) continue
 
-            if (task.taskId in expiredLeaseTasks || task.status == PersistentTaskStatus.QUEUED || task.status == PersistentTaskStatus.RECOVERING || task.status == PersistentTaskStatus.READY) {
-                // Reset any abandoned RUNNING steps back to READY (never resetting COMPLETED steps)
-                taskStore.findStaleRunningSteps(task.taskId).forEach { staleStep ->
-                    if (taskStore.findIdempotency(staleStep.idempotencyKey) == null) {
-                        taskStore.upsertStep(staleStep.copy(status = StepStatus.READY))
+            if (isRecoverableBlock || task.taskId in expiredLeaseTasks || task.status == PersistentTaskStatus.QUEUED || task.status == PersistentTaskStatus.RECOVERING || task.status == PersistentTaskStatus.READY) {
+                // Reset any abandoned RUNNING (or recoverable BLOCKED/FAILED) steps back to READY (never resetting COMPLETED steps)
+                taskStore.listStepsForTask(task.taskId).forEach { st ->
+                    val shouldReset = st.status == StepStatus.RUNNING ||
+                        (isRecoverableBlock && (st.status == StepStatus.BLOCKED || st.status == StepStatus.FAILED))
+                    if (shouldReset && taskStore.findIdempotency(st.idempotencyKey) == null) {
+                        taskStore.upsertStep(st.copy(status = StepStatus.READY, retryCount = 0))
                     }
+                }
+                if (isRecoverableBlock) {
+                    taskStore.upsertTask(
+                        task.copy(
+                            status = PersistentTaskStatus.RECOVERING,
+                            lastError = null,
+                            executionLeaseOwner = null,
+                            updatedAt = now,
+                        ),
+                    )
                 }
                 recoveryEngine.recordDecision(
                     SupervisorDecisionRecord(
                         taskId = task.taskId,
                         decisionType = SupervisorDecisionType.TASK_RESUMED,
-                        reason = "Bounded reconciliation detected eligible active/expired-lease task; resuming autonomously.",
-                        evidence = "status=${task.status}, expiredLease=${task.taskId in expiredLeaseTasks}",
+                        reason = if (isRecoverableBlock) {
+                            "Bounded reconciliation auto-unblocked stalled/blocked task (${task.lastError ?: "unknown"}) and resumed autonomously."
+                        } else {
+                            "Bounded reconciliation detected eligible active/expired-lease task; resuming autonomously."
+                        },
+                        evidence = "status=${task.status}, expiredLease=${task.taskId in expiredLeaseTasks}, autoUnblock=$isRecoverableBlock",
                         actionTaken = "Resume superviseTask(${task.taskId})",
                         result = "RESUMED",
                     ),
@@ -2790,6 +3073,137 @@ class AutonomousSupervisorEngine(
         if (!isMissingEvidence) return null
         if (!ReviewProtocol.parse(reviewerOutput).approved) return null
         return "Verification evidence missing: ${details.trim()}"
+    }
+
+    /**
+     * Returns true if a task is blocked on a hard owner/security boundary that MUST NOT be
+     * auto-unblocked without explicit user action (owner approval, stop/pause, or budget cap).
+     */
+    fun isHardOwnerBlock(task: TaskEntity): Boolean {
+        if (task.ownerStopRequested || task.pauseRequested) return true
+        if (hasPendingOwnerApproval(task.taskId)) return true
+        val err = task.lastError.orEmpty()
+        if (err.contains("owner approval", ignoreCase = true)) return true
+        if (err.contains("budget limit", ignoreCase = true)) return true
+        if (err.contains("invalid api key", ignoreCase = true)) return true
+        if (err.contains("missing api key", ignoreCase = true)) return true
+        if (err.contains("unauthorized", ignoreCase = true)) return true
+        if (err.contains("authentication", ignoreCase = true)) return true
+        if (err.contains("No enabled agents", ignoreCase = true)) return true
+        if (err.contains("Circular dependency", ignoreCase = true)) return true
+        return false
+    }
+
+    private fun computeTaskProgressSignature(taskId: String, steps: List<TaskStepEntity>): String =
+        "${steps.count { it.status == StepStatus.COMPLETED }}:" +
+            "${taskStore.listVerificationEvidenceForTask(taskId).size}:" +
+            "${collabStore.listReviewsForTask(taskId).size}"
+
+    /**
+     * Supervisor-managed autonomous unblock routine.
+     *
+     * Instead of abandoning an unfinished goal when a verification cycle ceiling, repair limit,
+     * replan limit, or transient provider exhaustion is hit, the Supervisor checkpoints progress,
+     * resets the verification cycle budget & retry gate, waits a bounded cooldown (respecting
+     * owner stop/pause/approval at every slice), and lets execution continue cleanly.
+     */
+    private suspend fun performAutonomousUnblock(
+        task: TaskEntity,
+        project: ProjectEntity,
+        workspaceDir: File,
+        reason: String,
+        attempt: Int,
+        verificationCycle: VerificationCycleBudget,
+        retryGate: RetryGate,
+        retryScopeKey: String,
+    ): Boolean {
+        val freshBefore = taskStore.getTask(task.taskId) ?: return false
+        if (freshBefore.ownerStopRequested || freshBefore.pauseRequested ||
+            freshBefore.status == PersistentTaskStatus.CANCELLED ||
+            freshBefore.status == PersistentTaskStatus.PAUSED ||
+            hasPendingOwnerApproval(task.taskId)
+        ) {
+            return false
+        }
+
+        val sanitizedReason = SecretSanitizer.sanitize(reason)
+        val cp = checkpointManager.buildCheckpoint(
+            taskId = task.taskId,
+            stepId = task.currentStepId ?: "auto-unblock-$attempt",
+            workspaceDir = workspaceDir,
+            modifiedFiles = emptyList(),
+            contextSummary = "Supervisor auto-unblock #$attempt after blocker: $sanitizedReason",
+        )
+        taskStore.insertCheckpoint(cp)
+        taskStore.insertTaskEvent(
+            TaskEventEntity(
+                taskId = task.taskId,
+                stepId = task.currentStepId,
+                eventType = "SUPERVISOR_AUTO_UNBLOCK",
+                eventPayload = "Auto-unblock #$attempt/${limits.maxConsecutiveAutoUnblocks}: $sanitizedReason",
+            ),
+        )
+        recoveryEngine.recordDecision(
+            SupervisorDecisionRecord(
+                taskId = task.taskId,
+                stepId = task.currentStepId,
+                decisionType = SupervisorDecisionType.TASK_RESUMED,
+                reason = "Autonomous Supervisor unblock #$attempt: $sanitizedReason",
+                evidence = "attempt=$attempt/${limits.maxConsecutiveAutoUnblocks}",
+                actionTaken = "Reset verification cycle budget, preserve checkpoints, apply cooldown, and resume work toward goal",
+                result = "UNBLOCKED",
+            ),
+        )
+        updateMetrics(task.taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+        updateSnapshot(
+            taskId = task.taskId,
+            status = SupervisorOperationalStatus.RECOVERING,
+            detail = "Auto-unblocking (#$attempt): ${sanitizedReason.take(160)}",
+            activePhase = "RECOVERING",
+        )
+        onStepLifecycleUpdate(
+            StepLifecycleUpdate(
+                projectId = project.projectId,
+                taskId = task.taskId,
+                stepId = task.currentStepId ?: "auto-unblock-$attempt",
+                stepTitle = task.title,
+                agentId = "agent-01",
+                agentDisplayName = "Supervisor",
+                phase = "AUTO_UNBLOCK",
+                detail = "ตรวจพบจุดติดขัด (${sanitizedReason.take(180)}) — Supervisor กำลังรีเซ็ตรอบตรวจสอบและปลดบล็อกอัตโนมัติ (รอบที่ $attempt/${limits.maxConsecutiveAutoUnblocks}) เพื่อทำงานต่อจนกว่าจะบรรลุเป้าหมายครับ",
+            ),
+        )
+
+        // Bounded cooldown so we never spin in a tight loop, while remaining responsive to owner stop/pause.
+        val backoffMs = (limits.autoUnblockBaseBackoffMs * attempt).coerceIn(0L, 60_000L)
+        var remainingMs = backoffMs
+        while (remainingMs > 0L && currentCoroutineContext().isActive) {
+            val slice = minOf(remainingMs, 5_000L)
+            delayFn(slice)
+            remainingMs -= slice
+            val latest = taskStore.getTask(task.taskId)
+            if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
+                latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED ||
+                hasPendingOwnerApproval(task.taskId)
+            ) {
+                return false
+            }
+            taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
+        }
+
+        verificationCycle.resetForNewCycle(nowProvider())
+        retryGate.release(retryScopeKey)
+        taskStore.getTask(task.taskId)?.let { latest ->
+            taskStore.upsertTask(
+                latest.copy(
+                    status = PersistentTaskStatus.RUNNING,
+                    lastError = null,
+                    lastHeartbeatAt = nowProvider(),
+                    updatedAt = nowProvider(),
+                ),
+            )
+        }
+        return true
     }
 
     private fun blockTask(task: TaskEntity, reason: String): TaskEntity {

@@ -579,6 +579,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var githubAuthProcess: Process? = null
     private var githubAuthJob: kotlinx.coroutines.Job? = null
     private var teamCycleJob: kotlinx.coroutines.Job? = null
+    private var autoResumeJob: kotlinx.coroutines.Job? = null
+    private var consecutiveAutoResumeCount: Int = 0
     private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<AgentSlot, kotlinx.coroutines.Job>()
     private val pendingTeamDirectives = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val teamProjectChats = mutableMapOf<String, MutableList<GroupChatMessage>>()
@@ -871,6 +873,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             livenessMonitor = persistentLivenessMonitor,
             limits = com.jarves.mh.multiagent.supervisor.RecoveryLimitsConfig(
                 autoContinueAfterCheckpoint = true,
+                autoRecoverFromBlocks = true,
             ),
             mcpManager = mcpConnectionManager,
             resourceManager = resourceManager,
@@ -923,7 +926,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 updateAgentActivity(AgentSlot.AGENT_1, ActivityType.PLANNING, upd.stepTitle, "แผนพร้อมแล้ว กำลังส่งต่องาน")
                             }
                         }
-                        "REMEDIATION" -> {
+                        "REMEDIATION", "AUTO_UNBLOCK" -> {
                             val supName = agentNameFor(AgentSlot.AGENT_1)
                             appendAgentLiveLog(AgentSlot.AGENT_1, upd.detail)
                             appendProjectTeamMessage(
@@ -3978,8 +3981,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val label = interrupted.first().localizedLabel(getApplication())
                 _state.update { it.copy(toastMessage = str(R.string.vm_stack_resume_after_network, label)) }
             }
-            if (!state.teamIsRunning && state.teamIsPaused && !state.isRunning) {
-                runCatching { resumeTeamWork() }
+            if (!state.teamIsRunning && !state.isRunning) {
+                if (state.teamIsPaused) {
+                    runCatching { resumeTeamWork() }
+                } else if (state.teamContinuousConfig.autoResume) {
+                    val activeProj = state.activeTeamProject
+                    if (activeProj != null) {
+                        val recoverable = withContext(Dispatchers.IO) {
+                            orqenTaskStore.listTasksForProject(activeProj.id).firstOrNull { t ->
+                                !t.ownerStopRequested && !t.pauseRequested &&
+                                    t.status in setOf(
+                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+                                    ) &&
+                                    !autonomousSupervisorEngine.isHardOwnerBlock(t) &&
+                                    orqenTaskStore.listStepsForTask(t.taskId).isNotEmpty()
+                            }
+                        }
+                        if (recoverable != null) {
+                            activeSupervisedTaskId = recoverable.taskId
+                            runCatching { resumeTeamWork() }
+                        }
+                    }
+                }
             }
         }
     }
@@ -7552,6 +7579,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Supervisor Check-and-Confirm Flow:
         // When Owner presses Start, SPV inspects pending/unfinished tasks + workspace files,
         // reports them in Group Chat, and asks Owner to confirm ("โอเค / ทำต่อ") before delegating to the team!
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = viewModelScope.launch {
             val supName = agentNameFor(AgentSlot.AGENT_1)
@@ -7683,6 +7713,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingStartConfirmation = null
         _state.update { it.copy(teamAwaitingStartConfirmation = false) }
 
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = viewModelScope.launch {
             var serviceStarted = false
@@ -7812,6 +7845,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
+                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId)
             }
         }
     }
@@ -7849,6 +7883,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     fun pauseTeamWork() {
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
         pendingStartConfirmation = null
@@ -7870,10 +7907,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeTeamWork() {
+        autoResumeJob?.cancel()
+        autoResumeJob = null
         val activeProj = _state.value.activeTeamProject
-        val tid = activeSupervisedTaskId ?: activeProj?.let { proj ->
+        val resumableStatuses = setOf(
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+        )
+        val tid = activeSupervisedTaskId?.takeIf { id ->
+            val t = orqenTaskStore.getTask(id)
+            t != null && !t.ownerStopRequested && t.status in resumableStatuses &&
+                (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+        } ?: activeProj?.let { proj ->
             orqenTaskStore.listTasksForProject(proj.id)
-                .firstOrNull { it.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED && !it.ownerStopRequested }
+                .firstOrNull { t ->
+                    !t.ownerStopRequested && t.status in resumableStatuses &&
+                        (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+                }
                 ?.taskId
         }
         if (tid != null && activeProj != null) {
@@ -7883,25 +7937,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var serviceStarted = false
                 try {
                     val task = withContext(Dispatchers.IO) { orqenTaskStore.getTask(tid) }
-                    if (task != null && !task.ownerStopRequested && task.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED) {
+                    val canResumeTask = task != null && !task.ownerStopRequested && task.status in resumableStatuses &&
+                        (task.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(task))
+                    if (canResumeTask && task != null) {
                         val team = withContext(Dispatchers.IO) {
-                            orqenTaskStore.upsertTask(
-                                task.copy(
-                                    pauseRequested = false,
-                                    status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                                    updatedAt = System.currentTimeMillis(),
-                                ),
-                            )
+                            orqenTaskStore.runInTransaction {
+                                // Reset any stuck/interrupted steps back to READY while preserving all COMPLETED steps!
+                                orqenTaskStore.listStepsForTask(tid).forEach { st ->
+                                    if (st.status == com.jarves.mh.multiagent.persistence.StepStatus.BLOCKED ||
+                                        st.status == com.jarves.mh.multiagent.persistence.StepStatus.FAILED ||
+                                        st.status == com.jarves.mh.multiagent.persistence.StepStatus.RUNNING
+                                    ) {
+                                        orqenTaskStore.upsertStep(
+                                            st.copy(
+                                                status = com.jarves.mh.multiagent.persistence.StepStatus.READY,
+                                                retryCount = 0,
+                                            ),
+                                        )
+                                    }
+                                }
+                                orqenTaskStore.upsertTask(
+                                    task.copy(
+                                        pauseRequested = false,
+                                        status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                                        lastError = null,
+                                        executionLeaseOwner = null,
+                                        updatedAt = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
                             syncTeamProfilesForProject(activeProj)
                         }
-                        _state.update { it.copy(teamIsRunning = true, teamIsPaused = false, runningTeamProjectId = activeProj.id) }
+                        _state.update {
+                            it.copy(
+                                teamIsRunning = true,
+                                teamIsPaused = false,
+                                runningTeamProjectId = activeProj.id,
+                                teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                                teamBannerMessage = null,
+                                teamBannerDetail = null,
+                            )
+                        }
                         startTeamForegroundService(activeProj.name, "Resuming autonomous task $tid")
                         serviceStarted = true
-                        withContext(Dispatchers.IO) {
+                        val resumedResult = withContext(Dispatchers.IO) {
                             autonomousSupervisorEngine.superviseTask(
                                 taskId = tid,
                                 team = team,
                                 parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
+                            )
+                        }
+                        if (resumedResult != null) {
+                            if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                                consecutiveAutoResumeCount = 0
+                                notifyTeamTaskCompleted(activeProj.name, formatTeamTaskCompletionNotifDetail(activeProj.name, resumedResult.title))
+                            }
+                            appendProjectTeamMessage(
+                                projectId = activeProj.id,
+                                senderSlot = AgentSlot.AGENT_1,
+                                senderName = agentNameFor(AgentSlot.AGENT_1),
+                                text = formatTeamTaskCompletionMessage(activeProj.name, resumedResult.title, resumedResult.taskId, resumedResult.status, resumedResult.lastError),
+                                messageType = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                                    GroupMessageType.COMPLETION_REPORT
+                                } else {
+                                    GroupMessageType.PROGRESS_UPDATE
+                                },
+                                workStatus = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) "Done" else null,
                             )
                         }
                     } else {
@@ -7926,6 +8027,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (serviceStarted) {
                         stopTeamForegroundService()
                     }
+                    maybeScheduleAutoResumeForProject(activeProj, tid)
                 }
             }
             return
@@ -7934,7 +8036,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         startTeamWork()
     }
 
+    /**
+     * Automatically resumes an unfinished project task after a bounded cooldown whenever execution
+     * stopped due to a recoverable block or unexpected interruption (never when owner stopped,
+     * paused, completed, or hit a hard approval/budget boundary).
+     */
+    private fun maybeScheduleAutoResumeForProject(project: Project, taskId: String?) {
+        if (!_state.value.teamContinuousConfig.autoResume) return
+        if (_state.value.teamIsPaused) return
+        if (taskId.isNullOrBlank()) return
+        val maxAutoResumes = 8
+        autoResumeJob?.cancel()
+        autoResumeJob = viewModelScope.launch {
+            val task = withContext(Dispatchers.IO) { orqenTaskStore.getTask(taskId) } ?: return@launch
+            if (task.ownerStopRequested || task.pauseRequested) return@launch
+            if (task.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED ||
+                task.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED ||
+                task.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED
+            ) {
+                consecutiveAutoResumeCount = 0
+                return@launch
+            }
+            if (autonomousSupervisorEngine.isHardOwnerBlock(task)) return@launch
+            if (consecutiveAutoResumeCount >= maxAutoResumes) {
+                appendProjectTeamMessage(
+                    projectId = project.id,
+                    senderSlot = AgentSlot.AGENT_1,
+                    senderName = agentNameFor(AgentSlot.AGENT_1),
+                    text = if (isThaiUiLanguage()) {
+                        "พยายามกู้คืนและทำงานต่ออัตโนมัติครบ $maxAutoResumes รอบแล้วยังติดปัญหาเดิม (${task.lastError?.take(160) ?: task.status.name}) กดปุ่มดำเนินการต่อหรือพิมพ์ 'ทำงานต่อ' เพื่อเริ่มรอบใหม่ได้ทันทีครับ"
+                    } else {
+                        "Reached $maxAutoResumes automatic recovery cycles without completing (${task.lastError?.take(160) ?: task.status.name}). Tap Resume or type 'continue' to start a new recovery cycle."
+                    },
+                    messageType = GroupMessageType.PROGRESS_UPDATE,
+                )
+                return@launch
+            }
+            consecutiveAutoResumeCount++
+            val cooldownSec = (15L * consecutiveAutoResumeCount).coerceAtMost(60L)
+            appendProjectTeamMessage(
+                projectId = project.id,
+                senderSlot = AgentSlot.AGENT_1,
+                senderName = agentNameFor(AgentSlot.AGENT_1),
+                text = if (isThaiUiLanguage()) {
+                    "เป้าหมายโปรเจกต์ '${project.name}' ยังไม่เสร็จสมบูรณ์ (${task.status.name}) — ระบบจะปลดบล็อกและกลับมาทำงานต่อจาก Checkpoint ล่าสุดโดยอัตโนมัติในอีก ${cooldownSec} วินาที (รอบกู้คืน $consecutiveAutoResumeCount/$maxAutoResumes)..."
+                } else {
+                    "Project '${project.name}' goal is not yet complete (${task.status.name}) — auto-unblocking and resuming from the latest checkpoint in ${cooldownSec}s (recovery $consecutiveAutoResumeCount/$maxAutoResumes)..."
+                },
+                messageType = GroupMessageType.PROGRESS_UPDATE,
+                workStatus = "Working",
+            )
+            kotlinx.coroutines.delay(cooldownSec * 1_000L)
+            val refreshed = withContext(Dispatchers.IO) { orqenTaskStore.getTask(taskId) } ?: return@launch
+            if (refreshed.ownerStopRequested || refreshed.pauseRequested ||
+                refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED ||
+                refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED ||
+                refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED ||
+                _state.value.teamIsRunning || _state.value.teamIsPaused
+            ) {
+                return@launch
+            }
+            activeSupervisedTaskId = taskId
+            resumeTeamWork()
+        }
+    }
+
     fun stopTeamWork() {
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
         pendingStartConfirmation = null
@@ -8044,6 +8214,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = viewModelScope.launch {
             var serviceStarted = false
@@ -8377,6 +8550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
+                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId)
             }
         }
     }

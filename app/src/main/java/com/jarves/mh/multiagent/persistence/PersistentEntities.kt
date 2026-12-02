@@ -51,7 +51,7 @@ object TaskStatusTransitionValidator {
             PersistentTaskStatus.PAUSE_REQUESTED -> to in setOf(PersistentTaskStatus.PAUSED, PersistentTaskStatus.CANCELLED, PersistentTaskStatus.FAILED)
             PersistentTaskStatus.PAUSED -> to in setOf(PersistentTaskStatus.QUEUED, PersistentTaskStatus.READY, PersistentTaskStatus.RUNNING, PersistentTaskStatus.CANCELLED)
             PersistentTaskStatus.RECOVERING -> to in setOf(PersistentTaskStatus.QUEUED, PersistentTaskStatus.RUNNING, PersistentTaskStatus.BLOCKED, PersistentTaskStatus.FAILED, PersistentTaskStatus.CANCELLED)
-            PersistentTaskStatus.BLOCKED -> to in setOf(PersistentTaskStatus.QUEUED, PersistentTaskStatus.READY, PersistentTaskStatus.RUNNING, PersistentTaskStatus.PAUSED, PersistentTaskStatus.FAILED, PersistentTaskStatus.CANCELLED)
+            PersistentTaskStatus.BLOCKED -> to in setOf(PersistentTaskStatus.QUEUED, PersistentTaskStatus.READY, PersistentTaskStatus.RUNNING, PersistentTaskStatus.RECOVERING, PersistentTaskStatus.PAUSED, PersistentTaskStatus.FAILED, PersistentTaskStatus.CANCELLED)
             PersistentTaskStatus.COMPLETED, PersistentTaskStatus.FAILED, PersistentTaskStatus.CANCELLED -> false
         }
     }

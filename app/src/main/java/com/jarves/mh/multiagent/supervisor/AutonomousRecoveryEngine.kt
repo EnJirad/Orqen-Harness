@@ -92,6 +92,17 @@ data class RecoveryLimitsConfig(
     val maxActiveExecutionBudgetMs: Long = 3_600_000L,
     val pauseOnDurationBudgetExceeded: Boolean = true,
     val autoContinueAfterCheckpoint: Boolean = false,
+    /**
+     * When true, recoverable blockers (review-cycle escalation, replan exhaustion, zero-progress
+     * stalls, transient provider/model exhaustion) trigger Supervisor self-healing & auto-unblock
+     * instead of permanently halting the project as BLOCKED. Hard boundaries (owner stop/pause,
+     * pending owner approval, budget limit) are ALWAYS respected.
+     */
+    val autoRecoverFromBlocks: Boolean = false,
+    /** Maximum consecutive unblock cycles with zero forward progress before cooling down / escalating. */
+    val maxConsecutiveAutoUnblocks: Int = 6,
+    /** Base cooldown backoff (ms) before retrying after an autonomous unblock; scales linearly up to 60s. */
+    val autoUnblockBaseBackoffMs: Long = 8_000L,
 )
 
 enum class RecoveryStrategyKind {

@@ -709,14 +709,21 @@ class TeamAgentRunner(
                     resolvedModelId,
                     loopRes.estimatedPromptTokens,
                     loopRes.estimatedCompletionTokens,
-                    isError = false,
+                    isError = loopRes.isIncomplete,
                 )
+                val incompleteClassification = if (loopRes.isIncomplete) {
+                    StructuredErrorClassifier.classify(
+                        message = loopRes.incompleteReason ?: loopRes.finalText,
+                        isIdleStream = true,
+                    )
+                } else null
                 TeamAgentExecutionResult(
                     responseText = loopRes.finalText,
                     writtenFiles = loopRes.modifiedFiles,
-                    isError = false,
-                    isRecoverable = false,
-                    exitCode = 0,
+                    isError = loopRes.isIncomplete,
+                    isRecoverable = loopRes.isIncomplete,
+                    exitCode = if (loopRes.isIncomplete) 1 else 0,
+                    classifiedError = incompleteClassification,
                     toolEvidence = loopRes.toolEvidence,
                     testEvidence = loopRes.testEvidence,
                     buildEvidence = loopRes.buildEvidence,
@@ -739,19 +746,24 @@ class TeamAgentRunner(
                     }
                 }
                 val reply = fullText.toString().trim()
+                val isEmptyReply = reply.isBlank()
                 // When workspace tools are disabled (e.g. strict Chat Mode), NEVER write files!
                 val written = emptyList<String>()
-                providerManager.recordUsage(cfg.id, resolvedModelId, prompt.length / 4, reply.length / 4, isError = false)
+                providerManager.recordUsage(cfg.id, resolvedModelId, prompt.length / 4, reply.length / 4, isError = isEmptyReply)
+                val finalMsg = reply.ifBlank {
+                    "The model returned no content for this step; the step did not produce verified output."
+                }
                 TeamAgentExecutionResult(
                     // Never answer a real work request with a bare "Completed.": an empty model
                     // reply is a failed turn, and reporting it as success hides the failure.
-                    responseText = reply.ifBlank {
-                        "The model returned no content for this step; the step did not produce verified output."
-                    },
+                    responseText = finalMsg,
                     writtenFiles = written,
-                    isError = false,
-                    isRecoverable = false,
-                    exitCode = 0,
+                    isError = isEmptyReply,
+                    isRecoverable = isEmptyReply,
+                    exitCode = if (isEmptyReply) 1 else 0,
+                    classifiedError = if (isEmptyReply) {
+                        StructuredErrorClassifier.classify(finalMsg, isIdleStream = true)
+                    } else null,
                 )
             }
         } catch (timeout: TimeoutCancellationException) {

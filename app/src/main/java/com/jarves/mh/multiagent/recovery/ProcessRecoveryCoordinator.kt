@@ -211,9 +211,31 @@ class ProcessRecoveryCoordinator(
 
     fun stateOf(taskId: String): RecoveryState = taskRecoveryStates[taskId] ?: RecoveryState.ACTIVE
 
-    fun calculateRetryDelayMs(attempt: Int): Long {
+    fun calculateRetryDelayMs(attempt: Int, jitterFraction: Double = 0.0): Long {
         val exp = 2.0.pow((attempt - 1).coerceAtLeast(0).toDouble()).toLong()
-        return min(policy.maxRetryDelayMs, policy.baseRetryDelayMs * exp)
+        val base = min(policy.maxRetryDelayMs, policy.baseRetryDelayMs * exp)
+        if (jitterFraction <= 0.0) return base
+        val clamped = jitterFraction.coerceIn(0.0, 0.5)
+        val offset = ((Math.random() * 2.0 - 1.0) * clamped * base).toLong()
+        return (base + offset).coerceIn(1_000L, policy.maxRetryDelayMs)
+    }
+
+    /**
+     * Distinguishes hard human-intervention blockers (credentials, approval, budget cap)
+     * from recoverable runtime blockers (timeout, review-cycle ceiling, transient failure).
+     */
+    fun isHardUserInterventionBlock(task: TaskEntity): Boolean {
+        if (task.ownerStopRequested || task.pauseRequested) return true
+        if (hasPendingApproval(task.taskId)) return true
+        val err = task.lastError.orEmpty()
+        return err.contains("owner approval", ignoreCase = true) ||
+            err.contains("budget limit", ignoreCase = true) ||
+            err.contains("invalid api key", ignoreCase = true) ||
+            err.contains("missing api key", ignoreCase = true) ||
+            err.contains("unauthorized", ignoreCase = true) ||
+            err.contains("authentication", ignoreCase = true) ||
+            err.contains("No enabled agents", ignoreCase = true) ||
+            err.contains("Circular dependency", ignoreCase = true)
     }
 
     fun reconcileOnStartup(
@@ -259,9 +281,14 @@ class ProcessRecoveryCoordinator(
                 }
             }
 
-            // 2. Tasks awaiting owner approval remain BLOCKED
-            if (hasPendingApproval(task.taskId)) {
-                markTaskBlocked(task, "Awaiting required owner approval before recovery.", cause)
+            // 2. Tasks awaiting owner approval or hard human intervention remain BLOCKED
+            if (hasPendingApproval(task.taskId) || (task.status == PersistentTaskStatus.BLOCKED && isHardUserInterventionBlock(task))) {
+                val blockReason = if (hasPendingApproval(task.taskId)) {
+                    "Awaiting required owner approval before recovery."
+                } else {
+                    task.lastError ?: "Human intervention required before recovery."
+                }
+                markTaskBlocked(task, blockReason, cause)
                 blocked.add(task.taskId)
                 continue
             }
@@ -310,14 +337,23 @@ class ProcessRecoveryCoordinator(
                 continue
             }
 
-            // 6. Reconcile stale steps transactionally (completed steps are NEVER reset!)
+            // 6. Reconcile stale/blocked steps transactionally (completed steps are NEVER reset!)
+            val wasRecoverableBlock = task.status == PersistentTaskStatus.BLOCKED
+            val stepsToReconcile = if (wasRecoverableBlock) {
+                store.listStepsForTask(task.taskId).filter {
+                    it.status == StepStatus.RUNNING || it.status == StepStatus.BLOCKED || it.status == StepStatus.FAILED
+                }
+            } else {
+                staleSteps
+            }
             logRecoveryEvent(task.taskId, RecoveryEventType.PROCESS_INTERRUPTED, "Detected interruption: ${cause.name}")
             store.runInTransaction {
-                staleSteps.forEach { step ->
+                stepsToReconcile.forEach { step ->
                     val alreadyCompleted = store.findIdempotency(step.idempotencyKey) != null
                     store.upsertStep(
                         step.copy(
                             status = if (alreadyCompleted) StepStatus.COMPLETED else StepStatus.READY,
+                            retryCount = if (wasRecoverableBlock && !alreadyCompleted) 0 else step.retryCount,
                             completedAt = if (alreadyCompleted) nowMs else null,
                         ),
                     )
@@ -325,6 +361,7 @@ class ProcessRecoveryCoordinator(
                 store.upsertTask(
                     task.copy(
                         status = PersistentTaskStatus.RECOVERING,
+                        lastError = if (wasRecoverableBlock) null else task.lastError,
                         executionLeaseOwner = null,
                         updatedAt = nowMs,
                     ),
