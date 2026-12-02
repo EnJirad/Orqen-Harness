@@ -41,7 +41,14 @@ object WorkspaceAtomicIo {
 
     const val TEMP_FILE_PREFIX: String = ".orqen.tmp."
 
-    fun isInternalTempFile(fileName: String): Boolean = fileName.startsWith(TEMP_FILE_PREFIX)
+    fun isInternalTempFile(fileName: String): Boolean =
+        fileName.startsWith(TEMP_FILE_PREFIX) || fileName.contains(".orqen-tmp-")
+
+    fun computeSha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(bytes)
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     fun writeTextAtomic(workspaceRoot: File, relativePath: String, content: String): File {
         val cleanRel = relativePath.trim().removePrefix("/")

@@ -975,7 +975,13 @@ private fun UniverseProjectDetailPanel(
                 Agent3DOrbAvatar(icon = Icons.Default.Hub, accent = accent, sizeDp = 42.dp)
                 Column(Modifier.weight(1f)) {
                     Text(project.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("/team_workspaces/${project.slug}", color = Color(0xFF94A3B8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "/team_workspaces/${project.id} (PRoot: /workspace/${com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.sanitizeGuestSlug(project.slug)})",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OrqenStatusBadge(node.statusLabel, accent)
                 IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {

@@ -536,10 +536,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     private val pendingTeamImageFiles = java.util.concurrent.ConcurrentLinkedQueue<File>()
     val taskManager by lazy {
-        val defaultWs = File(getApplication<Application>().filesDir, "team_workspaces/${TaskManager.DEFAULT_PROJECT_ID}")
-            .apply { mkdirs() }
-            .canonicalFile
-            .absolutePath
+        val defaultWs = com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveForProject(
+            appFilesDir = getApplication<Application>().filesDir,
+            projectId = TaskManager.DEFAULT_PROJECT_ID,
+            projectSlug = TaskManager.DEFAULT_PROJECT_ID,
+        ).hostDir.absolutePath
         TaskManager(durableStore = orqenTaskStore, defaultWorkspacePath = defaultWs)
     }
     val continuousSupervisor = ContinuousSupervisor()
@@ -547,7 +548,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val autonomousEngine = AutonomousExecutionEngine(fileLockManager)
     private val teamPrefs = application.getSharedPreferences("orqen_team_agents", Context.MODE_PRIVATE)
     private val teamChatManager = TeamChatManager(application, "default_team")
-    val gitCoordinator = GitCoordinator(File(application.filesDir, "workspaces"))
+    val gitCoordinator = GitCoordinator(
+        File(
+            application.filesDir,
+            com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.TEAM_WORKSPACES_ROOT_NAME,
+        ),
+    )
     private fun appUpdater(): AppUpdater = AppUpdater(
         getApplication(),
         if (BuildConfig.DEBUG) preferences.debugUpdateManifestUrl else "",
@@ -8798,7 +8804,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         notifyTeamTaskCompleted(activeProj.name, notifSummary)
                         if (_state.value.teamAutoPushGitEnabled) {
-                            pushTeamProjectToGit(isAuto = true)
+                            pushTeamProjectToGit(
+                                isAuto = true,
+                                testsPassed = true,
+                                reviewApproved = true,
+                            )
                         }
                     }
                 }
@@ -9295,9 +9305,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resolveTeamCanonicalWorkspace(project: Project): com.jarves.mh.multiagent.workspace.CanonicalWorkspace =
+        com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveForProject(
+            appFilesDir = getApplication<Application>().filesDir,
+            projectId = project.id,
+            projectSlug = project.slug,
+        )
+
+    fun teamGitCoordinatorFor(project: Project): GitCoordinator =
+        GitCoordinator(resolveTeamCanonicalWorkspace(project).hostDir)
+
+    fun teamGitHubSyncCoordinatorFor(project: Project): com.jarves.mh.multiagent.git.GitHubSyncCoordinator =
+        com.jarves.mh.multiagent.git.GitHubSyncCoordinator(resolveTeamCanonicalWorkspace(project).hostDir)
+
+    private fun isHostGitAvailable(): Boolean = runCatching {
+        val proc = ProcessBuilder("git", "--version").redirectErrorStream(true).start()
+        proc.waitFor() == 0
+    }.getOrDefault(false)
+
     private fun detectTeamProjectGitRemote(projectId: String): Boolean {
         if (teamGitPrefs.getString("git_url_$projectId", "").orEmpty().isNotBlank()) return true
-        val gitConfig = File(getApplication<Application>().filesDir, "team_workspaces/$projectId/.git/config")
+        val workspaceDir = com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveForProject(
+            appFilesDir = getApplication<Application>().filesDir,
+            projectId = projectId,
+            ensureCreated = false,
+        ).hostDir
+        val gitConfig = File(workspaceDir, ".git/config")
         if (!gitConfig.isFile) return false
         return runCatching { gitConfig.readText().contains("[remote \"origin\"]") }.getOrDefault(false)
     }
@@ -9326,9 +9359,136 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun pushTeamProjectToGit(gitUrl: String? = null, apiKey: String? = null, isAuto: Boolean = false) {
+    fun commitTeamProjectLocally(commitMessage: String = "", onDone: (String) -> Unit = {}) {
+        val project = _state.value.activeTeamProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = runCatching {
+                val canonical = resolveTeamCanonicalWorkspace(project)
+                val cleanMsg = commitMessage.trim().ifBlank { "chore: local checkpoint for ${project.name}" }
+                if (isHostGitAvailable() && File(canonical.hostDir, ".git").exists()) {
+                    val res = com.jarves.mh.multiagent.git.LocalFirstGitEngine(canonical.hostDir)
+                        .createLocalCheckpointCommit(commitMessage = cleanMsg)
+                    if (res.success) res.message else "${res.message} ${res.errorDetails}".trim()
+                } else {
+                    val installed = installer.installedRuntime()
+                    val escMsg = cleanMsg.replace("'", "'\"'\"'")
+                    val script = buildString {
+                        appendLine("set -e")
+                        appendLine("if [ ! -d .git ]; then git init -b main || git init; fi")
+                        appendLine("git config user.name \"ORQEN AI Team\" || true")
+                        appendLine("git config user.email \"orqen@local\" || true")
+                        appendLine("if [ -n \"\$(git ls-files -u 2>/dev/null)\" ]; then echo 'Blocked: unresolved merge conflicts exist.'; exit 2; fi")
+                        appendLine("git add -A")
+                        appendLine("if git diff --cached --quiet; then echo 'Working tree clean; no new changes to commit.'; exit 0; fi")
+                        appendLine("git commit -m '$escMsg'")
+                        appendLine("SHA=\$(git rev-parse --short HEAD 2>/dev/null || echo '')")
+                        appendLine("echo \"Created local commit \$SHA\"")
+                    }
+                    val outFile = File(getApplication<Application>().cacheDir, "team-git-commit-${System.nanoTime()}.log")
+                    val proc = installer.process(
+                        proot = installed.proot,
+                        rootfs = installed.rootfs,
+                        workspace = canonical.hostDir,
+                        environment = emptyMap(),
+                        guestCommand = listOf("/bin/sh", "-lc", script),
+                        guestWorkspacePath = canonical.guestMountPath,
+                        emulateHardLinks = false,
+                        outputFile = outFile,
+                    )
+                    val exit = proc.waitFor()
+                    val rawLog = runCatching { outFile.readText().trim() }.getOrDefault("")
+                    runCatching { outFile.delete() }
+                    if (exit == 0) {
+                        rawLog.lines().lastOrNull { it.isNotBlank() } ?: "Local commit completed."
+                    } else {
+                        "Local commit blocked/failed: ${rawLog.lines().lastOrNull { it.isNotBlank() } ?: "exit code $exit"}"
+                    }
+                }
+            }.getOrElse { err ->
+                "Local commit failed: ${err.message?.take(120) ?: err.javaClass.simpleName}"
+            }
+            withContext(Dispatchers.Main) {
+                _state.update { it.copy(toastMessage = summary) }
+                onDone(summary)
+            }
+        }
+    }
+
+    fun safePullTeamProjectFromGit(onDone: (String) -> Unit = {}) {
+        val project = _state.value.activeTeamProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = runCatching {
+                val canonical = resolveTeamCanonicalWorkspace(project)
+                if (isHostGitAvailable() && File(canonical.hostDir, ".git").exists()) {
+                    val pullRes = com.jarves.mh.multiagent.git.LocalFirstGitEngine(canonical.hostDir)
+                        .safePullFromRemote("origin")
+                    pullRes.message
+                } else if (!File(canonical.hostDir, ".git").exists()) {
+                    "Workspace is not a Git repository yet."
+                } else {
+                    val installed = installer.installedRuntime()
+                    val script = buildString {
+                        appendLine("set -e")
+                        appendLine("if ! git remote get-url origin >/dev/null 2>&1; then echo 'No remote repository configured.'; exit 0; fi")
+                        appendLine("DIRTY=\$(git status --porcelain=v1)")
+                        appendLine("if [ -n \"\$DIRTY\" ]; then echo 'Pull blocked: uncommitted local changes exist. Commit or review local changes first.'; exit 2; fi")
+                        appendLine("git fetch origin")
+                        appendLine("BRANCH=\$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)")
+                        appendLine("if ! git rev-parse --verify \"origin/\$BRANCH\" >/dev/null 2>&1; then echo \"Remote branch origin/\$BRANCH not found.\"; exit 0; fi")
+                        appendLine("git pull --ff-only origin \"\$BRANCH\"")
+                    }
+                    val outFile = File(getApplication<Application>().cacheDir, "team-git-pull-${System.nanoTime()}.log")
+                    val proc = installer.process(
+                        proot = installed.proot,
+                        rootfs = installed.rootfs,
+                        workspace = canonical.hostDir,
+                        environment = emptyMap(),
+                        guestCommand = listOf("/bin/sh", "-lc", script),
+                        guestWorkspacePath = canonical.guestMountPath,
+                        emulateHardLinks = false,
+                        outputFile = outFile,
+                    )
+                    val exit = proc.waitFor()
+                    val rawLog = runCatching { outFile.readText().trim() }.getOrDefault("")
+                    runCatching { outFile.delete() }
+                    if (exit == 0) {
+                        rawLog.lines().lastOrNull { it.isNotBlank() } ?: "Pull completed cleanly."
+                    } else {
+                        rawLog.lines().lastOrNull { it.isNotBlank() } ?: "Safe pull declined/failed (exit $exit)."
+                    }
+                }
+            }.getOrElse { err ->
+                "Safe pull failed: ${err.message?.take(120) ?: err.javaClass.simpleName}"
+            }
+            withContext(Dispatchers.Main) {
+                _state.update { it.copy(toastMessage = summary) }
+                onDone(summary)
+            }
+        }
+    }
+
+    fun pushTeamProjectToGit(
+        gitUrl: String? = null,
+        apiKey: String? = null,
+        isAuto: Boolean = false,
+        testsPassed: Boolean = false,
+        reviewApproved: Boolean = false,
+    ) {
         val project = _state.value.activeTeamProject ?: return
         if (_state.value.teamGitPushRunning) return
+
+        val pushPolicy = com.jarves.mh.multiagent.git.GitPushAuthorizationPolicy(
+            autoPushEnabled = _state.value.teamAutoPushGitEnabled,
+            explicitUserApproval = !isAuto,
+            testsPassed = testsPassed,
+            reviewApproved = reviewApproved,
+        )
+        if (!pushPolicy.isPushAuthorized()) {
+            if (!isAuto) {
+                _state.update { it.copy(toastMessage = pushPolicy.denialReason()) }
+            }
+            return
+        }
 
         val savedUrl = gitUrl?.trim()?.takeIf { it.isNotBlank() }
             ?: teamGitPrefs.getString("git_url_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
@@ -9361,10 +9521,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val installed = installer.installedRuntime()
-                val workspace = File(getApplication<Application>().filesDir, "team_workspaces/${project.id}")
-                    .apply { mkdirs() }
-                    .canonicalFile
-                val safeSlug = project.slug.lowercase().replace(Regex("[^a-z0-9-]"), "-").trim('-').ifBlank { "team-project" }
+                val canonical = resolveTeamCanonicalWorkspace(project)
+                val workspace = canonical.hostDir
 
                 // Inject API key / PAT safely into https URL only inside the push command (never logged)
                 val authRemoteUrl = if (!savedUrl.isNullOrBlank() && !savedKey.isNullOrBlank() && savedUrl.startsWith("https://") && !savedUrl.contains("@")) {
@@ -9379,6 +9537,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("if [ ! -d .git ]; then git init -b main || git init; fi")
                     appendLine("git config user.name \"ORQEN AI Team\" || true")
                     appendLine("git config user.email \"orqen@local\" || true")
+                    appendLine("if [ -n \"\$(git ls-files -u 2>/dev/null)\" ]; then echo 'Push blocked: unresolved merge conflicts exist.' >&2; exit 2; fi")
                     if (!authRemoteUrl.isNullOrBlank()) {
                         val esc = authRemoteUrl.replace("'", "'\"'\"'")
                         appendLine("if git remote get-url origin >/dev/null 2>&1; then git remote set-url origin '$esc'; else git remote add origin '$esc'; fi")
@@ -9395,7 +9554,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workspace = workspace,
                     environment = emptyMap(),
                     guestCommand = listOf("/bin/sh", "-lc", script),
-                    guestWorkspacePath = "/workspace/$safeSlug",
+                    guestWorkspacePath = canonical.guestMountPath,
                     emulateHardLinks = false,
                     outputFile = outFile,
                 )
@@ -9504,9 +9663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== PHASE F: TEAM WORKSPACE FILE MANAGEMENT ====================
 
     private fun teamWorkspaceRoot(project: Project): File =
-        File(getApplication<Application>().filesDir, "team_workspaces/${project.id}")
-            .apply { mkdirs() }
-            .canonicalFile
+        resolveTeamCanonicalWorkspace(project).hostDir
 
     private fun safeTeamWorkspaceFile(project: Project, relPath: String): File? {
         val root = teamWorkspaceRoot(project)
@@ -10121,7 +10278,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val out = runCatching {
                 val installed = installer.installedRuntime()
-                val workspace = File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").apply { mkdirs() }
+                val canonical = resolveTeamCanonicalWorkspace(project)
+                val workspace = canonical.hostDir
                 val outputFile = File(getApplication<Application>().cacheDir, "team-term-${System.nanoTime()}.log")
                 val proc = installer.process(
                     installed.proot,
@@ -10129,7 +10287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workspace,
                     emptyMap(),
                     listOf("/usr/bin/bash", "-lc", command),
-                    guestWorkspacePath = "/workspace/${project.slug}",
+                    guestWorkspacePath = canonical.guestMountPath,
                     outputFile = outputFile,
                 )
                 try {
@@ -10455,7 +10613,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             syncTeamForegroundNotification(project.name)
             try {
-                val workspaceDir = File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").apply { mkdirs() }
+                val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
+                val workspaceDir = canonicalWorkspace.hostDir
                 val teamStatusSummary = enabledAgents.joinToString("\n") { a ->
                     "- ${a.config.name} (${a.config.role.title}): ${if (a.isWorking) "กำลังทำงาน (${a.activityState.lastAction})" else "พักรออยู่"}"
                 }
@@ -11337,7 +11496,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stopTeamWork()
             return
         }
-        val workspaceDir = File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").apply { mkdirs() }
+        val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
+        val workspaceDir = canonicalWorkspace.hostDir
         var initialGreetingSent = false
 
         try {
@@ -11472,7 +11632,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     // Developer (Agent 2) codes / fixes real files in workspaceDir while CEO rests
                     clearAgentLiveLog(coder.config.slot)
-                    appendAgentLiveLog(coder.config.slot, "Round $round started in /team_workspaces/${project.slug}")
+                    appendAgentLiveLog(
+                        coder.config.slot,
+                        "Round $round started in /team_workspaces/${canonicalWorkspace.projectId} (PRoot: ${canonicalWorkspace.guestMountPath})",
+                    )
                     updateAgentActivity(
                         coder.config.slot,
                         if (lastFeedback == null) ActivityType.WRITING_CODE else ActivityType.FIXING_BUG,

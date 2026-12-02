@@ -436,8 +436,12 @@ fun LocalGitStatusDialog(
     diffLoading: Boolean,
     selectedDiffRelPath: String?,
     selectedDiffText: String,
+    gitActionMessage: String? = null,
+    gitActionRunning: Boolean = false,
     onRefreshGitStatus: () -> Unit,
     onInspectDiff: (relPath: String?) -> Unit,
+    onCommitLocalOnly: ((commitMessage: String) -> Unit)? = null,
+    onSafePull: (() -> Unit)? = null,
     onRequestCommitAndPush: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -617,11 +621,64 @@ fun LocalGitStatusDialog(
                         )
                     }
                 }
+
+                if (!gitActionMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = gitActionMessage,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+
+                if (onCommitLocalOnly != null || onSafePull != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (onCommitLocalOnly != null) {
+                            OutlinedButton(
+                                enabled = !gitActionRunning &&
+                                    !gitPushRunning &&
+                                    !status.hasMergeConflicts &&
+                                    status.changes.isNotEmpty(),
+                                onClick = { onCommitLocalOnly("") },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Commit Local", fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onSafePull != null) {
+                            OutlinedButton(
+                                enabled = !gitActionRunning && !gitPushRunning && (hasGitRemote || status.hasRemote),
+                                onClick = onSafePull,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Safe Pull", fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
-                enabled = !gitPushRunning && !status.hasMergeConflicts && (status.changes.isNotEmpty() || status.commitsAhead > 0),
+                enabled = !gitActionRunning &&
+                    !gitPushRunning &&
+                    !status.hasMergeConflicts &&
+                    (status.changes.isNotEmpty() || status.commitsAhead > 0),
                 onClick = onRequestCommitAndPush,
             ) {
                 Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))

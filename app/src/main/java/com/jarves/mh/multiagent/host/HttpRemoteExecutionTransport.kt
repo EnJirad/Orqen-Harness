@@ -2,6 +2,11 @@ package com.jarves.mh.multiagent.host
 
 import com.jarves.mh.multiagent.persistence.ExecutionMode
 import com.jarves.mh.multiagent.persistence.PersistentTaskStatus
+import com.jarves.mh.multiagent.workspace.CanonicalWorkspace
+import com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver
+import com.jarves.mh.multiagent.workspace.RemoteArtifactApplyResult
+import com.jarves.mh.multiagent.workspace.RemoteArtifactFile
+import com.jarves.mh.multiagent.workspace.WorkspaceAtomicIo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -145,6 +150,68 @@ class HttpRemoteExecutionTransport(
                 sizeBytes = o.optLong("size_bytes"),
             )
         }
+    }
+
+    fun fetchArtifactContent(taskId: String, artifactId: String): ByteArray? {
+        return runCatching {
+            val conn = (URL("$normalizedBase/v1/tasks/$taskId/artifacts/$artifactId/content").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                val tok = bearerTokenProvider().trim()
+                if (tok.isNotEmpty()) setRequestProperty("Authorization", "Bearer $tok")
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) return@runCatching null
+                conn.inputStream.use { it.readBytes() }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Downloads remote execution artifacts for [taskId], verifies SHA-256 integrity when provided,
+     * and atomically applies them into [workspace.hostDir] so the local Files tab, editor, and Git
+     * immediately observe the real files on disk.
+     */
+    fun syncArtifactsToLocalWorkspace(
+        taskId: String,
+        workspace: CanonicalWorkspace,
+    ): RemoteArtifactApplyResult {
+        val entries = fetchArtifacts(taskId)
+        val validFiles = mutableListOf<RemoteArtifactFile>()
+        val rejected = linkedMapOf<String, String>()
+
+        for (entry in entries) {
+            val bytes = fetchArtifactContent(taskId, entry.artifactId)
+            if (bytes == null) {
+                rejected[entry.relativePath] = "Failed to download artifact content (${entry.artifactId})"
+                continue
+            }
+            val expectedSha = entry.sha256.trim().lowercase()
+            if (expectedSha.length == 64 && expectedSha.all { it in '0'..'9' || it in 'a'..'f' }) {
+                val actualSha = WorkspaceAtomicIo.computeSha256(bytes)
+                if (actualSha != expectedSha) {
+                    rejected[entry.relativePath] = "SHA-256 mismatch (expected $expectedSha, got $actualSha)"
+                    continue
+                }
+            }
+            validFiles += RemoteArtifactFile(
+                relativePath = entry.relativePath,
+                content = bytes,
+            )
+        }
+
+        val applyResult = CanonicalWorkspaceResolver.applyRemoteArtifacts(
+            workspace = workspace,
+            artifacts = validFiles,
+        )
+        return RemoteArtifactApplyResult(
+            appliedPaths = applyResult.appliedPaths,
+            rejectedPaths = rejected + applyResult.rejectedPaths,
+        )
     }
 
     override fun ping(): Boolean {

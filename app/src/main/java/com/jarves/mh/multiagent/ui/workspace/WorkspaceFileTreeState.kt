@@ -1,6 +1,7 @@
 package com.jarves.mh.multiagent.ui.workspace
 
 import com.jarves.mh.multiagent.persistence.WorkspacePathValidator
+import com.jarves.mh.multiagent.workspace.WorkspaceAtomicIo
 import java.io.File
 
 data class WorkspaceFileNode(
@@ -235,7 +236,7 @@ object WorkspaceFileTreeLoader {
         val name = entry.name
         if (entry.isDirectory) return name in ignoredDirs
         if (name in ignoredFiles) return true
-        if (name.contains(LocalWorkspaceFileWatcher.TEMP_FILE_MARKER)) return true
+        if (name.contains(LocalWorkspaceFileWatcher.TEMP_FILE_MARKER) || WorkspaceAtomicIo.isInternalTempFile(name)) return true
         return false
     }
 }

@@ -178,6 +178,8 @@ fun TeamWorkspaceScreen(
     onSendGroupMessageWithImages: ((text: String, type: GroupMessageType, targetSlot: AgentSlot?, imageUris: List<Uri>) -> Unit)? = null,
     onClearGroupChat: () -> Unit = {},
     onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
+    onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
+    onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
     onInstallApk: (String) -> Unit = {},
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
     onToggleAutoPushGit: (Boolean) -> Unit = {},
@@ -233,7 +235,14 @@ fun TeamWorkspaceScreen(
     var chatInitialScrollDone by rememberSaveable(project.id) { mutableStateOf(false) }
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
-    val workspaceDir = remember(project.id) { File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() }.canonicalFile }
+    val canonicalWorkspace = remember(project.id, project.slug) {
+        com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveForProject(
+            appFilesDir = context.filesDir,
+            projectId = project.id,
+            projectSlug = project.slug,
+        )
+    }
+    val workspaceDir = canonicalWorkspace.hostDir
 
     BackHandler {
         if (showLiveLogsOverlay) {
@@ -497,7 +506,10 @@ fun TeamWorkspaceScreen(
                     gitPushRunning = gitPushRunning,
                     autoPushGitEnabled = autoPushGitEnabled,
                     onPushToGit = onPushToGit,
+                    onCommitLocalCheckpoint = onCommitLocalCheckpoint,
+                    onSafePullFromGit = onSafePullFromGit,
                     onInstallApk = onInstallApk,
+                    onSaveAbsoluteFileCopy = onSaveAbsoluteFileCopy,
                     onUploadFiles = onUploadTeamFiles,
                     onCreateFolder = onCreateTeamFolder,
                     onRenameEntry = onRenameTeamEntry,
@@ -510,7 +522,7 @@ fun TeamWorkspaceScreen(
 
                 TeamWorkspaceTab.TERMINAL -> TeamTerminalTab(
                     projectName = project.name,
-                    projectSlug = project.slug,
+                    projectSlug = canonicalWorkspace.guestSlug,
                     output = teamTerminalOutput,
                     isRunning = teamTerminalRunning,
                     collaborationEvents = collaborationEvents,
@@ -575,7 +587,7 @@ fun TeamWorkspaceScreen(
                     )
                 } else TeamDashboardScreen(
                     teamName = project.name,
-                    workspacePath = "/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})",
+                    workspacePath = "/team_workspaces/${canonicalWorkspace.projectId} (PRoot: ${canonicalWorkspace.guestMountPath})",
                     projects = projects,
                     soloProjects = soloProjects,
                     activeProject = project,
@@ -663,6 +675,8 @@ private fun TeamFilesTab(
     gitPushRunning: Boolean = false,
     autoPushGitEnabled: Boolean = false,
     onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
+    onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
+    onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
     onInstallApk: (String) -> Unit = {},
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
     onUploadFiles: (parentRelPath: String, uris: List<Uri>, onDone: () -> Unit) -> Unit = { _, _, _ -> },
@@ -721,6 +735,8 @@ private fun TeamFilesTab(
     var selectedDiffRelPath by remember { mutableStateOf<String?>(null) }
     var selectedDiffText by remember { mutableStateOf("") }
     var diffLoading by remember { mutableStateOf(false) }
+    var gitActionRunning by remember { mutableStateOf(false) }
+    var gitActionMessage by remember { mutableStateOf<String?>(null) }
 
     val filesListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -859,6 +875,8 @@ private fun TeamFilesTab(
             diffLoading = diffLoading,
             selectedDiffRelPath = selectedDiffRelPath,
             selectedDiffText = selectedDiffText,
+            gitActionMessage = gitActionMessage,
+            gitActionRunning = gitActionRunning,
             onRefreshGitStatus = {
                 coroutineScope.launch {
                     gitStatusSnapshot = withContext(Dispatchers.IO) {
@@ -875,6 +893,36 @@ private fun TeamFilesTab(
                     }
                     selectedDiffText = diff.ifBlank { "(No diff available for selection)" }
                     diffLoading = false
+                }
+            },
+            onCommitLocalOnly = { msg ->
+                gitActionRunning = true
+                gitActionMessage = null
+                onCommitLocalCheckpoint(msg) { resultMsg ->
+                    gitActionRunning = false
+                    gitActionMessage = resultMsg
+                    watcher.requestImmediateResync()
+                    refreshTick++
+                    coroutineScope.launch {
+                        gitStatusSnapshot = withContext(Dispatchers.IO) {
+                            LocalGitStatusReader.inspect(workspaceDir)
+                        }
+                    }
+                }
+            },
+            onSafePull = {
+                gitActionRunning = true
+                gitActionMessage = null
+                onSafePullFromGit { resultMsg ->
+                    gitActionRunning = false
+                    gitActionMessage = resultMsg
+                    watcher.requestImmediateResync()
+                    refreshTick++
+                    coroutineScope.launch {
+                        gitStatusSnapshot = withContext(Dispatchers.IO) {
+                            LocalGitStatusReader.inspect(workspaceDir)
+                        }
+                    }
                 }
             },
             onRequestCommitAndPush = {

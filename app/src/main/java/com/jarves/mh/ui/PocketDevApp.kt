@@ -2844,6 +2844,8 @@ private fun RootScreenHost(
                                 },
                                 onClearGroupChat = viewModel::clearTeamChat,
                                 onPushToGit = { url, apiKey -> viewModel.pushTeamProjectToGit(url, apiKey) },
+                                onCommitLocalCheckpoint = viewModel::commitTeamProjectLocally,
+                                onSafePullFromGit = viewModel::safePullTeamProjectFromGit,
                                 onInstallApk = viewModel::installTeamApk,
                                 onSaveAbsoluteFileCopy = viewModel::saveAbsoluteFileCopy,
                                 onToggleAutoPushGit = viewModel::setTeamAutoPushGitEnabled,

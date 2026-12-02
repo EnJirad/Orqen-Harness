@@ -1,6 +1,7 @@
 package com.jarves.mh.multiagent.ui.workspace
 
 import com.jarves.mh.multiagent.persistence.WorkspacePathValidator
+import com.jarves.mh.multiagent.workspace.WorkspaceAtomicIo
 import java.io.Closeable
 import java.io.File
 import java.nio.file.FileSystems
@@ -444,7 +445,7 @@ class LocalWorkspaceFileWatcher(
         if (segments.any { it in ignoredDirs }) return true
         val leaf = segments.lastOrNull().orEmpty()
         if (leaf in ignoredFiles) return true
-        if (leaf.contains(TEMP_FILE_MARKER)) return true
+        if (leaf.contains(TEMP_FILE_MARKER) || WorkspaceAtomicIo.isInternalTempFile(leaf)) return true
         return false
     }
 

@@ -26,10 +26,10 @@ CanonicalWorkspaceResolver.resolveForProject(filesDir, project.id, project.slug)
 
 | Component | File | Observed Path / Behavior | Status |
 |---|---|---|---|
-| Files Tab & Preview | `TeamWorkspaceScreen.kt` | `File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() }.canonicalFile`; Dashboard `workspacePath` updated to `/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})` | **FIXED (Part 2)** |
+| Files Tab & Preview | `TeamWorkspaceScreen.kt` | Uses `CanonicalWorkspaceResolver.resolveForProject(context.filesDir, project.id, project.slug)` for `workspaceDir`, `TeamTerminalTab` guest slug, and `TeamDashboardScreen` `workspacePath` | **FIXED (Part 2 + Part 3)** |
 | Agent Runner | `TeamAgentRunner.kt:110-139` | Self-heal fallback previously used `team_workspaces/$safeSlug` instead of `project.id` | **FIXED (Part 1)** via `CanonicalWorkspaceResolver.resolveSafeHostWorkspace` |
 | Workspace Tools | `WorkspaceToolExecutor.kt` | Operated on passed `workspaceDir` using non-atomic `writeText`; lacked `rename_file` | **FIXED (Part 1)** to use `WorkspaceAtomicIo` + added `rename_file`/`move_file` |
-| PRoot Mount | `RuntimeInstaller.kt:2023-2080` | Binds `effectiveHostWorkspace:/workspace/<slug>` | Canonical when caller passes `CanonicalWorkspace.hostDir` |
-| Git Coordinator | `MainViewModel.kt:550` | Instantiates `GitCoordinator(File(filesDir, "workspaces"))` (non-team root) | Flagged for Part 3 / ViewModel wiring |
-| GitHub Sync | `GitHubSyncCoordinator.kt` | Previously combined `add`, `commit`, and `push` in `pushCheckpoint` with no local-only staging/diff or pull guard | **FIXED (Part 1)** via `LocalFirstGitEngine`; read-only UI inspector wired in **Part 2** via `LocalGitStatusReader` |
-| Remote Execution | `ExecutionHost.kt` | Control-plane abstraction had no local artifact application helper | **FIXED (Part 1)** via `CanonicalWorkspaceResolver.applyRemoteArtifacts` |
+| PRoot Mount | `RuntimeInstaller.kt:2023-2080` | Binds `effectiveHostWorkspace:/workspace/<slug>` | Canonical when caller passes `CanonicalWorkspace.hostDir` + `guestMountPath` |
+| ViewModel & Terminal | `MainViewModel.kt`, `AiUniverse3DScreen.kt`, `PocketDevApp.kt` | Replaced `workspaces` root on `gitCoordinator`, unified `teamWorkspaceRoot`, `taskManager`, `runTeamTerminalCommand`, `pushTeamProjectToGit`, `runTeamCycle`, `commitTeamProjectLocally`, `safePullTeamProjectFromGit` on `CanonicalWorkspaceResolver`; aligned `AiUniverse3DScreen` display | **FIXED (Part 3)** |
+| GitHub Sync | `GitHubSyncCoordinator.kt`, `WorkspaceSyncUiComponents.kt` | Separated local inspection/diff/commit from gated push + safe pull guard; wired `Commit Local` & `Safe Pull` in `LocalGitStatusDialog` | **FIXED (Part 1 + Part 2 + Part 3)** |
+| Remote Execution | `ExecutionHost.kt`, `HttpRemoteExecutionTransport.kt` | Added `fetchArtifactContent` + `syncArtifactsToLocalWorkspace` with SHA-256 verification and `CanonicalWorkspaceResolver.applyRemoteArtifacts` | **FIXED (Part 1 + Part 3)** |
