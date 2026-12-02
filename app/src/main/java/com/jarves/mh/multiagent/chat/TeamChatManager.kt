@@ -124,6 +124,7 @@ class TeamChatManager(context: Context, private val teamId: String) {
         workStatus: String? = null,
         workDetails: List<String> = emptyList(),
         imagePaths: List<String> = emptyList(),
+        apkFilePath: String? = null,
     ): GroupChatMessage {
         val msg = GroupChatMessage(
             senderSlot = senderSlot,
@@ -137,6 +138,7 @@ class TeamChatManager(context: Context, private val teamId: String) {
             workStatus = workStatus,
             workDetails = workDetails,
             imagePaths = imagePaths,
+            apkFilePath = apkFilePath,
         )
         val current = _messages.value.toMutableList()
         current.add(msg)

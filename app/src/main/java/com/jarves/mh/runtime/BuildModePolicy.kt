@@ -15,6 +15,28 @@ object BuildModePolicy {
     var githubOnly: Boolean = false
 
     /**
+     * True once an on-device Android build has failed on this phone and ORQEN automatically
+     * switched to GitHub Actions permanently for all subsequent builds & tests.
+     */
+    @Volatile
+    var deviceFallbackToGitHub: Boolean = false
+
+    /** Diagnostic reason why this device was automatically moved to GitHub Actions. */
+    @Volatile
+    var deviceFallbackReason: String? = null
+
+    fun markDeviceRequiresGitHubBuild(reason: String) {
+        githubOnly = true
+        deviceFallbackToGitHub = true
+        deviceFallbackReason = reason.trim().take(240).ifBlank { "Local on-device build failed" }
+    }
+
+    fun clearDeviceFallback() {
+        deviceFallbackToGitHub = false
+        deviceFallbackReason = null
+    }
+
+    /**
      * Matches any invocation of `gradle` or `./gradlew` (including `bash gradlew`, `sh ./gradlew`,
      * `/usr/bin/gradle`, `timeout 15m gradle ...`, etc.) while never blocking `git`, `gh`, or file
      * inspection commands that merely mention `build.gradle.kts` as a filename.

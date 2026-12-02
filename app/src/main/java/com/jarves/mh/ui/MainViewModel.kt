@@ -842,8 +842,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             manager.startAutoReconnectMonitor()
-            // Restore the exclusive build mode before any agent can run a command.
-            com.jarves.mh.runtime.BuildModePolicy.githubOnly = preferences.buildApkOnGitHub
+            // Restore the exclusive build mode (including persistent device-level auto-fallback) before any agent runs.
+            val effectiveGitHubOnly = preferences.buildApkOnGitHub || preferences.devicePrefersGitHubBuild
+            if (effectiveGitHubOnly && !preferences.buildApkOnGitHub) {
+                preferences.buildApkOnGitHub = true
+            }
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = effectiveGitHubOnly
+            if (preferences.devicePrefersGitHubBuild) {
+                com.jarves.mh.runtime.BuildModePolicy.markDeviceRequiresGitHubBuild(
+                    preferences.localBuildFailureReason.ifBlank { "Previous on-device build failed" },
+                )
+            }
             // One shared Web Intelligence Engine for every agent. The Jina key is optional: when it
             // is absent the engine still reads pages directly and reports search as unconfigured.
             com.jarves.mh.runtime.WebIntelligenceProvider.install(getApplication()) {
@@ -1245,7 +1254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoInstallMissingTools = preferences.autoInstallMissingTools,
             interruptedDevStacks = com.jarves.mh.runtime.DevStackResumeState.interrupted(getApplication<Application>()),
             keepAliveInBackground = preferences.keepAliveInBackground,
-            buildApkOnGitHub = preferences.buildApkOnGitHub,
+            buildApkOnGitHub = preferences.buildApkOnGitHub || preferences.devicePrefersGitHubBuild,
             // Only people updating from an earlier version get the dialog; a new install has nothing "new".
             showWhatsNew = preferences.onboardingComplete && preferences.whatsNewSeenVersionCode < BuildConfig.VERSION_CODE,
             backupFeatureSeen = preferences.backupFeatureSeen,
@@ -2477,16 +2486,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // coroutine cancellation (which skips `.also { }`), so `finally` owns the release.
             try {
                 runCatching {
-                    // GitHub Actions mode is exclusive: when the Owner enabled it, this build runs
-                    // in CI or it fails. It must never silently fall back to the phone toolchain.
-                    if (_state.value.buildApkOnGitHub && task != "clean") {
+                    // GitHub Actions mode is exclusive: when the Owner enabled it (or device auto-switched),
+                    // this build runs in CI or it fails. It must never silently fall back to the phone toolchain.
+                    if ((_state.value.buildApkOnGitHub || com.jarves.mh.runtime.BuildModePolicy.githubOnly) && task != "clean") {
                         val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
                             ?: error("No Gradle project found for the GitHub Actions build")
-                        val ciApk = buildApkViaGitHub(ciWorkspace, task)
+                        val ciResult = buildApkViaGitHubDetailed(ciWorkspace, task, project.name)
+                        if (ciResult.requiresGitHubAuth) {
+                            pendingGitHubAutoBuild = PendingGitHubAutoBuild(
+                                workspace = ciWorkspace,
+                                projectName = project.name,
+                                task = task,
+                                isTeamFlow = false,
+                            )
+                            error(
+                                ciResult.error ?: if (isThaiUiLanguage()) {
+                                    "กรุณาเชื่อมต่อ GitHub ในหน้า Settings ก่อน ระบบจะสร้าง Repo และบิลด์บน GitHub Actions ให้อัตโนมัติ"
+                                } else {
+                                    "Please connect GitHub in Settings first so ORQEN can auto-create the repo and build on GitHub Actions."
+                                },
+                            )
+                        }
+                        val ciApk = ciResult.apkFile
                             ?: error(
-                                "GitHub Actions build failed. 'Build APK on GitHub' is enabled, so the " +
-                                    "on-device toolchain was not used. Check the Actions log, then retry " +
-                                    "or turn the setting off to build locally.",
+                                ciResult.error ?: (
+                                    "GitHub Actions build failed. 'Build APK on GitHub' is enabled, so the " +
+                                        "on-device toolchain was not used. Check the Actions log, then retry " +
+                                        "or turn the setting off to build locally."
+                                    ),
                             )
                         finalExitCode = 0
                         finalOutput = "Built on GitHub Actions"
@@ -2614,6 +2641,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     finalExitCode = exitCode
                     finalOutput = buildOutput
                     if (androidBuildStopRequested) throw java.util.concurrent.CancellationException("Build cancelled")
+                    if (exitCode != 0 && task != "clean") {
+                        val localDiag = diagnoseAndroidBuildFailure(buildOutput, exitCode)
+                        val fallback = handleLocalBuildFailureFallbackToGitHub(
+                            workspace = workspace,
+                            projectName = project.name,
+                            task = task,
+                            failureReason = localDiag,
+                            isTeamFlow = false,
+                        )
+                        if (fallback.apkFile != null) {
+                            finalExitCode = 0
+                            finalOutput = "Local build failed; switched device permanently to GitHub Actions and built APK remotely."
+                            return@runCatching fallback.apkFile
+                        }
+                        error(fallback.error ?: localDiag)
+                    }
                     check(exitCode == 0) {
                         diagnoseAndroidBuildFailure(buildOutput, exitCode)
                     }
@@ -4037,6 +4080,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun setBuildApkOnGitHub(enabled: Boolean) {
         preferences.buildApkOnGitHub = enabled
+        if (!enabled) {
+            preferences.devicePrefersGitHubBuild = false
+            preferences.localBuildFailureReason = ""
+            com.jarves.mh.runtime.BuildModePolicy.clearDeviceFallback()
+        }
         com.jarves.mh.runtime.BuildModePolicy.githubOnly = enabled
         _state.update {
             it.copy(
@@ -5342,6 +5390,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 refreshGitHubRepositories()
+                val pending = pendingGitHubAutoBuild
+                if (pending != null) {
+                    pendingGitHubAutoBuild = null
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val isThai = isThaiUiLanguage()
+                        val startMsg = if (isThai) {
+                            "เชื่อมต่อ GitHub สำเร็จ! กำลังสร้าง Repo ชื่อ \"${com.jarves.mh.runtime.GitHubApkBuildService.sanitizeRepoName(pending.projectName)}\" และ Push + รันเทสต์ + บิลด์ APK บน GitHub Actions อัตโนมัติ..."
+                        } else {
+                            "GitHub connected! Auto-creating repo \"${com.jarves.mh.runtime.GitHubApkBuildService.sanitizeRepoName(pending.projectName)}\", pushing, testing, and building APK on GitHub Actions..."
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            _state.update { it.copy(toastMessage = startMsg) }
+                            if (pending.isTeamFlow) {
+                                appendAgentLiveLog(AgentSlot.AGENT_1, startMsg)
+                            }
+                        }
+                        val buildResult = buildApkViaGitHubDetailed(
+                            workspace = pending.workspace,
+                            task = pending.task,
+                            projectName = pending.projectName,
+                        )
+                        withContext(Dispatchers.Main.immediate) {
+                            if (buildResult.apkFile != null) {
+                                val doneMsg = if (isThai) {
+                                    "สร้าง Repo + Push + เทสต์และบิลด์ APK บน GitHub Actions เสร็จสมบูรณ์!"
+                                } else {
+                                    "Repo created, pushed, tested, and APK built on GitHub Actions!"
+                                }
+                                _state.update {
+                                    it.copy(
+                                        androidBuildApkPath = buildResult.apkFile.absolutePath,
+                                        androidBuildApkSizeBytes = buildResult.apkFile.length(),
+                                        toastMessage = doneMsg,
+                                    )
+                                }
+                                if (pending.isTeamFlow) {
+                                    teamChatManager.postMessage(
+                                        senderSlot = AgentSlot.AGENT_1,
+                                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                                        text = doneMsg,
+                                        messageType = GroupMessageType.NORMAL,
+                                        apkFilePath = buildResult.apkFile.absolutePath,
+                                    )
+                                }
+                            } else {
+                                val errMsg = buildResult.error ?: "GitHub Actions build failed"
+                                _state.update { it.copy(toastMessage = errMsg) }
+                                if (pending.isTeamFlow) {
+                                    teamChatManager.postMessage(
+                                        senderSlot = AgentSlot.AGENT_1,
+                                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                                        text = errMsg,
+                                        messageType = GroupMessageType.SYSTEM,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }.onFailure { error ->
                 _state.update {
                     it.copy(
@@ -5492,28 +5599,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+    private data class PendingGitHubAutoBuild(
+        val workspace: File,
+        val projectName: String,
+        val task: String,
+        val isTeamFlow: Boolean,
+    )
+
+    @Volatile
+    private var pendingGitHubAutoBuild: PendingGitHubAutoBuild? = null
+
     /**
-     * Builds the debug APK through GitHub Actions. Returns null when this phone is not able to
-     * do it (GitHub CLI missing, no GitHub remote, CI failure) so callers fall back to the local
-     * PRoot toolchain instead of failing the whole build.
+     * Detailed GitHub Actions build runner. Automatically provisions a new GitHub repository
+     * named after [projectName] when the workspace has no GitHub remote yet (provided `gh` is
+     * authenticated), pushes all code + workflow, runs tests & builds the APK on GitHub Actions,
+     * and downloads the resulting APK artifact.
      */
-    private suspend fun buildApkViaGitHub(
+    private suspend fun buildApkViaGitHubDetailed(
         workspace: File,
         task: String,
+        projectName: String = workspace.name,
         onProgress: (String) -> Unit = {},
-    ): File? = withContext(Dispatchers.IO) {
+    ): com.jarves.mh.runtime.GitHubApkBuildResult = withContext(Dispatchers.IO) {
         if (!runCatching { installer.isGitHubCliInstalled() }.getOrDefault(false)) {
-            onProgress("GitHub CLI is not installed - using the local toolchain.")
-            return@withContext null
+            val msg = if (isThaiUiLanguage()) {
+                "ยังไม่ได้ติดตั้ง GitHub CLI กรุณาเชื่อมต่อ GitHub ในหน้า Settings ก่อน"
+            } else {
+                "GitHub CLI is not installed. Please connect GitHub in Settings first."
+            }
+            onProgress(msg)
+            return@withContext com.jarves.mh.runtime.GitHubApkBuildResult(
+                error = msg,
+                requiresGitHubAuth = true,
+            )
         }
         val service = com.jarves.mh.runtime.GitHubApkBuildService(gitHubApkShell())
-        if (service.repositorySlug(workspace) == null) {
-            onProgress("No GitHub remote in this project - using the local toolchain.")
-            return@withContext null
-        }
         val assembleTask = runCatching { resolveDebugAssembleTask(workspace) }
             .getOrDefault(task.ifBlank { "assembleDebug" })
-        val result = service.build(workspace, assembleTask) { line ->
+        val result = service.build(
+            workspace = workspace,
+            assembleTask = assembleTask,
+            projectName = projectName,
+            autoCreateRepo = true,
+        ) { line ->
             onProgress(line)
             appendAndroidBuildLog(line)
         }
@@ -5522,7 +5650,113 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             appendAndroidBuildLog("GitHub Actions build failed: ${result.error}")
         }
-        result.apkFile
+        result
+    }
+
+    /**
+     * Builds the debug APK through GitHub Actions. Returns the downloaded APK file or null on failure.
+     */
+    private suspend fun buildApkViaGitHub(
+        workspace: File,
+        task: String,
+        projectName: String = workspace.name,
+        onProgress: (String) -> Unit = {},
+    ): File? = buildApkViaGitHubDetailed(workspace, task, projectName, onProgress).apkFile
+
+    /**
+     * Called when an on-device Android build fails while GitHub-only mode was OFF.
+     * Permanently remembers that this device should build & test on GitHub Actions from now on,
+     * enables "Build APK on GitHub", and immediately switches this build to GitHub Actions
+     * (auto-creating a repository named after [projectName] if missing, or prompting the user
+     * to connect GitHub first if not signed in).
+     */
+    private suspend fun handleLocalBuildFailureFallbackToGitHub(
+        workspace: File,
+        projectName: String,
+        task: String,
+        failureReason: String,
+        isTeamFlow: Boolean,
+    ): com.jarves.mh.runtime.GitHubApkBuildResult {
+        val cleanReason = failureReason.trim().take(240).ifBlank { "Local Gradle build failed" }
+        preferences.devicePrefersGitHubBuild = true
+        preferences.buildApkOnGitHub = true
+        preferences.localBuildFailureReason = cleanReason
+        com.jarves.mh.runtime.BuildModePolicy.markDeviceRequiresGitHubBuild(cleanReason)
+        withContext(Dispatchers.Main.immediate) {
+            _state.update { it.copy(buildApkOnGitHub = true) }
+        }
+
+        val isThai = isThaiUiLanguage()
+        val switchNotice = if (isThai) {
+            "บิลด์บนมือถือไม่ผ่าน — ระบบเปลี่ยนไปใช้ GitHub Actions ถาวรสำหรับเครื่องนี้แล้ว และกำลังย้ายไปบิลด์/เทสต์บน GitHub Actions แทน..."
+        } else {
+            "On-device build failed — switched this device permanently to GitHub Actions and retrying remotely..."
+        }
+        appendAndroidBuildLog(switchNotice)
+        if (isTeamFlow) {
+            withContext(Dispatchers.Main.immediate) {
+                appendAgentLiveLog(AgentSlot.AGENT_1, switchNotice)
+            }
+        }
+
+        val result = buildApkViaGitHubDetailed(
+            workspace = workspace,
+            task = task,
+            projectName = projectName,
+        ) { line ->
+            if (isTeamFlow) {
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    appendAgentLiveLog(AgentSlot.AGENT_1, line)
+                }
+            }
+        }
+
+        if (result.requiresGitHubAuth) {
+            pendingGitHubAutoBuild = PendingGitHubAutoBuild(
+                workspace = workspace,
+                projectName = projectName,
+                task = task,
+                isTeamFlow = isTeamFlow,
+            )
+            val repoSlugPreview = com.jarves.mh.runtime.GitHubApkBuildService.sanitizeRepoName(projectName)
+            val authMsg = if (isThai) {
+                "บิลด์บนเครื่องไม่ผ่าน และระบบบันทึกให้เครื่องนี้ใช้ GitHub Actions ถาวรแล้ว " +
+                    "แต่โปรเจกต์นี้ยังไม่มี GitHub Repo กรุณาเชื่อมต่อบัญชี GitHub ในหน้า Settings ก่อน " +
+                    "เมื่อเชื่อมต่อเสร็จ ระบบจะสร้าง Repo ชื่อ \"$repoSlugPreview\" และ Push + รันเทสต์ + บิลด์ APK บน GitHub Actions ให้อัตโนมัติ"
+            } else {
+                "On-device build failed and this device is now set to GitHub Actions permanently, " +
+                    "but this project has no GitHub repo yet. Please connect GitHub in Settings first — " +
+                    "once connected, ORQEN will automatically create \"$repoSlugPreview\", push, run all tests, and build the APK on GitHub Actions."
+            }
+            withContext(Dispatchers.Main.immediate) {
+                _state.update { it.copy(toastMessage = authMsg) }
+                if (isTeamFlow) {
+                    appendAgentLiveLog(AgentSlot.AGENT_1, authMsg)
+                    teamChatManager.postMessage(
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                        text = authMsg,
+                        messageType = GroupMessageType.SYSTEM,
+                    )
+                }
+            }
+            return result.copy(error = authMsg)
+        }
+
+        if (result.apkFile != null && isTeamFlow) {
+            val repoNote = result.createdRepositorySlug?.let { slug ->
+                if (isThai) " (สร้าง Repo ใหม่ `$slug` และ Push ให้อัตโนมัติ)" else " (auto-created repo `$slug` and pushed)"
+            }.orEmpty()
+            val okMsg = if (isThai) {
+                "ย้ายไปบิลด์และเทสต์บน GitHub Actions สำเร็จแล้ว$repoNote — ต่อไปเครื่องนี้จะบิลด์และเทสต์บน GitHub Actions เท่านั้น"
+            } else {
+                "Switched to GitHub Actions and built/tested successfully$repoNote — this device will now use GitHub Actions exclusively."
+            }
+            withContext(Dispatchers.Main.immediate) {
+                appendAgentLiveLog(AgentSlot.AGENT_1, okMsg)
+            }
+        }
+        return result
     }
 
     private fun runGitHubCli(arguments: List<String>): Pair<Int, String> {
@@ -9720,11 +9954,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (isThaiUiLanguage()) "กำลังบิลด์ APK บน GitHub Actions..." else "Building APK on GitHub Actions...",
                 )
             }
-            val ciApk = buildApkViaGitHub(workspace, resolveDebugAssembleTask(workspace))
-            if (ciApk != null) {
-                return@withContext publishCanonicalApk(ciApk)
+            val ciResult = buildApkViaGitHubDetailed(workspace, resolveDebugAssembleTask(workspace), project.name)
+            if (ciResult.apkFile != null) {
+                return@withContext publishCanonicalApk(ciResult.apkFile)
             }
-            val message = if (isThaiUiLanguage()) {
+            if (ciResult.requiresGitHubAuth) {
+                pendingGitHubAutoBuild = PendingGitHubAutoBuild(
+                    workspace = workspace,
+                    projectName = project.name,
+                    task = resolveDebugAssembleTask(workspace),
+                    isTeamFlow = true,
+                )
+                val repoSlugPreview = com.jarves.mh.runtime.GitHubApkBuildService.sanitizeRepoName(project.name)
+                val authMessage = if (isThaiUiLanguage()) {
+                    "กรุณาเชื่อมต่อบัญชี GitHub ในหน้า Settings ก่อน เมื่อเชื่อมต่อเสร็จ ระบบจะสร้าง Repo ชื่อ \"$repoSlugPreview\" และ Push + รันเทสต์ + บิลด์ APK บน GitHub Actions ให้อัตโนมัติ"
+                } else {
+                    "Please connect your GitHub account in Settings first. Once connected, ORQEN will auto-create repo \"$repoSlugPreview\", push, run tests, and build the APK on GitHub Actions."
+                }
+                return@withContext TeamApkBuildResult(buildError = authMessage)
+            }
+            val message = ciResult.error ?: if (isThaiUiLanguage()) {
                 "บิลด์บน GitHub Actions ไม่สำเร็จ และโหมดนี้ไม่บิลด์บนเครื่อง ปิดสวิตช์ “บิลด์ APK บน GitHub” เพื่อสลับมาบิลด์ในเครื่อง"
             } else {
                 "GitHub Actions build failed. This mode never builds on the device; turn off 'Build APK on GitHub' to build locally."
@@ -9837,7 +10086,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (ok && built != null && built.isFile && built.length() > 0L) {
             publishCanonicalApk(built)
         } else {
-            TeamApkBuildResult(apkFile = null, buildError = lastBuildError ?: "Debug APK not found after $assembleTask")
+            val localErr = lastBuildError ?: "Debug APK not found after $assembleTask"
+            val fallback = handleLocalBuildFailureFallbackToGitHub(
+                workspace = workspace,
+                projectName = project.name,
+                task = assembleTask,
+                failureReason = localErr,
+                isTeamFlow = true,
+            )
+            if (fallback.apkFile != null && fallback.apkFile.isFile && fallback.apkFile.length() > 0L) {
+                publishCanonicalApk(fallback.apkFile)
+            } else {
+                TeamApkBuildResult(apkFile = null, buildError = fallback.error ?: localErr)
+            }
         }
     }
 

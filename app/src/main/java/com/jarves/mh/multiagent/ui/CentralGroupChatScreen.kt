@@ -6,11 +6,16 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,14 +37,21 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.jarves.mh.multiagent.model.ActivityType
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -1255,6 +1267,194 @@ internal fun ThinkingPulseSpark(
     )
 }
 
+internal const val CHAT_AUTO_COLLAPSE_MAX_CHARS = 420
+internal const val CHAT_AUTO_COLLAPSE_MAX_LINES = 8
+internal const val CHAT_COLLAPSED_PREVIEW_LINES = 6
+internal const val CHAT_COLLAPSED_PREVIEW_CHARS = 380
+
+/**
+ * Returns true when a chat message is long enough that it should automatically start collapsed
+ * in the group chat to keep the conversation scannable and compact.
+ */
+internal fun shouldAutoCollapseChatMessage(text: String): Boolean {
+    if (text.length > CHAT_AUTO_COLLAPSE_MAX_CHARS) return true
+    var lineBreaks = 0
+    for (ch in text) {
+        if (ch == '\n') {
+            lineBreaks++
+            if (lineBreaks >= CHAT_AUTO_COLLAPSE_MAX_LINES - 1) return true
+        }
+    }
+    return false
+}
+
+internal fun compactPreviewText(
+    text: String,
+    maxLines: Int = CHAT_COLLAPSED_PREVIEW_LINES,
+    maxChars: Int = CHAT_COLLAPSED_PREVIEW_CHARS,
+): String {
+    val lines = text.lines()
+    val slicedByLines = if (lines.size > maxLines) lines.take(maxLines).joinToString("\n") else text
+    val sliced = if (slicedByLines.length > maxChars) slicedByLines.take(maxChars).trimEnd() else slicedByLines.trimEnd()
+    return if (sliced.length < text.trimEnd().length) "$sliced…" else text
+}
+
+internal fun formatHarnessElapsedSeconds(seconds: Int): String {
+    val safe = seconds.coerceAtLeast(0)
+    return if (safe < 60) "${safe}s" else "${safe / 60}m ${safe % 60}s"
+}
+
+/**
+ * Draws a crisp vertical accent stripe on the left edge of an AI message container
+ * instead of tinting the entire message block with color.
+ */
+private fun Modifier.leftAccentStripe(
+    color: Color,
+    width: Dp = 3.5.dp,
+    verticalInset: Dp = 4.dp,
+): Modifier = drawBehind {
+    val strokePx = width.toPx()
+    val insetPx = verticalInset.toPx()
+    val barHeight = (size.height - insetPx * 2f).coerceAtLeast(strokePx)
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(0f, insetPx),
+        size = Size(strokePx, barHeight),
+        cornerRadius = CornerRadius(strokePx / 2f, strokePx / 2f),
+    )
+}
+
+/**
+ * AndroidHarness-style sweeping shimmer text used while an agent is actively thinking or running tools.
+ */
+@Composable
+internal fun HarnessShimmerText(
+    text: String,
+    running: Boolean,
+    style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.labelLarge,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    if (!running) {
+        Text(
+            text = text,
+            style = style,
+            color = scheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
+    val transition = rememberInfiniteTransition(label = "HarnessShimmer")
+    val x by transition.animateFloat(
+        initialValue = -180f,
+        targetValue = 650f,
+        animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
+        label = "HarnessShimmerOffset",
+    )
+    Text(
+        text = text,
+        style = style.copy(
+            brush = Brush.linearGradient(
+                colors = listOf(scheme.onSurfaceVariant, scheme.onSurface, scheme.onSurfaceVariant),
+                start = Offset(x, 0f),
+                end = Offset(x + 160f, 0f),
+            ),
+        ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
+/**
+ * AndroidHarness-style live activity glyph with subtle hop & blink animation.
+ */
+@Composable
+private fun HarnessActivityGlyph(
+    icon: androidx.compose.ui.graphics.vector.ImageVector?,
+    tint: Color,
+    live: Boolean,
+    size: Dp = 15.dp,
+) {
+    val transition = rememberInfiniteTransition(label = "HarnessGlyph")
+    val hopY by if (live) {
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                keyframes {
+                    durationMillis = 2600
+                    0f at 150
+                    -2f at 420
+                    0f at 700
+                },
+            ),
+            label = "HarnessGlyphHop",
+        )
+    } else {
+        remember { mutableFloatStateOf(0f) }
+    }
+    val alpha by if (live) {
+        transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                keyframes {
+                    durationMillis = 2600
+                    1f at 1050
+                    0.35f at 1250
+                    1f at 1480
+                },
+            ),
+            label = "HarnessGlyphAlpha",
+        )
+    } else {
+        remember { mutableFloatStateOf(0.85f) }
+    }
+    val glyphModifier = Modifier
+        .size(size)
+        .graphicsLayer {
+            translationY = hopY
+            this.alpha = alpha
+        }
+    if (icon != null) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = glyphModifier,
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Default.AutoAwesome,
+            contentDescription = null,
+            tint = tint,
+            modifier = glyphModifier,
+        )
+    }
+}
+
+/** AndroidHarness-style blinking cursor shown at the end of streaming assistant responses. */
+@Composable
+private fun HarnessBlinkingCursor(color: Color, modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "HarnessCursor")
+    val alpha by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.15f,
+        animationSpec = infiniteRepeatable(tween(520), RepeatMode.Reverse),
+        label = "HarnessCursorAlpha",
+    )
+    Box(
+        modifier = modifier
+            .width(2.dp)
+            .height(14.dp)
+            .clip(RoundedCornerShape(1.dp))
+            .background(color.copy(alpha = alpha)),
+    )
+}
+
 @Composable
 private fun AiStreamingBubble(
     agentName: String,
@@ -1264,69 +1464,68 @@ private fun AiStreamingBubble(
     onStop: (() -> Unit)? = null,
 ) {
     val accent = agentAccentColor(agentSlot)
+    val scheme = MaterialTheme.colorScheme
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .leftAccentStripe(accent)
+            .padding(start = 12.dp, top = 2.dp, bottom = 4.dp),
         horizontalAlignment = Alignment.Start,
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            if (agentIcon != null) {
-                Icon(
-                    imageVector = agentIcon,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(14.dp),
-                )
-            } else {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_orqen_mark),
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(13.dp),
-                )
-            }
+            HarnessActivityGlyph(icon = agentIcon, tint = accent, live = true, size = 14.dp)
             Text(
                 text = agentName,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
             )
-            ThinkingPulseSpark(color = accent, size = 12.dp)
+            HarnessShimmerText(
+                text = "กำลังเขียนคำตอบ…",
+                running = true,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.weight(1f),
+            )
             if (onStop != null) {
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
-                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
-                    modifier = Modifier.size(22.dp).clickable(onClick = onStop),
+                    color = scheme.error.copy(alpha = 0.12f),
+                    border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clickable(onClick = onStop),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = "หยุด",
-                            tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(13.dp),
+                            tint = scheme.error,
+                            modifier = Modifier.size(12.dp),
                         )
                     }
                 }
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Column(
-            modifier = Modifier
-                .widthIn(max = 315.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surface)
-                .background(accent.copy(alpha = 0.10f))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+        Spacer(Modifier.height(5.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = text,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    color = scheme.onSurface,
+                ),
+                modifier = Modifier.weight(1f, fill = false),
             )
+            HarnessBlinkingCursor(color = accent, modifier = Modifier.padding(bottom = 3.dp))
         }
     }
 }
@@ -1339,78 +1538,65 @@ private fun AiTypingWaveBubble(
     onCancel: (() -> Unit)? = null,
 ) {
     val accent = agentAccentColor(agentSlot)
+    val scheme = MaterialTheme.colorScheme
+    var elapsedSec by remember(agentSlot, agentName) { mutableIntStateOf(0) }
+    LaunchedEffect(agentSlot, agentName) {
+        while (true) {
+            delay(1_000L)
+            elapsedSec += 1
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .leftAccentStripe(accent)
+            .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
         horizontalAlignment = Alignment.Start,
     ) {
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(0.8.dp, accent.copy(alpha = 0.28f)),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .background(accent.copy(alpha = 0.08f))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                if (agentIcon != null) {
-                    Icon(
-                        imageVector = agentIcon,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                } else {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_orqen_mark),
-                        contentDescription = "ORQEN",
-                        tint = accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
-                Text(
-                    text = agentName,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = accent,
-                )
-                ThinkingPulseSpark(color = accent, size = 14.dp)
-                Text(
-                    text = "กำลังคิด...",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = accent.copy(alpha = 0.9f),
-                )
-                if (onCancel != null) {
-                    Spacer(Modifier.width(2.dp))
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.16f),
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
-                        modifier = Modifier.size(24.dp).clickable(onClick = onCancel),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Stop,
-                                contentDescription = "หยุด",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
+            HarnessActivityGlyph(icon = agentIcon, tint = accent, live = true, size = 15.dp)
+            Text(
+                text = agentName,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+            )
+            HarnessShimmerText(
+                text = "กำลังคิด…",
+                running = true,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(
+                text = formatHarnessElapsedSeconds(elapsedSec),
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
+            Spacer(Modifier.weight(1f))
+            if (onCancel != null) {
+                Surface(
+                    shape = CircleShape,
+                    color = scheme.error.copy(alpha = 0.12f),
+                    border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clickable(onClick = onCancel),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Stop,
+                            contentDescription = "หยุด",
+                            tint = scheme.error,
+                            modifier = Modifier.size(12.dp),
+                        )
                     }
                 }
             }
         }
-        Text(
-            text = com.jarves.mh.skills.TaskEtaEstimator.estimateChatReplyLabel(isBusyWithCode = false),
-            fontSize = 10.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-            modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-        )
     }
 }
 
@@ -1419,123 +1605,109 @@ private fun LiveAgentWorkingBubble(
     agent: AgentState,
     logs: List<String>,
 ) {
-    var expanded by remember(agent.config.slot) { mutableStateOf(false) }
+    var expanded by rememberSaveable(agent.config.slot.id) { mutableStateOf(false) }
     val act = agent.activityState.activity
-    val actColor = ActivityVisuals.colorFor(act)
     val agentColor = agentAccentColor(agent.config.slot)
     val actIcon = ActivityVisuals.iconFor(act)
+    val scheme = MaterialTheme.colorScheme
     val shortStatus = stringResource(act.labelRes)
         .removePrefix("กำลัง")
         .trim()
         .ifBlank { stringResource(act.labelRes) }
+    var elapsedSec by remember(agent.config.slot, agent.activityState.startedAtElapsedMs) {
+        val initial = if (agent.activityState.startedAtElapsedMs > 0L) {
+            ((android.os.SystemClock.elapsedRealtime() - agent.activityState.startedAtElapsedMs) / 1000L).toInt().coerceAtLeast(0)
+        } else 0
+        mutableIntStateOf(initial)
+    }
+    LaunchedEffect(agent.config.slot, agent.activityState.startedAtElapsedMs) {
+        while (true) {
+            delay(1_000L)
+            elapsedSec += 1
+        }
+    }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .leftAccentStripe(agentColor)
+            .padding(start = 12.dp, top = 3.dp, bottom = 4.dp),
         horizontalAlignment = Alignment.Start,
     ) {
-        Text(
-            text = agent.config.name,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = agentColor,
-        )
-
-        Spacer(Modifier.height(3.dp))
-
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.widthIn(max = 300.dp),
+        // AndroidHarness-style collapsible live activity header row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                Modifier
-                    .background(agentColor.copy(alpha = 0.09f))
-                    .padding(horizontal = 11.dp, vertical = 7.dp),
-            ) {
-                // Clean pill format: [Status Icon] วิเคราะห์ ••• | ▼
-                Row(
-                    modifier = Modifier.clickable { expanded = !expanded },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Icon(
-                        imageVector = actIcon,
-                        contentDescription = null,
-                        tint = actColor,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = shortStatus,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(13.dp),
-                        strokeWidth = 1.8.dp,
-                        color = actColor,
-                    )
-                    Text(
-                        text = "|",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    Icon(
-                        imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = actColor,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+            HarnessActivityGlyph(icon = actIcon, tint = agentColor, live = true, size = 15.dp)
+            Text(
+                text = agent.config.name,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = agentColor,
+            )
+            HarnessShimmerText(
+                text = shortStatus,
+                running = true,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(
+                text = formatHarnessElapsedSeconds(elapsedSec),
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
+                tint = scheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+        }
 
-                AnimatedVisibility(visible = expanded) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            if (logs.isEmpty()) {
-                                Text(
-                                    text = agent.activityState.lastAction.ifBlank { shortStatus },
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                logs.takeLast(10).forEach { logLine ->
-                                    Text(
-                                        text = "• $logLine",
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                            }
+        // AndroidHarness-style neutral rounded-16dp activity drawer
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(120)) + expandVertically(),
+            exit = fadeOut(tween(100)) + shrinkVertically(),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = scheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (logs.isEmpty()) {
+                        Text(
+                            text = agent.activityState.lastAction.ifBlank { shortStatus },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    } else {
+                        logs.takeLast(10).forEach { logLine ->
+                            Text(
+                                text = "• $logLine",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = scheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
             }
         }
-        val etaLabel = com.jarves.mh.skills.TaskEtaEstimator.estimateWorkingAgentEta(
-            activity = act,
-            pendingTasksCount = 0,
-            elapsedMs = if (agent.activityState.startedAtElapsedMs > 0L) {
-                (android.os.SystemClock.elapsedRealtime() - agent.activityState.startedAtElapsedMs).coerceAtLeast(0L)
-            } else 0L,
-            taskTitle = agent.activityState.currentTask,
-        )
-        Text(
-            text = etaLabel,
-            fontSize = 10.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-            modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-        )
     }
 }
 
@@ -1551,20 +1723,28 @@ fun GroupChatBubble(
     onSendAsTask: ((String) -> Unit)? = null,
 ) {
     val isUser = message.isUser
+    val scheme = MaterialTheme.colorScheme
     val alignment = if (isUser) Alignment.End else Alignment.Start
     val agentColor = if (isUser) OrqenMint else agentAccentColor(message.senderSlot)
-    val bg = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-    val tintOverlay = if (isUser) Color.Transparent else agentColor.copy(alpha = 0.08f)
-    val borderColor = if (isUser) OrqenMint.copy(alpha = 0.4f) else agentColor.copy(alpha = 0.72f)
     val clipboard = LocalClipboardManager.current
     var copied by remember(message.id) { mutableStateOf(false) }
-    var detailsExpanded by remember(message.id) { mutableStateOf(false) }
+    var detailsExpanded by rememberSaveable(message.id, "details") { mutableStateOf(false) }
+    val isLongMessage = remember(message.id, message.text) {
+        shouldAutoCollapseChatMessage(message.text)
+    }
+    var messageExpanded by rememberSaveable(message.id, "expanded") { mutableStateOf(false) }
+    val visibleRawText = remember(message.id, message.text, isLongMessage, messageExpanded) {
+        if (isLongMessage && !messageExpanded) compactPreviewText(message.text) else message.text
+    }
+    val hiddenLineCount = remember(message.id, message.text) {
+        (message.text.lines().size - CHAT_COLLAPSED_PREVIEW_LINES).coerceAtLeast(0)
+    }
     val mentionedFiles = remember(message.id, message.text, message.relatedFilePath, message.workDetails) {
         extractMentionedFiles(message)
     }
-    val formattedText = remember(message.id, message.text, isUser, agentColor, agents) {
+    val formattedText = remember(message.id, visibleRawText, isUser, agentColor, agents) {
         buildOrqenFormattedMessage(
-            raw = message.text,
+            raw = visibleRawText,
             mintColor = agentColor,
             isUser = isUser,
             agents = agents,
@@ -1582,9 +1762,11 @@ fun GroupChatBubble(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = alignment,
     ) {
+        // Compact metadata row (agent identity, time, message type, copy button)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = if (isUser) 4.dp else 0.dp),
         ) {
             if (!isUser) {
                 if (senderIcon != null) {
@@ -1605,30 +1787,30 @@ fun GroupChatBubble(
             }
             Text(
                 text = message.senderName,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = agentColor,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isUser) scheme.onSurfaceVariant else agentColor,
             )
             Text(
                 text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp)),
                 fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                color = scheme.onSurfaceVariant.copy(alpha = 0.65f),
             )
             if (message.messageType != GroupMessageType.NORMAL) {
                 Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = getMessageTypeColor(message.messageType).copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(6.dp),
+                    color = getMessageTypeColor(message.messageType).copy(alpha = 0.14f),
                 ) {
                     Text(
                         text = message.messageType.name,
                         fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = getMessageTypeColor(message.messageType),
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
             }
-            // Copy button on EVERY chat message
+            // Subtle copy button
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -1650,14 +1832,14 @@ fun GroupChatBubble(
                 Icon(
                     imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
                     contentDescription = stringResource(R.string.chat_copy_message),
-                    tint = if (copied) OrqenMint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    tint = if (copied) OrqenMint else scheme.onSurfaceVariant.copy(alpha = 0.65f),
                     modifier = Modifier.size(12.dp),
                 )
                 if (copied) {
                     Text(
                         text = stringResource(R.string.chat_copied_badge),
                         fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = OrqenMint,
                     )
                 }
@@ -1666,69 +1848,81 @@ fun GroupChatBubble(
 
         Spacer(Modifier.height(4.dp))
 
+        // Message body:
+        // - User: AndroidHarness neutral gray asymmetric bubble (RoundedCornerShape(18, 18, 5, 18))
+        // - AI: Clean neutral surface with ONLY a 3.5dp left accent stripe for agent identity (no full color block)
+        val contentModifier = if (isUser) {
+            Modifier
+                .widthIn(max = 520.dp)
+                .clip(RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp))
+                .background(scheme.surfaceContainerHigh)
+                .border(1.dp, scheme.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .leftAccentStripe(agentColor)
+                .padding(start = 12.dp, top = 2.dp, bottom = 2.dp)
+        }
+
         Column(
-            modifier = Modifier
-                .widthIn(max = 315.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(bg)
-                .background(tintOverlay)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = contentModifier,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Inline collapsible work status & command dropdown (collapsed by default!)
+            // AndroidHarness-style collapsible thinking/activity disclosure (collapsed by default)
             if (!isUser && (message.workDetails.isNotEmpty() || !message.workStatus.isNullOrBlank())) {
-                Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, OrqenMint.copy(alpha = 0.3f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                        Row(
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { detailsExpanded = !detailsExpanded }
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        HarnessActivityGlyph(icon = Icons.Default.AutoAwesome, tint = scheme.onSurfaceVariant, live = false, size = 14.dp)
+                        Text(
+                            text = message.workStatus?.takeIf { it.isNotBlank() }
+                                ?: stringResource(R.string.chat_work_details_expand, message.workDetails.size),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Icon(
+                            imageVector = if (detailsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = detailsExpanded && message.workDetails.isNotEmpty(),
+                        enter = fadeIn(tween(120)) + expandVertically(),
+                        exit = fadeOut(tween(100)) + shrinkVertically(),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = scheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { detailsExpanded = !detailsExpanded },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                .padding(top = 4.dp),
                         ) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_orqen_mark),
-                                contentDescription = null,
-                                tint = OrqenMint,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = message.workStatus?.takeIf { it.isNotBlank() }
-                                    ?: stringResource(R.string.chat_work_details_expand, message.workDetails.size),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = OrqenMint,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = if (detailsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = OrqenMint.copy(alpha = 0.8f),
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-
-                        AnimatedVisibility(visible = detailsExpanded && message.workDetails.isNotEmpty()) {
                             Column(
-                                modifier = Modifier.padding(top = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                HorizontalDivider(color = OrqenMint.copy(alpha = 0.2f))
-                                Spacer(Modifier.height(2.dp))
                                 message.workDetails.forEach { step ->
                                     SelectionContainer {
                                         Text(
                                             text = "• $step",
-                                            fontSize = 10.sp,
+                                            style = MaterialTheme.typography.bodySmall,
                                             fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = scheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -1738,7 +1932,7 @@ fun GroupChatBubble(
                 }
             }
 
-            // Attached image thumbnails inside the chat bubble
+            // Attached image thumbnails inside the chat message
             if (message.imagePaths.isNotEmpty()) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
@@ -1763,8 +1957,8 @@ fun GroupChatBubble(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(120.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .border(1.dp, OrqenMint.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(1.dp, scheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp)),
                             )
                         }
                     }
@@ -1774,8 +1968,9 @@ fun GroupChatBubble(
             androidx.compose.foundation.text.ClickableText(
                 text = formattedText,
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    lineHeight = 20.sp,
-                    color = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    color = scheme.onSurface,
                 ),
                 onClick = { offset ->
                     val fileAnn = formattedText.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset).firstOrNull()
@@ -1784,6 +1979,40 @@ fun GroupChatBubble(
                     }
                 },
             )
+
+            // Auto-collapse expand/collapse chip for long messages
+            if (isLongMessage) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = scheme.surfaceContainer,
+                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier.clickable { messageExpanded = !messageExpanded },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = if (isUser) scheme.onSurfaceVariant else agentColor,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (messageExpanded) {
+                                "ย่อข้อความ"
+                            } else if (hiddenLineCount > 0) {
+                                "ดูเพิ่มเติม (+$hiddenLineCount บรรทัด)"
+                            } else {
+                                "ดูข้อความเต็ม (${message.text.length} ตัวอักษร)"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isUser) scheme.onSurfaceVariant else agentColor,
+                        )
+                    }
+                }
+            }
 
             // 1-tap "Send as Task" button when user sends a build/edit instruction in Chat mode
             if (!isUser && !message.suggestedTaskPrompt.isNullOrBlank() && onSendAsTask != null) {

@@ -172,6 +172,19 @@ class AppPreferences(private val context: Context) {
         get() = preferences.getBoolean("build_apk_on_github", false)
         set(value) { preferences.edit().putBoolean("build_apk_on_github", value).apply() }
 
+    /**
+     * Device-level memory: remembers when an on-device Android build failed so this phone
+     * automatically switches to GitHub Actions permanently for all future builds and tests.
+     */
+    var devicePrefersGitHubBuild: Boolean
+        get() = preferences.getBoolean("device_prefers_github_build", false)
+        set(value) { preferences.edit().putBoolean("device_prefers_github_build", value).apply() }
+
+    /** Short diagnostic reason recorded when the device auto-switched to GitHub Actions. */
+    var localBuildFailureReason: String
+        get() = preferences.getString("local_build_failure_reason", "").orEmpty()
+        set(value) { preferences.edit().putString("local_build_failure_reason", value.take(300)).apply() }
+
 
     /** Every portable setting, typed, for backups. Device-only state stays out. */
     fun exportAll(): JSONObject {
@@ -645,6 +658,8 @@ class AppPreferences(private val context: Context) {
             "dsh_version",
             "whats_new_seen_code",
             "backup_feature_seen",
+            "device_prefers_github_build",
+            "local_build_failure_reason",
         )
     }
 }

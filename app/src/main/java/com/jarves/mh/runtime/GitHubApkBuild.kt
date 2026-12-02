@@ -26,12 +26,28 @@ object GitHubActionsWorkflow {
     private val DEFAULT_BRANCHES = listOf("main", "master")
 
     /**
-     * Renders a workflow that builds one debug APK and uploads it as [ARTIFACT_NAME].
+     * Derives the matching unit test task for a debug assemble task:
+     * - `assembleDebug` -> `testDebugUnitTest`
+     * - `assembleOnlineDebug` -> `testOnlineDebugUnitTest`
+     * - `:app:assembleDebug` -> `:app:testDebugUnitTest`
+     */
+    fun unitTestTaskFor(assembleTask: String): String {
+        val trimmed = assembleTask.trim()
+        val colonIdx = trimmed.lastIndexOf(':')
+        val prefix = if (colonIdx >= 0) trimmed.substring(0, colonIdx + 1) else ""
+        val taskName = if (colonIdx >= 0) trimmed.substring(colonIdx + 1) else trimmed
+        val variant = taskName.removePrefix("assemble").ifBlank { "Debug" }
+        return "${prefix}test${variant}UnitTest"
+    }
+
+    /**
+     * Renders a workflow that runs unit tests, builds one debug APK, and uploads it as [ARTIFACT_NAME].
      * [assembleTask] is the flavour-aware task resolved from the project (`assembleDebug`,
-     * `assembleOnlineDebug`, …) so multi-flavour apps build the same variant as on device.
+     * `assembleOnlineDebug`, …) so multi-flavour apps build and test the same variant as on device.
      */
     fun render(assembleTask: String, branches: List<String> = DEFAULT_BRANCHES): String {
         val branchList = branches.distinct().joinToString(", ") { "\"$it\"" }
+        val testTask = unitTestTaskFor(assembleTask)
         return """
             name: gradle-build
 
@@ -93,6 +109,9 @@ object GitHubActionsWorkflow {
                       # remove any random key a previous runner may have generated.
                       cp -f ci/debug.keystore "${'$'}HOME/.android/debug.keystore"
 
+                  - name: Run unit tests
+                    run: ./gradlew $testTask --no-daemon --stacktrace
+
                   - name: Build debug APK
                     run: ./gradlew $assembleTask --no-daemon --stacktrace
 
@@ -118,6 +137,8 @@ data class GitHubApkBuildResult(
     val apkFile: File? = null,
     val error: String? = null,
     val runUrl: String? = null,
+    val requiresGitHubAuth: Boolean = false,
+    val createdRepositorySlug: String? = null,
 )
 
 class GitHubApkBuildService(
@@ -126,16 +147,107 @@ class GitHubApkBuildService(
     private val maxWaitMs: Long = 25 * 60 * 1000L,
 ) {
     /**
+     * Ensures [workspace] has a GitHub remote. If missing and the user is authenticated with `gh`,
+     * automatically initializes git (if needed), commits the project, creates a private GitHub
+     * repository named after [projectName], and pushes to `origin`.
+     *
+     * Returns `(slug, requiresGitHubAuth, createdNow, error)`.
+     */
+    fun ensureGitHubRepository(
+        workspace: File,
+        projectName: String,
+        onProgress: (String) -> Unit,
+    ): RepoProvisionResult {
+        val existing = repositorySlug(workspace)
+        if (existing != null) {
+            return RepoProvisionResult(slug = existing)
+        }
+
+        val loginCheck = shell.run(
+            workspace,
+            GUEST_WORKSPACE,
+            "gh api user --jq .login",
+        )
+        val login = loginCheck.second.lineSequence().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+        if (loginCheck.first != 0 || login.isBlank()) {
+            return RepoProvisionResult(
+                requiresGitHubAuth = true,
+                error = "GitHub account is not connected. Please connect GitHub first.",
+            )
+        }
+
+        val repoName = sanitizeRepoName(projectName.ifBlank { workspace.name })
+        onProgress("Creating GitHub repository '$login/$repoName' automatically...")
+
+        val initAndCommitScript = buildString {
+            append("set -e\n")
+            append("if [ ! -d .git ]; then git init -b main || (git init && git checkout -b main); fi\n")
+            append("git config user.name 'orqen'\n")
+            append("git config user.email 'orqen@users.noreply.github.com'\n")
+            append("git add -A\n")
+            append("if ! git rev-parse --verify HEAD >/dev/null 2>&1; then\n")
+            append("  git commit -m 'chore: initial project commit' || git commit --allow-empty -m 'chore: initial project commit'\n")
+            append("elif ! git diff --cached --quiet; then\n")
+            append("  git commit -m 'chore: sync project before GitHub push'\n")
+            append("fi\n")
+        }
+        val initRes = shell.run(workspace, GUEST_WORKSPACE, initAndCommitScript)
+        if (initRes.first != 0) {
+            return RepoProvisionResult(
+                error = "Failed to initialize local git repo: ${initRes.second.takeLast(400)}",
+            )
+        }
+
+        val createScript = """
+            set -e
+            if gh repo view '$login/$repoName' >/dev/null 2>&1; then
+              git remote remove origin 2>/dev/null || true
+              git remote add origin "https://github.com/$login/$repoName.git"
+              gh auth setup-git >/dev/null 2>&1 || true
+              git push -u origin HEAD:main
+            else
+              gh auth setup-git >/dev/null 2>&1 || true
+              gh repo create '$repoName' --private --source=. --remote=origin --push
+            fi
+        """.trimIndent()
+        val createRes = shell.run(workspace, GUEST_WORKSPACE, createScript)
+        if (createRes.first != 0) {
+            return RepoProvisionResult(
+                error = "Failed to create/push GitHub repo '$login/$repoName': ${createRes.second.takeLast(500)}",
+            )
+        }
+
+        val finalSlug = repositorySlug(workspace) ?: "$login/$repoName"
+        onProgress("Repository ready: $finalSlug")
+        return RepoProvisionResult(slug = finalSlug, createdNow = true)
+    }
+
+    /**
      * Full pipeline. [onProgress] receives short human-readable status lines suitable for the
      * build log panel.
      */
     suspend fun build(
         workspace: File,
         assembleTask: String,
+        projectName: String = workspace.name,
+        autoCreateRepo: Boolean = true,
         onProgress: (String) -> Unit,
     ): GitHubApkBuildResult {
-        val repo = repositorySlug(workspace)
-            ?: return GitHubApkBuildResult(error = "No GitHub remote found in .git/config")
+        var createdSlug: String? = null
+        val repo = repositorySlug(workspace) ?: run {
+            if (!autoCreateRepo) {
+                return GitHubApkBuildResult(error = "No GitHub remote found in .git/config")
+            }
+            val provisioned = ensureGitHubRepository(workspace, projectName, onProgress)
+            if (provisioned.slug == null) {
+                return GitHubApkBuildResult(
+                    error = provisioned.error ?: "No GitHub remote found in .git/config",
+                    requiresGitHubAuth = provisioned.requiresGitHubAuth,
+                )
+            }
+            if (provisioned.createdNow) createdSlug = provisioned.slug
+            provisioned.slug
+        }
 
         onProgress("Preparing ${GitHubActionsWorkflow.RELATIVE_PATH}")
         val workflowFile = File(workspace, GitHubActionsWorkflow.RELATIVE_PATH).apply {
@@ -151,15 +263,18 @@ class GitHubApkBuildService(
 
         val branch = currentBranch(workspace)
         val pushScript = buildString {
-            append("git add '${GitHubActionsWorkflow.RELATIVE_PATH}' && ")
-            append("git -c user.name=orqen -c user.email=orqen@users.noreply.github.com ")
-            append("commit -m 'ci: build debug APK with GitHub Actions' && git push origin HEAD:'$branch'\n")
+            append("gh auth setup-git >/dev/null 2>&1 || true\n")
+            append("git add -A\n")
+            append("if ! git diff --cached --quiet; then\n")
+            append("  git -c user.name=orqen -c user.email=orqen@users.noreply.github.com ")
+            append("commit -m 'ci: sync project and build/test with GitHub Actions'\n")
+            append("fi\n")
+            append("git push -u origin HEAD:'$branch'\n")
         }
-        onProgress("Pushing workflow to $repo@$branch")
+        onProgress("Pushing project & workflow to $repo@$branch")
         val push = shell.run(workspace, GUEST_WORKSPACE, pushScript)
         if (push.first != 0) {
-            // Nothing to commit is fine: the workflow may already be tracked and up to date.
-            onProgress("Nothing new to push, continuing")
+            onProgress("Push status: ${push.second.takeLast(200).ifBlank { "already up to date" }}")
         }
 
         onProgress("Starting GitHub Actions run")
@@ -222,6 +337,7 @@ class GitHubApkBuildService(
                         )
                     }
                     return downloadApk(workspace, repo, run.first, run.fourth, onProgress)
+                        .copy(createdRepositorySlug = createdSlug)
                 }
                 else -> onProgress("GitHub Actions: $status")
             }
@@ -340,9 +456,26 @@ class GitHubApkBuildService(
         val fourth: String?,
     )
 
+    data class RepoProvisionResult(
+        val slug: String? = null,
+        val requiresGitHubAuth: Boolean = false,
+        val createdNow: Boolean = false,
+        val error: String? = null,
+    )
+
     companion object {
         /** Any PRoot mount point works; the caller maps the host workspace here. */
         const val GUEST_WORKSPACE = "/workspace/project"
+
+        /** Sanitizes any user-defined project name into a valid GitHub repository name. */
+        fun sanitizeRepoName(projectName: String): String {
+            val ascii = projectName.trim()
+                .lowercase()
+                .replace(Regex("[^a-z0-9._-]+"), "-")
+                .replace(Regex("-{2,}"), "-")
+                .trim('-', '.', '_')
+            return ascii.take(64).ifBlank { "orqen-project" }
+        }
 
         /** Accepts `https://github.com/o/r(.git)`, `git@github.com:o/r.git` and `ssh://…`. */
         fun slugFromRemote(url: String): String? {
