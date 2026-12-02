@@ -28,9 +28,9 @@ class LocalFirstGitEngineTest {
         tempRoot = Files.createTempDirectory("orqen-git-local-first-").toFile()
         remoteBareDir = File(tempRoot, "remote.git").apply { mkdirs() }
         localWorkspaceDir = File(tempRoot, "local-workspace").apply { mkdirs() }
-        secondaryCloneDir = File(tempRoot, "secondary-clone").apply { mkdirs() }
+        secondaryCloneDir = File(tempRoot, "secondary-clone")
 
-        runGit(remoteBareDir, "init", "--bare")
+        runGit(remoteBareDir, "init", "--bare", "-b", "main")
         runGit(localWorkspaceDir, "init", "-b", "main")
         runGit(localWorkspaceDir, "config", "user.email", "orqen-test@example.com")
         runGit(localWorkspaceDir, "config", "user.name", "ORQEN Test")
@@ -148,7 +148,7 @@ class LocalFirstGitEngineTest {
     @Test
     fun scenario17_remotePullNeverSilentlyDestroysLocalModifications() = runBlocking {
         // Push a new remote commit from a secondary clone
-        runGit(tempRoot, "clone", remoteBareDir.absolutePath, secondaryCloneDir.absolutePath)
+        runGit(tempRoot, "clone", "-b", "main", remoteBareDir.absolutePath, secondaryCloneDir.absolutePath)
         runGit(secondaryCloneDir, "config", "user.email", "remote-dev@example.com")
         runGit(secondaryCloneDir, "config", "user.name", "Remote Dev")
         File(secondaryCloneDir, "keep.txt").writeText("remote-version-v2\n")
