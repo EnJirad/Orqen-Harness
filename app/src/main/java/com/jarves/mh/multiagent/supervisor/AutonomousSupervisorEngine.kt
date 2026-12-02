@@ -1106,7 +1106,12 @@ class AutonomousSupervisorEngine(
                                     // Test evidence takes precedence over the verdict: a reviewer that ran
                                     // the suite and recorded a failure has produced a test failure, which
                                     // must drive the fix-and-retest path rather than a "review again" loop.
-                                    val reviewRejected = runStep.requiresReview && !out.reviewApproved && !hasFailingTest
+                                    // Only treat a review step as rejected when the provider call actually
+                                    // succeeded (out.success == true). A transport/quota failure such as
+                                    // HTTP 402/429/timeout leaves reviewApproved=false by default and must
+                                    // enter recovery (model failover / WAIT_FOR_QUOTA_RESET) rather than
+                                    // spawning fake CHANGES_REQUESTED rework loops.
+                                    val reviewRejected = out.success && runStep.requiresReview && !out.reviewApproved && !hasFailingTest
                                     val passed = out.success && !reviewRejected && (verOutcome == null || verOutcome.passed)
                                     persistStepVerificationEvidence(taskId, runStep, out, changed)
                                     if (passed) {
@@ -1349,7 +1354,7 @@ class AutonomousSupervisorEngine(
                                             }
                                         }
                                     } else {
-                                        parallelRecoveryMutex.withLock {
+                                        val plannedRecovery = parallelRecoveryMutex.withLock {
                                             if (changed.isNotEmpty()) {
                                                 val partialCp = checkpointManager.buildCheckpoint(
                                                     taskId = taskId,
@@ -1401,11 +1406,11 @@ class AutonomousSupervisorEngine(
                                             when (recoveryPlan.strategy) {
                                                 RecoveryStrategyKind.RETRY_SAME_MODEL -> {
                                                     updateMetrics(taskId) { it.copy(retryCount = it.retryCount + 1, recoveryCount = it.recoveryCount + 1) }
-                                                    val wokenByModelSwitch = if (recoveryPlan.backoffMs > 0L) {
-                                                        interruptibleWait(waitMs = recoveryPlan.backoffMs, watchedAgentId = prof.agentId)
-                                                    } else false
-                                                    val nextRetries = if (wokenByModelSwitch) 0 else runStep.retryCount + 1
-                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = nextRetries))
+                                                    recoveryPlan
+                                                }
+                                                RecoveryStrategyKind.WAIT_FOR_QUOTA_RESET -> {
+                                                    updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+                                                    recoveryPlan
                                                 }
                                                 RecoveryStrategyKind.SWITCH_MODEL_SAME_PROVIDER,
                                                 RecoveryStrategyKind.SWITCH_PROVIDER_AND_MODEL -> {
@@ -1424,6 +1429,7 @@ class AutonomousSupervisorEngine(
                                                             inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
                                                         ),
                                                     )
+                                                    null
                                                 }
                                                 RecoveryStrategyKind.REASSIGN_AGENT -> {
                                                     updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
@@ -1435,11 +1441,108 @@ class AutonomousSupervisorEngine(
                                                             inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
                                                         ),
                                                     )
+                                                    null
                                                 }
                                                 else -> {
                                                     taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = runStep.retryCount + 1))
+                                                    null
                                                 }
                                             }
+                                        }
+                                        // Perform interruptible waits OUTSIDE parallelRecoveryMutex so sibling
+                                        // workers in the batch are never blocked while one agent waits for backoff
+                                        // or quota reset (and wakes immediately on user model-switch).
+                                        when (plannedRecovery?.strategy) {
+                                            RecoveryStrategyKind.RETRY_SAME_MODEL -> {
+                                                val wokenByModelSwitch = if (plannedRecovery.backoffMs > 0L) {
+                                                    interruptibleWait(waitMs = plannedRecovery.backoffMs, watchedAgentId = prof.agentId)
+                                                } else false
+                                                val nextRetries = if (wokenByModelSwitch) 0 else runStep.retryCount + 1
+                                                parallelRecoveryMutex.withLock {
+                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = nextRetries))
+                                                }
+                                            }
+                                            RecoveryStrategyKind.WAIT_FOR_QUOTA_RESET -> {
+                                                val waitMs = plannedRecovery.backoffMs.coerceAtLeast(1_000L)
+                                                val waitMins = waitMs / 60_000L
+                                                val waitSecs = (waitMs % 60_000L) / 1000L
+                                                val waitMsg = "โควต้าโมเดลทุกตัวหมดชั่วคราว — ระบบจะรอโควต้าของ ${plannedRecovery.targetModelId} รีเซ็ต (อีก ${waitMins} นาที ${waitSecs} วินาที) แล้วปลุกทีมกลับมาทำงานต่อให้อัตโนมัติทันทีครับ"
+                                                onStepLifecycleUpdate(
+                                                    StepLifecycleUpdate(
+                                                        projectId = project.projectId,
+                                                        taskId = taskId,
+                                                        stepId = runStep.stepId,
+                                                        stepTitle = runStep.title,
+                                                        agentId = prof.agentId,
+                                                        agentDisplayName = prof.displayName,
+                                                        phase = "RECOVERING",
+                                                        detail = waitMsg,
+                                                    ),
+                                                )
+                                                val wokenByModelSwitch = interruptibleWait(
+                                                    waitMs = waitMs,
+                                                    watchedAgentId = prof.agentId,
+                                                    sliceMs = 5_000L,
+                                                    onSliceElapsed = {
+                                                        val latest = taskStore.getTask(taskId)
+                                                        if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
+                                                            latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED
+                                                        ) {
+                                                            false
+                                                        } else {
+                                                            taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
+                                                            true
+                                                        }
+                                                    },
+                                                )
+                                                parallelRecoveryMutex.withLock {
+                                                    recoveryEngine.clearFailedModelsForStep(runStep.stepId)
+                                                    val latestProfile = registry.get(prof.agentId)
+                                                    val userSwitchedModel = wokenByModelSwitch || (
+                                                        latestProfile != null && (
+                                                            latestProfile.providerId != prof.providerId ||
+                                                                latestProfile.modelId != prof.modelId
+                                                            )
+                                                        )
+                                                    if (userSwitchedModel && latestProfile != null) {
+                                                        val resumedMsg = "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
+                                                        onStepLifecycleUpdate(
+                                                            StepLifecycleUpdate(
+                                                                projectId = project.projectId,
+                                                                taskId = taskId,
+                                                                stepId = runStep.stepId,
+                                                                stepTitle = runStep.title,
+                                                                agentId = latestProfile.agentId,
+                                                                agentDisplayName = latestProfile.displayName,
+                                                                phase = "PROGRESS",
+                                                                detail = resumedMsg,
+                                                            ),
+                                                        )
+                                                        recoveryEngine.recordDecision(
+                                                            SupervisorDecisionRecord(
+                                                                taskId = taskId,
+                                                                stepId = runStep.stepId,
+                                                                agentId = latestProfile.agentId,
+                                                                decisionType = SupervisorDecisionType.TASK_RESUMED,
+                                                                reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during parallel quota wait",
+                                                                evidence = "wokenByModelSwitch=$wokenByModelSwitch",
+                                                                actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
+                                                                result = "RESUMED_IMMEDIATELY",
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        registry.register(
+                                                            prof.copy(
+                                                                providerId = plannedRecovery.targetProviderId,
+                                                                modelId = plannedRecovery.targetModelId,
+                                                                updatedAt = nowProvider(),
+                                                            ),
+                                                        )
+                                                    }
+                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = 0))
+                                                }
+                                            }
+                                            else -> Unit
                                         }
                                     }
                                 } finally {
@@ -3186,7 +3289,7 @@ class AutonomousSupervisorEngine(
                 ),
             )
         }
-        if (step.requiresReview) {
+        if (step.requiresReview && output.success) {
             taskStore.insertVerificationEvidence(
                 VerificationEvidenceEntity(
                     taskId = taskId,

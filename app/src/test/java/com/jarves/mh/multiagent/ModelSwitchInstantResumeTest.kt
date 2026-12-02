@@ -485,4 +485,401 @@ class ModelSwitchInstantResumeTest {
         assertEquals(ExecutionErrorCategory.QUOTA_EXHAUSTED, insufficientBalance.category)
         assertFalse(insufficientBalance.retryable)
     }
+
+    @Test
+    fun parallelReviewHttp402SwitchesProviderInsteadOfRecordingFalseRejection() = runBlocking {
+        val ws = temp.newFolder("ws-parallel-402-failover")
+        val store = InMemoryOrqenTaskStore()
+        val collab = InMemoryCollaborationStore()
+        val project = ProjectEntity(
+            projectId = "proj-parallel-402-failover",
+            projectName = "Parallel 402 Failover",
+            workspacePath = ws.absolutePath,
+        )
+        store.upsertProject(project)
+
+        val reviewerModels = CopyOnWriteArrayList<Pair<String, String>>()
+
+        val runtime = object : AIExecutionRuntime {
+            override suspend fun execute(
+                request: RuntimeExecutionRequest,
+                onProgress: suspend (String) -> Unit,
+            ): RuntimeExecutionResponse {
+                val aid = request.agentId ?: request.agent.config.slot.id
+                val prov = request.agent.config.providerId
+                val model = request.agent.config.modelId
+                if (aid == "agent-03") {
+                    reviewerModels.add(prov to model)
+                    return if (model == "openai-zero-credit") {
+                        RuntimeExecutionResponse(
+                            requestId = request.requestId,
+                            providerId = prov,
+                            modelId = model,
+                            startedAtMs = 0L,
+                            completedAtMs = 5L,
+                            success = false,
+                            outputText = "OpenAI API HTTP 402: Your credit is zero. Top up to continue.",
+                            error = StructuredErrorClassifier.classify(
+                                "OpenAI API HTTP 402: Your credit is zero. Top up to continue.",
+                            ),
+                        )
+                    } else {
+                        RuntimeExecutionResponse(
+                            requestId = request.requestId,
+                            providerId = prov,
+                            modelId = model,
+                            startedAtMs = 0L,
+                            completedAtMs = 5L,
+                            success = true,
+                            outputText = "Verified all changes.\nREVIEW_APPROVED",
+                            testEvidence = listOf(
+                                com.jarves.mh.runtime.TestExecutionEvidence(
+                                    command = "unit-test",
+                                    startedAtMs = 0L,
+                                    completedAtMs = 5L,
+                                    exitCode = 0,
+                                    stdout = "OK",
+                                    stderr = "",
+                                    outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
+                                    summary = "All tests passed",
+                                ),
+                            ),
+                        )
+                    }
+                }
+                return RuntimeExecutionResponse(
+                    requestId = request.requestId,
+                    providerId = prov,
+                    modelId = model,
+                    startedAtMs = 0L,
+                    completedAtMs = 5L,
+                    success = true,
+                    outputText = "Implemented parallel coding step cleanly.",
+                )
+            }
+
+            override fun cancel(requestId: String): Boolean = true
+            override fun getProviderCapabilities(providerId: String) = RuntimeCapabilities(true, false, true, true)
+        }
+
+        val engine = AutonomousSupervisorEngine(
+            taskStore = store,
+            collabStore = collab,
+            runtime = runtime,
+            modelPoolProvider = {
+                listOf(
+                    ModelCandidate("prov-openai", "openai-zero-credit", setOf("review", "qa"), priority = 10),
+                    ModelCandidate("prov-gemini", "gemini-fallback", setOf("review", "qa"), priority = 8),
+                )
+            },
+            limits = RecoveryLimitsConfig(maxRetriesPerExecution = 2, maxAgentReassignments = 0),
+            delayFn = { ms -> delay(ms) },
+        )
+
+        val dev = engine.registry.register(
+            AgentProfileEntity(
+                agentId = "agent-02",
+                displayName = "Dev",
+                role = "Developer",
+                providerId = "prov-dev",
+                modelId = "dev-healthy",
+                capabilities = setOf("code"),
+            ),
+        )
+        val reviewer = engine.registry.register(
+            AgentProfileEntity(
+                agentId = "agent-03",
+                displayName = "Reviewer",
+                role = "QA Reviewer",
+                providerId = "prov-openai",
+                modelId = "openai-zero-credit",
+                capabilities = setOf("review", "qa"),
+            ),
+        )
+        val team = engine.teamManager.createTeam(
+            projectId = project.projectId,
+            teamName = "Parallel 402 Failover Team",
+            memberAgentIds = listOf(dev.agentId, reviewer.agentId),
+            maxConcurrentAgents = 2,
+            requireIndependentReview = false,
+        )
+
+        val task = TaskEntity(
+            taskId = "T-PARALLEL-402-FAILOVER",
+            projectId = project.projectId,
+            title = "Parallel Review HTTP 402 Failover",
+            description = "Verify HTTP 402 on a parallel review step fails over to healthy model instead of recording false CHANGES_REQUESTED",
+            completionCriteria = TaskCompletionCriteria(
+                requireReviewerApproval = false,
+                requireTestsPass = false,
+                requireDeliverableVerification = false,
+            ),
+        )
+        store.upsertTask(task)
+        store.upsertStep(
+            TaskStepEntity(
+                stepId = "S-PAR-CODE-1",
+                taskId = task.taskId,
+                sequenceNumber = 1,
+                title = "Parallel coding step",
+                description = "Code independent module",
+                assignedAgentId = dev.agentId,
+                status = StepStatus.READY,
+                requiresReview = false,
+            ),
+        )
+        store.upsertStep(
+            TaskStepEntity(
+                stepId = "S-PAR-REVIEW-1",
+                taskId = task.taskId,
+                sequenceNumber = 2,
+                title = "Part 3 Review & QA",
+                description = "Verify completed part in parallel",
+                assignedAgentId = reviewer.agentId,
+                status = StepStatus.READY,
+                requiresReview = true,
+            ),
+        )
+
+        val result = withTimeout(5_000L) { engine.superviseTask(task.taskId, team) }
+
+        assertNotNull(result)
+        assertEquals(PersistentTaskStatus.COMPLETED, result!!.status)
+        assertEquals(
+            listOf("prov-openai" to "openai-zero-credit", "prov-gemini" to "gemini-fallback"),
+            reviewerModels.toList(),
+        )
+        val reviews = collab.listReviewsForTask(task.taskId)
+        assertTrue(
+            "HTTP 402 provider outage must not create false CHANGES_REQUESTED reviews, got=$reviews",
+            reviews.none { it.outcome == com.jarves.mh.multiagent.collab.ReviewOutcome.CHANGES_REQUESTED },
+        )
+        val steps = store.listStepsForTask(task.taskId)
+        assertTrue(
+            "HTTP 402 provider outage must not spawn bogus Fix review feedback steps",
+            steps.none { it.title.startsWith("Fix review feedback:", ignoreCase = true) },
+        )
+        val evidence = store.listVerificationEvidenceForTask(task.taskId)
+        assertTrue(
+            "HTTP 402 transport failure must not persist fake REVIEW_REJECTED verification evidence",
+            evidence.none { it.evidenceType == "REVIEW" && it.reviewVerdict == "REVIEW_REJECTED" },
+        )
+    }
+
+    @Test
+    fun parallelReviewQuotaWaitWakesImmediatelyOnModelSwitchWithoutFalseRejection() = runBlocking {
+        val ws = temp.newFolder("ws-parallel-quota-wake")
+        val store = InMemoryOrqenTaskStore()
+        val collab = InMemoryCollaborationStore()
+        val project = ProjectEntity(
+            projectId = "proj-parallel-quota-wake",
+            projectName = "Parallel Quota Wake",
+            workspacePath = ws.absolutePath,
+        )
+        store.upsertProject(project)
+
+        val reviewerEnteredWait = CompletableDeferred<Unit>()
+        val reviewerModels = CopyOnWriteArrayList<Pair<String, String>>()
+
+        val runtime = object : AIExecutionRuntime {
+            override suspend fun execute(
+                request: RuntimeExecutionRequest,
+                onProgress: suspend (String) -> Unit,
+            ): RuntimeExecutionResponse {
+                val aid = request.agentId ?: request.agent.config.slot.id
+                val prov = request.agent.config.providerId
+                val model = request.agent.config.modelId
+                if (aid == "agent-03") {
+                    reviewerModels.add(prov to model)
+                    return if (model == "openai-zero-credit") {
+                        RuntimeExecutionResponse(
+                            requestId = request.requestId,
+                            providerId = prov,
+                            modelId = model,
+                            startedAtMs = 0L,
+                            completedAtMs = 5L,
+                            success = false,
+                            outputText = "OpenAI API HTTP 402: Your credit is zero. Quota resets in 1h.",
+                            error = ClassifiedError(
+                                category = ExecutionErrorCategory.QUOTA_EXHAUSTED,
+                                message = "OpenAI API HTTP 402: Your credit is zero. Quota resets in 1h.",
+                                retryable = false,
+                                retryAfterMs = 3_600_000L,
+                                userExplanation = "Provider credits exhausted",
+                                httpStatusCode = 402,
+                            ),
+                        )
+                    } else {
+                        RuntimeExecutionResponse(
+                            requestId = request.requestId,
+                            providerId = prov,
+                            modelId = model,
+                            startedAtMs = 0L,
+                            completedAtMs = 5L,
+                            success = true,
+                            outputText = "Verified all changes.\nREVIEW_APPROVED",
+                            testEvidence = listOf(
+                                com.jarves.mh.runtime.TestExecutionEvidence(
+                                    command = "unit-test",
+                                    startedAtMs = 0L,
+                                    completedAtMs = 5L,
+                                    exitCode = 0,
+                                    stdout = "OK",
+                                    stderr = "",
+                                    outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
+                                    summary = "All tests passed",
+                                ),
+                            ),
+                        )
+                    }
+                }
+                return RuntimeExecutionResponse(
+                    requestId = request.requestId,
+                    providerId = prov,
+                    modelId = model,
+                    startedAtMs = 0L,
+                    completedAtMs = 5L,
+                    success = true,
+                    outputText = "Implemented parallel coding step cleanly.",
+                )
+            }
+
+            override fun cancel(requestId: String): Boolean = true
+            override fun getProviderCapabilities(providerId: String) = RuntimeCapabilities(true, false, true, true)
+        }
+
+        val engine = AutonomousSupervisorEngine(
+            taskStore = store,
+            collabStore = collab,
+            runtime = runtime,
+            modelPoolProvider = {
+                listOf(
+                    ModelCandidate("prov-openai", "openai-zero-credit", setOf("review", "qa"), priority = 10),
+                )
+            },
+            limits = RecoveryLimitsConfig(maxRetriesPerExecution = 2, maxAgentReassignments = 0),
+            onStepLifecycleUpdate = { upd ->
+                if (upd.agentId == "agent-03" && upd.phase == "RECOVERING") {
+                    reviewerEnteredWait.complete(Unit)
+                }
+            },
+            delayFn = { ms -> delay(ms) },
+        )
+
+        val dev = engine.registry.register(
+            AgentProfileEntity(
+                agentId = "agent-02",
+                displayName = "Dev",
+                role = "Developer",
+                providerId = "prov-dev",
+                modelId = "dev-healthy",
+                capabilities = setOf("code"),
+            ),
+        )
+        val reviewer = engine.registry.register(
+            AgentProfileEntity(
+                agentId = "agent-03",
+                displayName = "Reviewer",
+                role = "QA Reviewer",
+                providerId = "prov-openai",
+                modelId = "openai-zero-credit",
+                capabilities = setOf("review", "qa"),
+            ),
+        )
+        val team = engine.teamManager.createTeam(
+            projectId = project.projectId,
+            teamName = "Parallel Quota Wake Team",
+            memberAgentIds = listOf(dev.agentId, reviewer.agentId),
+            maxConcurrentAgents = 2,
+            requireIndependentReview = false,
+        )
+
+        val task = TaskEntity(
+            taskId = "T-PARALLEL-QUOTA-WAKE",
+            projectId = project.projectId,
+            title = "Parallel Review Quota Wait Wake",
+            description = "Verify parallel WAIT_FOR_QUOTA_RESET wakes immediately on model switch",
+            completionCriteria = TaskCompletionCriteria(
+                requireReviewerApproval = false,
+                requireTestsPass = false,
+                requireDeliverableVerification = false,
+            ),
+        )
+        store.upsertTask(task)
+        store.upsertStep(
+            TaskStepEntity(
+                stepId = "S-PAR-CODE-2",
+                taskId = task.taskId,
+                sequenceNumber = 1,
+                title = "Parallel coding step",
+                description = "Code independent module",
+                assignedAgentId = dev.agentId,
+                status = StepStatus.READY,
+                requiresReview = false,
+            ),
+        )
+        store.upsertStep(
+            TaskStepEntity(
+                stepId = "S-PAR-REVIEW-2",
+                taskId = task.taskId,
+                sequenceNumber = 2,
+                title = "Part 3 Review & QA",
+                description = "Verify completed part in parallel",
+                assignedAgentId = reviewer.agentId,
+                status = StepStatus.READY,
+                requiresReview = true,
+            ),
+        )
+
+        val startMs = System.currentTimeMillis()
+        val superviseDeferred = async(Dispatchers.Default) {
+            engine.superviseTask(task.taskId, team)
+        }
+
+        withTimeout(5_000L) {
+            reviewerEnteredWait.await()
+            while (!engine.hasActiveInterruptibleWait("agent-03")) {
+                delay(10L)
+            }
+        }
+
+        // User switches reviewer to a healthy model and taps Save -> wakes immediately!
+        val woke = engine.notifyAgentModelVerifiedAndReady(
+            agentId = "agent-03",
+            providerId = "prov-gemini",
+            modelId = "gemini-verified",
+        )
+        assertTrue("Expected parallel WAIT_FOR_QUOTA_RESET to wake immediately", woke)
+
+        val result = withTimeout(5_000L) { superviseDeferred.await() }
+        val elapsedMs = System.currentTimeMillis() - startMs
+
+        assertNotNull(result)
+        assertEquals(PersistentTaskStatus.COMPLETED, result!!.status)
+        assertTrue("Expected instant parallel wake-up (<5s), actual=${elapsedMs}ms", elapsedMs < 5_000L)
+        assertEquals(
+            listOf("prov-openai" to "openai-zero-credit", "prov-gemini" to "gemini-verified"),
+            reviewerModels.toList(),
+        )
+        assertTrue(
+            collab.listReviewsForTask(task.taskId).none {
+                it.outcome == com.jarves.mh.multiagent.collab.ReviewOutcome.CHANGES_REQUESTED
+            },
+        )
+        assertTrue(
+            store.listStepsForTask(task.taskId).none {
+                it.title.startsWith("Fix review feedback:", ignoreCase = true)
+            },
+        )
+        assertTrue(
+            store.listVerificationEvidenceForTask(task.taskId).none {
+                it.evidenceType == "REVIEW" && it.reviewVerdict == "REVIEW_REJECTED"
+            },
+        )
+        assertTrue(
+            engine.recoveryEngine.auditTrail(task.taskId).any {
+                it.decisionType == SupervisorDecisionType.TASK_RESUMED && it.result == "RESUMED_IMMEDIATELY"
+            },
+        )
+    }
 }
