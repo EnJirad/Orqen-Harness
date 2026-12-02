@@ -25,11 +25,12 @@ object CoreAgentPolicy {
 
     /**
      * Turns a single agent may take to finish one step. Applies to CLI and API providers alike.
+     * Generous enough for full discover -> plan -> edit -> test -> self-correct -> report cycles.
      */
-    const val MAX_TURNS: Int = 24
+    const val MAX_TURNS: Int = 32
 
     /** Absolute clamp, so a misconfigured caller cannot ask for an unbounded loop. */
-    const val MAX_TURNS_HARD_CAP: Int = 40
+    const val MAX_TURNS_HARD_CAP: Int = 48
 
     /**
      * Ceiling for ONE model request, not for the whole task.
@@ -46,18 +47,51 @@ object CoreAgentPolicy {
      */
     const val STEP_BUDGET_MS: Long = 90 * 60_000L
 
-    /** How much of one tool result an agent sees. Keeps the tail, where build errors live. */
-    const val MAX_TOOL_RESULT_CHARS: Int = 8_000
+    /** How much of one tool result an agent sees. Preserves full files and compiler error tails. */
+    const val MAX_TOOL_RESULT_CHARS: Int = 16_000
 
     /**
      * Message window kept for context. Tool calls and their results are single units; pruning is
      * done at turn boundaries so a `tool` message can never be orphaned from its `assistant`
      * tool-call message (providers reject that pairing).
      */
-    const val MAX_CONTEXT_MESSAGES: Int = 8
+    const val MAX_CONTEXT_MESSAGES: Int = 24
 
-    /** Parallel tool calls executed per turn. */
-    const val MAX_TOOL_CALLS_PER_TURN: Int = 6
+    /** Parallel tool calls executed per turn (enables parallel file reads, searches, and edits). */
+    const val MAX_TOOL_CALLS_PER_TURN: Int = 8
+
+    /**
+     * Unified 6-phase Antigravity-grade engineering execution protocol injected into every ORQEN
+     * agent (API, CLI, and Parallel Swarm) so every agent works with the same discipline:
+     * Discover -> Plan -> Surgical Edit -> Test & Verify -> Self-Correct -> Concise Summary.
+     */
+    fun antigravityExecutionProtocol(
+        readOnly: Boolean = false,
+        githubOnlyCi: Boolean = BuildModePolicy.githubOnly,
+    ): String {
+        if (readOnly) {
+            return """
+                [ENGINEERING PROTOCOL — DISCOVERY & ANALYSIS]
+                1. DISCOVER FIRST: Never guess file paths, symbols, or behavior. Batch read-only calls (`list_dir`, `search_files`, `read_file`) in parallel to verify facts directly from the codebase.
+                2. BE PRECISE & HONEST: Cite exact file paths and symbols you actually observed. Never claim to have modified files in read-only/chat mode.
+                3. CONCISE REPORT: Present findings, root causes, and a concrete step-by-step plan clearly and concisely in the user's language.
+            """.trimIndent()
+        }
+        val verifyStep = if (githubOnlyCi) {
+            "4. VERIFY VIA GITHUB ACTIONS: Add/update focused unit tests for new behavior, then commit and push to GitHub so GitHub Actions runs ALL tests and APK builds remotely (never run local `gradle`/`./gradlew` on this device)."
+        } else {
+            "4. VERIFY WITH REAL EXECUTION: Add/update focused unit tests for new behavior and run the fastest targeted verification command (e.g., unit tests or compile check). Never claim a fix works without real execution evidence."
+        }
+        return """
+            [ANTIGRAVITY-GRADE ENGINEERING PROTOCOL — FOLLOW EVERY PHASE]
+            1. DISCOVER BEFORE EDITING: Never assume file paths, function signatures, or parameter names. First batch read-only tool calls (`list_dir`, `search_files`, `read_file`) in parallel to inspect existing code and call sites.
+            2. PLAN SURGICALLY: Break the request into minimal, ordered steps targeting only the exact files required. Preserve existing architecture, conventions, and unrelated features.
+            3. SURGICAL EDITS: Prefer `edit_file` with exact target blocks over rewriting whole files; batch independent file edits in parallel. Keep code clean, idiomatic, and null-safe.
+            $verifyStep
+            5. SELF-CORRECT ON ERRORS: If compilation or any test fails, read the exact `file:line` error, inspect the real declaration with `read_file`/`search_files`, fix the root cause surgically, and re-verify until exit code 0. Never stop on the first compiler error and never fake a pass.
+            6. CONCISE EVIDENCE-BACKED SUMMARY: Finish with a clear, structured summary in the user's language covering: (a) what was changed grouped by feature with exact file paths, (b) real verification/test results, and (c) git/CI status if pushed.
+        """.trimIndent()
+    }
 
     fun turns(requested: Int = MAX_TURNS): Int = requested.coerceIn(1, MAX_TURNS_HARD_CAP)
 

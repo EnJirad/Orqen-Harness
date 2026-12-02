@@ -743,6 +743,8 @@ internal fun antigravityWorkspacePrompt(projectSlug: String, prompt: String): St
         The active project workspace is /workspace/$projectSlug. Create, edit, read, run, and build project files only inside this directory. Do not create project output under ~/.gemini/antigravity-cli/scratch or any other scratch directory.
 
         $buildGuidance
+
+        ${CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = BuildModePolicy.githubOnly)}
         </pocketdev_workspace>
 
         $prompt

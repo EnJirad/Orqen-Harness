@@ -73,4 +73,26 @@ class CoreAgentPolicyTest {
         assertFalse(id.contains(":"))
         assertTrue(id.length <= 90)
     }
+
+    @Test
+    fun `antigravity execution protocol covers all 6 phases and respects githubOnly mode`() {
+        assertTrue(CoreAgentPolicy.MAX_TURNS >= 32)
+        assertTrue(CoreAgentPolicy.MAX_CONTEXT_MESSAGES >= 24)
+        assertTrue(CoreAgentPolicy.MAX_TOOL_RESULT_CHARS >= 16_000)
+        assertTrue(CoreAgentPolicy.MAX_TOOL_CALLS_PER_TURN >= 8)
+
+        val localProto = CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = false)
+        assertTrue(localProto.contains("DISCOVER BEFORE EDITING"))
+        assertTrue(localProto.contains("SURGICAL EDITS"))
+        assertTrue(localProto.contains("SELF-CORRECT ON ERRORS"))
+        assertTrue(localProto.contains("VERIFY WITH REAL EXECUTION"))
+
+        val ghProto = CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = true)
+        assertTrue(ghProto.contains("VERIFY VIA GITHUB ACTIONS"))
+        assertTrue(ghProto.contains("never run local"))
+
+        val roProto = CoreAgentPolicy.antigravityExecutionProtocol(readOnly = true, githubOnlyCi = false)
+        assertTrue(roProto.contains("DISCOVER FIRST"))
+        assertFalse(roProto.contains("SURGICAL EDITS"))
+    }
 }

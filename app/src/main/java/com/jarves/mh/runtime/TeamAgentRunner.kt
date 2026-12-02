@@ -687,6 +687,13 @@ class TeamAgentRunner(
         val systemInstruction = buildString {
             appendLine(agent.config.customPrompt.ifBlank { agent.config.role.systemInstructions })
             appendLine()
+            appendLine(
+                CoreAgentPolicy.antigravityExecutionProtocol(
+                    readOnly = readOnlyTools || !enableWorkspaceTools,
+                    githubOnlyCi = BuildModePolicy.githubOnly,
+                ),
+            )
+            appendLine()
             if (enableWorkspaceTools) {
                 // Owner policy: Chat Mode (readOnlyTools=true) can inspect everything & run diagnostic/check
                 // commands via run_command — ONLY file writes/edits/deletes are blocked. Task Mode allows ALL tools.

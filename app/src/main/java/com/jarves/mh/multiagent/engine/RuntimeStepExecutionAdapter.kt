@@ -67,6 +67,8 @@ class RuntimeStepExecutionAdapter(
             [FULL-CAPABILITY PARALLEL SWARM MODE]
             You have FULL autonomous engineering capabilities and unrestricted access to ALL workspace tools (read_file, write_file, edit_file, delete_file, list_dir, search_files, run_command, web_*, mcp_call).
             Execute your assigned scope end-to-end quickly and cleanly. Keep your edits focused on your assigned files/module so parallel teammates can work simultaneously without conflicts, and make sure your interfaces integrate cleanly with the rest of the project.$githubCiNote
+
+            ${com.jarves.mh.runtime.CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = com.jarves.mh.runtime.BuildModePolicy.githubOnly)}
         """.trimIndent()
         val mcpPromptBlock = mcpManager?.buildAuthorizedToolPromptBlock(
             agentId = input.agent.agentId,
