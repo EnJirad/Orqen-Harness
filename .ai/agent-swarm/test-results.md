@@ -5,6 +5,47 @@
 
 ---
 
+## 0. Part 1 Verification — Core Logic & Domain Models (Instant Model Switch)
+
+> **Re-verified:** step-061e3e3b (asgn-0e0f4ab4-1), agent-01 — supersedes the earlier
+> `[CHANGES_REQUESTED]` verdict which was caused solely by an upstream
+> `OpenAI API HTTP 402: Your credit is zero` reviewer-provider outage, not by any code defect.
+
+### 0.1 Deliverables Inspected (all present in workspace)
+
+| File | Contents | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/multiagent/model/ModelVerification.kt` | `ModelVerificationPhase` (IDLE/CHECKING/READY/UNUSABLE), `ModelVerificationState`, pure `ModelSwitchVerification` decision logic | VERIFIED |
+| `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt` | `verifyAndResume(...)` — cancels stale probes per slot, probes on `Dispatchers.IO`, resumes agent immediately on success | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/ModelSwitchInstantResumeTest.kt` | Decision-logic, health-monitor, instant-resume-from-rate-limit, instant-wake-from-retry-backoff, SSE null-content parser tests | VERIFIED |
+
+### 0.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Conclusion |
+|---|---|---|
+| `android-build` run `46981784358` | `b3504bf95286ce9cdff246bbde67498988211a9d` | **success** |
+
+Run `46981784358` contains the full Part 1 core-logic commit set (instant model-switch
+verification, immediate resume wiring) and completed with exit code 0 on GitHub-hosted runners.
+
+### 0.3 Key Behavioral Assertions Covered by Tests
+
+- `didModelOrProviderChange` ignores surrounding whitespace; detects model-only and provider-only switches.
+- `modelLabel` never returns a blank label (model → provider → slot default fallback).
+- `resolve(...)` yields `READY` with `MESSAGE_MODEL_READY` on success and `UNUSABLE` with the raw probe
+  message (or `MESSAGE_MODEL_UNAVAILABLE` fallback) on failure.
+- Supervisor wakes a rate-limited agent **immediately** (`RESUMED_IMMEDIATELY` audit entry) when the user
+  switches to a verified model — asserted `< 5s` wall clock instead of waiting out the quota window.
+- Supervisor also wakes an agent sitting in retry backoff immediately on `notifyAgentModelVerifiedAndReady`.
+- `OpenAiCompatibleAdapter.parseSseDataPayload` ignores `"content": null` / null tool-call fields, which
+  eliminates the `nullnullnull...` corrupted chat output reported by the Owner.
+
+### 0.4 Verdict
+
+`REVIEW_APPROVED` — Part 1 core logic & domain models are implemented, wired, and green on GitHub Actions CI.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

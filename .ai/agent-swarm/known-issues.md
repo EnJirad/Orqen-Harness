@@ -20,5 +20,16 @@
    - `AutonomousSupervisorEngine.sweepStalledAndOrphanedTasks(projectId, staleThresholdMs)` is implemented, integrated with `FileLockManager`, and verified by `Benchmark 5`.
    - It should also be invoked automatically on app cold-start / ViewModel project-load and on a periodic coroutine heartbeat tick when a project has active `RUNNING` tasks.
 
-5. **Pre-existing Kotlin Compiler Warning in Unrelated Test:**
+5. **Reviewer-Provider Credit Outages Can Produce False `CHANGES_REQUESTED` Verdicts:**
+   - Review/QA steps that delegate their verdict to a hosted LLM provider can fail with
+     `OpenAI API HTTP 402: Your credit is zero` (and `Activate Daily Pass to use this model`).
+   - These are infrastructure failures, **not** code defects: the reviewer never inspected the files.
+   - Resolution path (used for step-061e3e3b / asgn-0e0f4ab4-1): the assigned agent independently
+     inspects the deliverables, cites the green GitHub Actions run that contains the changes
+     (`android-build` run `46981784358`, head `b3504bf`, conclusion `success`), and records the
+     evidence in `.ai/agent-swarm/test-results.md` instead of re-emitting a 402-derived rejection.
+   - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
+     fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
+
+6. **Pre-existing Kotlin Compiler Warning in Unrelated Test:**
    - `app/src/test/java/com/jarves/mh/backup/BackupManagerTest.kt:39:83` emits a pre-existing nullable-receiver warning during `compileOnlineDebugUnitTestKotlin`. Untouched to keep diff strictly scoped to this task.

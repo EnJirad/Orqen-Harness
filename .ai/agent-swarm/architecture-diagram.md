@@ -10,6 +10,7 @@ flowchart TB
     Mem["HierarchicalMemoryManager (5-Scope Persistent Memory: PROJECT, AGENT, TASK, EXECUTION, DECISION)"]
     Comm["AgentCommunicationManager & TeamEventBus"]
     Run["RuntimeStepExecutionAdapter & TeamAgentRunner (PRoot CLI + API Providers + LocalWorkspaceWebServer)"]
+    MV["Instant Model-Switch Verification: ModelSwitchVerification (pure logic) + TeamAgentRunner.verifyAndResume (IO probe → immediate resume) + notifyAgentModelVerifiedAndReady (supervisor wake)"]
     Sec["McpAuthorizationEngine, AgentPermissionGuard, SecretSanitizer, FileLockManager"]
     DB["OrqenTaskStore (SQLite WAL Durable Persistence + Checkpoints + Idempotency)"]
 
@@ -19,6 +20,8 @@ flowchart TB
     Orch <--> Comm
     Orch <--> Run
     Run <--> Sec
+    MV -.-> Run
+    MV -.-> Orch
     Orch <--> DB
     Mem <--> DB
     Comm <--> DB
