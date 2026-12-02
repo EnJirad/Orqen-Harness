@@ -1,15 +1,13 @@
-# 06 — Git Local-First UI Workflow
+# 06 — Git Local-First Workflow
 
-- **Implementation:**
-  - `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/LocalGitStatusReader.kt`
-  - `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/WorkspaceSyncUiComponents.kt` (`WorkspaceSyncStatusBar`, `LocalGitStatusDialog`)
-  - `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt`
+## Part 1 Core Engine
+- `app/src/main/java/com/jarves/mh/multiagent/git/LocalFirstGitEngine.kt`
+- `app/src/main/java/com/jarves/mh/multiagent/git/GitHubSyncCoordinator.kt`
+  - `inspectLocalState()`, `getLocalDiff()`, `createLocalCheckpointCommit()`, policy-gated `pushLocalCommits()`, and non-destructive `safePullFromRemote()` (`BLOCKED_LOCAL_CHANGES` when dirty).
 
-## Local-First Guarantees in UI
-- **Strictly Read-Only Inspection:** `LocalGitStatusReader.inspect` and `LocalGitStatusReader.readDiff` never run `commit`, `push`, `pull`, `checkout`, or `reset`.
-- **Separation of Local vs Remote State:**
-  - `LocalGitStatusDialog` displays **Remote Synchronization** (remote connection, commits ahead/behind, merge conflict warning, Auto Push policy status) separately from **Uncommitted Local Changes** (`ADDED`, `MODIFIED`, `DELETED`, `RENAMED`, `UNTRACKED`, `CONFLICTED`).
-- **Diff Inspection & Explicit Approval:**
-  - Tapping any changed file or "View All Diff" inspects the real local `git diff` via `LocalGitStatusReader.readDiff` on `Dispatchers.IO`.
-  - **Approve Commit & Push** delegates to the existing `onPushToGit` workflow and is disabled when merge conflicts exist or a push is already running.
-  - Note: Core `GitCoordinator`, `GitHubSyncCoordinator`, and `MainViewModel.pushTeamProjectToGit` belong to Part 1/Part 3 (disjoint from Part 2).
+## Part 2 UI Local-First Inspector
+- `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/LocalGitStatusReader.kt`
+- `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/WorkspaceSyncUiComponents.kt` (`WorkspaceSyncStatusBar`, `LocalGitStatusDialog`)
+- `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt`
+  - Read-only `LocalGitStatusReader` (`git status --porcelain=v1 -b`, `git diff`) strictly separated from remote operations.
+  - `LocalGitStatusDialog` shows **Remote Synchronization** (branch, upstream, ahead/behind, merge conflicts, Auto-Push policy state) separately from **Uncommitted Local Changes** (`ADDED`, `MODIFIED`, `DELETED`, `RENAMED`, `UNTRACKED`, `CONFLICTED`), supports per-file & full `git diff` inspection on `Dispatchers.IO`, and gates **Approve Commit & Push** on explicit user tap (disabled when merge conflicts exist or push is running).

@@ -1,18 +1,18 @@
-# 02 — Root Cause Analysis (`TeamWorkspaceScreen.kt`)
+# 02 — Root Cause Analysis
 
-Inspected `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt` prior to modification and confirmed 7 UI/synchronization root causes:
+## Confirmed Root Causes
 
-1. **Monitoring stopped when a file was open (`selectedFile != null`):**
-   - `LaunchedEffect(workspaceDir, selectedFile)` exited immediately with `if (selectedFile != null) return@LaunchedEffect`. Any AI agent or terminal edit made while viewing or editing a file was invisible until closing and reopening the file.
-2. **Open editor did not detect external modifications or protect unsaved edits:**
-   - `selectedFile` loaded raw text once into a plain `fileContent` string with no disk version metadata (`lastModifiedMs`, `sizeBytes`, SHA-256), no external change detection, no conflict guard, and saved via `currentFile.writeText(fileContent)` directly on the Main UI thread.
-3. **Workspace fingerprint capped at 400 files (`computeWorkspaceFingerprint`):**
-   - `computeWorkspaceFingerprint` broke out of traversal at `if (count >= 400) break` and skipped directory entries, so workspaces with >400 files missed change detection in both Files and Preview tabs.
-4. **File tree listing capped at 400 entries and depth 8:**
-   - `collectChildren` stopped at `if (depth > 8 || result.size >= 400) return`, hiding files in larger or deeply nested projects without pagination.
-5. **Relied solely on 3000ms polling:**
-   - No `WatchService` or recursive directory registration existed; newly created nested directories/files relied on slow, 400-capped polling.
-6. **Stale expanded directory state and main-thread `file.length()`:**
-   - Deleted directories remained in `expandedDirs`; `node.file.length()` was invoked directly during Compose item rendering.
-7. **Displayed workspace path mismatch & missing local Git status/diff visibility:**
-   - `TeamDashboardScreen` displayed `/team_workspaces/${project.slug}` instead of `/team_workspaces/${project.id}`, and Files tab lacked a read-only local-first Git status & diff view before Push.
+1. **File Monitoring Halts While Editor Is Open (`TeamWorkspaceScreen.kt:833-834`)**
+   - `LaunchedEffect(workspaceDir, selectedFile)` immediately returned when `selectedFile != null`. Any external AI or terminal file changes were completely ignored while a file was open in the editor. *(Fixed in Part 2)*
+2. **Hardcoded 400-File & Depth-7/8 Truncation (`TeamWorkspaceScreen.kt:870, 878, 2344, 2355`)**
+   - `computeWorkspaceFingerprint` stopped at `maxDepth(7)` and `count >= 400`.
+   - `visibleNodes` stopped collecting at `depth > 8` or `result.size >= 400`.
+   - Projects with >400 files or >7 directory levels silently failed to trigger refresh or display files. *(Fixed in Part 1 core + Part 2 UI)*
+3. **No Real-Time Filesystem Observer**
+   - File refresh relied solely on a 3-second polling loop of the truncated fingerprint. Newly created nested directories and external modifications had no real-time event stream. *(Fixed in Part 1 core + Part 2 UI)*
+4. **Unsafe Editor Synchronization (`TeamWorkspaceScreen.kt:815-831, 939-942`)**
+   - No `FileVersionStamp` / `FileDiskVersion` tracking, no external modification detection while open, no unsaved-change conflict guard, and non-atomic `currentFile.writeText(fileContent)` on the Main thread. *(Fixed in Part 1 core + Part 2 UI)*
+5. **Project ID vs Slug Fallback Split-Brain & Display Mismatch (`TeamAgentRunner.kt:123, 131`, `TeamWorkspaceScreen.kt:560`)**
+   - `TeamAgentRunner` fell back to `team_workspaces/$safeSlug` while `TeamWorkspaceScreen` and `MainViewModel` used `team_workspaces/${project.id}`, and `TeamDashboardScreen` displayed `/team_workspaces/${project.slug}`. *(Fixed in Part 1 + Part 2)*
+6. **Coupled Local Commit & Remote Push (`GitHubSyncCoordinator.kt:50-66`)**
+   - `pushCheckpoint` executed `git add`, `git commit`, and `git push` unconditionally in one call without policy gating, structured error reporting, detailed Added/Modified/Deleted/Renamed status, or safe pull protection against destroying local changes. *(Fixed in Part 1 + read-only UI status/diff dialog in Part 2)*

@@ -1,9 +1,11 @@
-# 08 — Remaining Issues & Scope Boundaries
+# 08 — Remaining Issues & Next-Part Handoff
 
-## Disjoint Core-Engine & Integration Items (Outside Part 2 Scope)
-- **Part 1 / Part 3 Scope:** Core engine files (`WorkspaceToolExecutor.kt`, `TeamAgentRunner.kt`, `GitCoordinator.kt`, `GitHubSyncCoordinator.kt`, `HttpRemoteExecutionTransport.kt`, `MainViewModel.kt`, `RuntimeInstaller.kt`) are intentionally unmodified by Part 2 (`asgn-b9d38e62-d`) to remain strictly disjoint.
-  - Specifically, end-to-end PRoot command execution, agent `WorkspaceToolExecutor` turn tests, remote-artifact download into local `workspaceDir`, and non-destructive pull/push policy in `GitHubSyncCoordinator` / `MainViewModel` must be verified in Part 1 / Part 3.
+## External / Part 1 & Part 3 Items (Disjoint from Part 2)
+1. **Part 1 Test Failure Observed on CI (`LocalFirstGitEngineTest.scenario17_remotePullNeverSilentlyDestroysLocalModifications`):**
+   - Observed in GitHub Actions run `46934262299` (`LocalFirstGitEngineTest.kt:183`). Owned by Part 1 (`78a549e`); kept untouched by Part 2 (`asgn-b9d38e62-d`) to preserve strict disjoint ownership.
+2. **Part 3 ViewModel & Remote Host Integration (`MainViewModel.kt`, `HttpRemoteExecutionTransport.kt`):**
+   - Wire `CanonicalWorkspaceResolver` / `LocalFirstGitEngine` into `MainViewModel.kt` (including replacing `MainViewModel.kt:550` non-team root for `GitCoordinator` and hooking `applyRemoteArtifacts` if remote execution is active).
 
-## Android Runtime Behavior (`DEVICE-VERIFICATION-REQUIRED`)
-- `DEVICE-VERIFICATION-REQUIRED`: `java.nio.file.WatchService` (`inotify`) behavior inside Android app sandbox (`filesDir/team_workspaces/<projectId>`) when PRoot processes modify files concurrently on physical hardware (Android kernel inotify limits and background/doze lifecycle transitions `ON_PAUSE` -> `ON_RESUME`).
-- `DEVICE-VERIFICATION-REQUIRED`: Compose UI interactive verification on device (WebView preview hot-reload rendering, APK install chip flow, and `LocalGitStatusDialog` diff scrolling on screen).
+## Android Device Verification (`DEVICE-VERIFICATION-REQUIRED`)
+- `DEVICE-VERIFICATION-REQUIRED`: Verify `WatchService` (`inotify`) behavior inside Android app sandbox (`filesDir/team_workspaces/<projectId>`) across OEM Doze / process recovery (`ON_PAUSE` -> `ON_RESUME`) and concurrent PRoot `libproot.so` file writes on physical ARM64 hardware.
+- `DEVICE-VERIFICATION-REQUIRED`: Interactive UI verification on device (Compose editor conflict banner, `LocalGitStatusDialog` diff viewer, WebView live reload, APK install chip).

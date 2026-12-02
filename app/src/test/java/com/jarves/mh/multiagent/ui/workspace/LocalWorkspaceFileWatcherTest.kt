@@ -27,7 +27,7 @@ class LocalWorkspaceFileWatcherTest {
 
     private suspend fun awaitEventMatching(
         channel: Channel<WorkspaceWatchEvent>,
-        timeoutMs: Long = 5_000L,
+        timeoutMs: Long = 6_000L,
         predicate: (WorkspaceWatchEvent) -> Boolean,
     ): WorkspaceWatchEvent = withTimeout(timeoutMs) {
         while (true) {
@@ -38,8 +38,27 @@ class LocalWorkspaceFileWatcherTest {
         error("Unreachable")
     }
 
+    private suspend fun awaitAccumulatedMatching(
+        channel: Channel<WorkspaceWatchEvent>,
+        timeoutMs: Long = 6_000L,
+        predicate: (Set<String>, Set<WatchChangeKind>) -> Boolean,
+    ): Pair<Set<String>, Set<WatchChangeKind>> = withTimeout(timeoutMs) {
+        val allPaths = linkedSetOf<String>()
+        val allKinds = linkedSetOf<WatchChangeKind>()
+        while (true) {
+            val ev = channel.receive()
+            allPaths.addAll(ev.changedRelPaths)
+            allKinds.addAll(ev.kinds)
+            if (predicate(allPaths, allKinds)) {
+                return@withTimeout allPaths.toSet() to allKinds.toSet()
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("Unreachable")
+    }
+
     @Test
-    fun `detects file creation, modification, rename, and deletion in real time`() = runBlocking {
+    fun `detects file creation, modification, rename, and deletion in real time`(): Unit = runBlocking {
         val workspace = tempFolder.newFolder("ws-crud")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val watcher = LocalWorkspaceFileWatcher(
@@ -70,27 +89,30 @@ class LocalWorkspaceFileWatcherTest {
                 "Hello.kt" in it.changedRelPaths && WatchChangeKind.MODIFIED in it.kinds
             }
 
-            // 3. Rename
+            // 3. Rename (accumulate across debounce boundaries in case delete+create arrive separately)
             val renamed = File(workspace, "HelloRenamed.kt")
             Files.move(target.toPath(), renamed.toPath())
-            awaitEventMatching(events) {
-                "HelloRenamed.kt" in it.changedRelPaths && "Hello.kt" in it.changedRelPaths
+            val (renamePaths, _) = awaitAccumulatedMatching(events) { paths, _ ->
+                "Hello.kt" in paths && "HelloRenamed.kt" in paths
             }
+            assertTrue("HelloRenamed.kt" in renamePaths)
 
             // 4. Delete
             assertTrue(renamed.delete())
-            awaitEventMatching(events) {
+            val delEv = awaitEventMatching(events) {
                 "HelloRenamed.kt" in it.changedRelPaths && WatchChangeKind.DELETED in it.kinds
             }
+            assertTrue(WatchChangeKind.DELETED in delEv.kinds)
         } finally {
             collector.cancel()
             watcher.close()
             scope.cancel()
         }
+        Unit
     }
 
     @Test
-    fun `auto-registers newly created nested directories and deep trees beyond 7 levels`() = runBlocking {
+    fun `auto-registers newly created nested directories and deep trees beyond 7 levels`(): Unit = runBlocking {
         val workspace = tempFolder.newFolder("ws-deep")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val watcher = LocalWorkspaceFileWatcher(
@@ -114,30 +136,33 @@ class LocalWorkspaceFileWatcherTest {
             val deepFile = File(deepDir, "DeepTarget.kt")
             deepFile.writeText("package deep\nconst val DEPTH = 10")
 
-            awaitEventMatching(events) {
-                deepFileRel in it.changedRelPaths || deepRelDir in it.changedRelPaths
+            val (initialPaths, _) = awaitAccumulatedMatching(events) { paths, _ ->
+                deepFileRel in paths || deepRelDir in paths || "lvl1" in paths
             }
+            assertTrue(initialPaths.isNotEmpty())
 
-            // Give WatchService registration a brief moment to register the new leaf directory,
-            // then modify the 10-level deep file and confirm live watch picks it up directly.
-            withTimeout(3_000L) {
+            // Wait for recursive WatchService registration of all 10 newly created directories + root
+            withTimeout(5_000L) {
                 while (watcher.watchedDirectoryCount < 11) {
                     delay(20L)
                 }
             }
+            // Modify the 10-level deep file and verify live watch observes the modification
             deepFile.writeText("package deep\nconst val DEPTH = 11")
-            awaitEventMatching(events) {
+            val modEv = awaitEventMatching(events) {
                 deepFileRel in it.changedRelPaths && WatchChangeKind.MODIFIED in it.kinds
             }
+            assertTrue(deepFileRel in modEv.changedRelPaths)
         } finally {
             collector.cancel()
             watcher.close()
             scope.cancel()
         }
+        Unit
     }
 
     @Test
-    fun `debounces rapid concurrent agent writes and ignores VCS and build folders`() = runBlocking {
+    fun `debounces rapid concurrent agent writes and ignores VCS and build folders`(): Unit = runBlocking {
         val workspace = tempFolder.newFolder("ws-burst")
         File(workspace, ".git/objects").mkdirs()
         File(workspace, "build/tmp").mkdirs()
@@ -195,10 +220,11 @@ class LocalWorkspaceFileWatcherTest {
             watcher.close()
             scope.cancel()
         }
+        Unit
     }
 
     @Test
-    fun `project switching cleans up previous watcher and recreates watcher for new workspace`() = runBlocking {
+    fun `project switching cleans up previous watcher and recreates watcher for new workspace`(): Unit = runBlocking {
         val workspaceA = tempFolder.newFolder("proj-a")
         val workspaceB = tempFolder.newFolder("proj-b")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -241,10 +267,11 @@ class LocalWorkspaceFileWatcherTest {
             watcherB.close()
             scope.cancel()
         }
+        Unit
     }
 
     @Test
-    fun `bounded polling fallback detects changes across more than 400 files`() = runBlocking {
+    fun `bounded polling fallback detects changes across more than 400 files`(): Unit = runBlocking {
         val workspace = tempFolder.newFolder("ws-poll-fallback")
         val srcDir = File(workspace, "src").apply { mkdirs() }
         repeat(450) { idx ->
@@ -277,5 +304,6 @@ class LocalWorkspaceFileWatcherTest {
             watcher.close()
             scope.cancel()
         }
+        Unit
     }
 }

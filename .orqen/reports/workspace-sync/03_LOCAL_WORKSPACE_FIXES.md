@@ -1,16 +1,21 @@
 # 03 — Local Workspace Fixes
 
-## Implemented Changes (Part 2 — UI Components & Screens)
+## Part 1 Core Logic Modules
+- `app/src/main/java/com/jarves/mh/multiagent/workspace/CanonicalWorkspaceResolver.kt`
+  - Single canonical workspace resolver anchoring every project to `<filesDir>/team_workspaces/<projectId>` with validated PRoot guest mount `/workspace/<safeSlug>`.
+  - Bidirectional host <-> PRoot guest path translation (`hostFileToGuestPath`, `guestPathToHostFile`) guarded by `WorkspacePathValidator`.
+  - Safe, atomic remote artifact ingestion (`applyRemoteArtifacts`) blocking path traversal and `.git/` overwrites.
+- `app/src/main/java/com/jarves/mh/multiagent/workspace/WorkspaceAtomicIo.kt`
+  - Atomic sibling-temp write + `fsync` + `Files.move(ATOMIC_MOVE, REPLACE_EXISTING)` with fallback and cleanup.
+  - `FileVersionStamp` (mtime + size + SHA-256).
+- `app/src/main/java/com/jarves/mh/multiagent/workspace/WorkspaceFileTreeEngine.kt`
+  - Unbounded snapshot and full fingerprint (`computeFullFingerprint`) removing the 400-file and depth-7 limits.
+  - Lazy directory listing (`listDirectoryChildren`) and safe pagination (`listVisibleTreeNodes`).
+  - Exact change delta detection (`diffSnapshots`) for created, modified, deleted, renamed, and changed directories.
+- `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt` & `WorkspaceToolExecutor.kt`
+  - Delegated safe workspace resolution to `CanonicalWorkspaceResolver`, switched writes to `WorkspaceAtomicIo`, and added `rename_file` / `move_file`.
 
-1. **Canonical `workspaceDir` & Path Label Alignment (`TeamWorkspaceScreen.kt`):**
-   - `workspaceDir` is canonicalized via `.apply { mkdirs() }.canonicalFile` and keyed on `project.id`.
-   - `TeamDashboardScreen` receives `"/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})"`.
-2. **Removed 400-File/Entry Caps (`WorkspaceFileTreeState.kt`, `TeamWorkspaceScreen.kt`):**
-   - Replaced `computeWorkspaceFingerprint` (400-file cap) with `WorkspaceFileTreeLoader.computeFullWorkspaceSignature(...)` covering all non-ignored files and directories up to depth 32.
-   - Replaced 400-entry `collectChildren` with `WorkspaceFileTreeLoader.loadVisibleTree(...)` using lazy directory expansion + `visibleLimit` pagination (`DEFAULT_PAGE_SIZE = 200`, expandable on demand via "Load more") while reporting exact `totalEntryCount`.
-3. **Deep Search & Stale State Pruning (`WorkspaceFileTreeState.kt`):**
-   - `WorkspaceFileTreeLoader.searchWorkspaceFiles(...)` searches the entire workspace recursively (including collapsed directories, >400 files, >7 directory levels).
-   - `prunedExpandedDirs` removes deleted or out-of-root paths from `expandedDirs` automatically.
-   - `node.sizeBytes` is precomputed on `Dispatchers.IO` so Compose never calls `File.length()` during composition.
-4. **Preview Tab Sync (`TeamWorkspaceScreen.kt`):**
-   - `TeamDualPreviewTab` now uses `LocalWorkspaceFileWatcher` + `WorkspaceFileTreeLoader.computeFullWorkspaceSignature` instead of the 400-capped polling loop.
+## Part 2 UI Components & Screens (`TeamWorkspaceScreen.kt`, `ui/workspace/*`)
+- Canonicalized `workspaceDir` in `TeamWorkspaceScreen.kt` (`File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() }.canonicalFile`) and aligned `TeamDashboardScreen` `workspacePath` display (`"/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})"`).
+- `WorkspaceFileTreeState.kt`: replaced the 400-file/depth-8 caps with `WorkspaceFileTreeLoader.computeFullWorkspaceSignature(...)`, lazy tree expansion + `visibleLimit` pagination (`DEFAULT_PAGE_SIZE = 200`, expandable on demand via "Load more"), stale expanded-dir pruning (`prunedExpandedDirs`), and deep recursive search (`searchWorkspaceFiles`, up to depth 32).
+- `TeamDualPreviewTab`: replaced the 400-capped `computeWorkspaceFingerprint` polling loop with `LocalWorkspaceFileWatcher` + `WorkspaceFileTreeLoader.computeFullWorkspaceSignature`.
