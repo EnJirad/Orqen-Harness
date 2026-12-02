@@ -49,16 +49,21 @@ class DeveloperIntelligenceViewModelTest {
         projectId: String = "proj-alpha",
         category: ExperienceCategory = ExperienceCategory.BUILD_FIX,
         title: String = "Fix Gradle Kotlin metadata mismatch",
+        problemDescription: String = "Problem for $id in $projectId.",
+        errorSymptoms: String = "Symptom signature for $id",
+        rootCause: String = "Root cause isolated for $id.",
+        solution: String = "Verified fix applied for $id.",
+        tags: List<String> = listOf("tag-$id"),
         status: KnowledgeStatus = KnowledgeStatus.VERIFIED,
     ): ExperienceMemoryEntity = ExperienceMemoryEntity(
         experienceId = id,
         sourceProjectId = projectId,
         category = category,
         title = title,
-        problemDescription = "Build failed due to mismatched Kotlin compiler metadata.",
-        errorSymptoms = "Module was compiled with an incompatible version of Kotlin",
-        rootCause = "Gradle plugin version drifted from Kotlin stdlib version.",
-        solution = "Align Kotlin Gradle plugin and stdlib to 2.0.21.",
+        problemDescription = problemDescription,
+        errorSymptoms = errorSymptoms,
+        rootCause = rootCause,
+        solution = solution,
         verificationMethod = "assembleOnlineDebug",
         verificationEvidenceRefs = listOf(
             VerificationEvidenceRef(
@@ -71,7 +76,7 @@ class DeveloperIntelligenceViewModelTest {
         ),
         confidenceScore = 0.85,
         reusabilityScore = 0.80,
-        tags = listOf("gradle", "kotlin"),
+        tags = tags,
         status = status,
     )
 
@@ -130,10 +135,28 @@ class DeveloperIntelligenceViewModelTest {
     fun experienceBrowser_searchFilterDeleteAndExportJson() {
         val (coordinator, vm) = createVm()
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-build", category = ExperienceCategory.BUILD_FIX, title = "Gradle Kotlin mismatch"),
+            sampleVerifiedExperience(
+                id = "exp-build",
+                category = ExperienceCategory.BUILD_FIX,
+                title = "Gradle Kotlin mismatch",
+                problemDescription = "Build failed due to mismatched Kotlin compiler metadata.",
+                errorSymptoms = "Module was compiled with an incompatible version of Kotlin",
+                rootCause = "Gradle plugin version drifted from Kotlin stdlib version.",
+                solution = "Align Kotlin Gradle plugin and stdlib to 2.0.21.",
+                tags = listOf("gradle", "kotlin"),
+            ),
         )
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-sec", category = ExperienceCategory.SECURITY_LESSON, title = "Scrub Bearer tokens in logs"),
+            sampleVerifiedExperience(
+                id = "exp-sec",
+                category = ExperienceCategory.SECURITY_LESSON,
+                title = "Scrub Bearer tokens in logs",
+                problemDescription = "Authorization headers were exposed in debug logs.",
+                errorSymptoms = "Raw token printed in diagnostic trace",
+                rootCause = "HTTP logger printed headers before redaction.",
+                solution = "Pass all diagnostic log payloads through SecretSanitizer.",
+                tags = listOf("security", "logging"),
+            ),
         )
         vm.refresh()
 
@@ -170,10 +193,30 @@ class DeveloperIntelligenceViewModelTest {
     fun crossProjectQueue_approveRejectAndRevoke_recordsReviewsAndStatuses() {
         val (coordinator, vm) = createVm(activeProjectId = "proj-beta")
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-a", projectId = "proj-alpha", title = "Reuse candidate A"),
+            sampleVerifiedExperience(
+                id = "exp-a",
+                projectId = "proj-alpha",
+                category = ExperienceCategory.BUILD_FIX,
+                title = "Reuse candidate A",
+                problemDescription = "NDK ABI filter omitted arm64-v8a during CI assemble.",
+                errorSymptoms = "UnsatisfiedLinkError for native proot binary",
+                rootCause = "Missing abiFilters entry in Gradle defaultConfig.",
+                solution = "Pin arm64-v8a in defaultConfig.ndk.abiFilters.",
+                tags = listOf("ndk", "abi"),
+            ),
         )
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-b", projectId = "proj-alpha", title = "Reuse candidate B"),
+            sampleVerifiedExperience(
+                id = "exp-b",
+                projectId = "proj-alpha",
+                category = ExperienceCategory.TESTING_SOLUTION,
+                title = "Reuse candidate B",
+                problemDescription = "Robolectric resource lookup failed in JVM unit test.",
+                errorSymptoms = "Resources.NotFoundException during ViewModel test",
+                rootCause = "isIncludeAndroidResources was not enabled in testOptions.",
+                solution = "Enable unitTests.isIncludeAndroidResources = true.",
+                tags = listOf("robolectric", "testing"),
+            ),
         )
         vm.refresh()
 
@@ -236,10 +279,30 @@ class DeveloperIntelligenceViewModelTest {
         val (coordinator, vm) = createVm()
         vm.addOrUpdatePreference(PreferenceCategory.CODE_QUALITY, "no_duplication", "Extend existing engines")
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-p1", projectId = "proj-alpha", title = "Alpha fix"),
+            sampleVerifiedExperience(
+                id = "exp-p1",
+                projectId = "proj-alpha",
+                category = ExperienceCategory.BUILD_FIX,
+                title = "Alpha fix",
+                problemDescription = "Alpha module manifest merger conflict on FileProvider.",
+                errorSymptoms = "Attribute provider#authorities conflict",
+                rootCause = "Duplicate FileProvider authority across build flavors.",
+                solution = "Use applicationId placeholder in provider authorities.",
+                tags = listOf("alpha", "manifest"),
+            ),
         )
         coordinator.experienceRepository.saveExperience(
-            sampleVerifiedExperience(id = "exp-p2", projectId = "proj-beta", title = "Beta fix"),
+            sampleVerifiedExperience(
+                id = "exp-p2",
+                projectId = "proj-beta",
+                category = ExperienceCategory.ANDROID_PLATFORM_FIX,
+                title = "Beta fix",
+                problemDescription = "Beta foreground service crashed on Android 14 start.",
+                errorSymptoms = "MissingForegroundServiceTypeException",
+                rootCause = "Service declaration omitted foregroundServiceType.",
+                solution = "Declare dataSync foregroundServiceType in AndroidManifest.",
+                tags = listOf("beta", "service"),
+            ),
         )
         vm.refresh()
 
