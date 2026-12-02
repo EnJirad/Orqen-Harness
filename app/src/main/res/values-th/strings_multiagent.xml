@@ -334,4 +334,42 @@
     <string name="manager_universe_empty_title">ยังไม่มีข้อมูลในจักรวาล AI</string>
     <string name="manager_universe_empty_desc">สร้างโปรเจกต์หรือเพิ่ม AI Agent เพื่อแสดงดวงดาวและความเชื่อมโยงจากระบบจริง</string>
     <string name="manager_universe_hint">ลากเพื่อหมุน · จีบนิ้วเพื่อซูม · แตะดวงดาวเพื่อดูข้อมูล</string>
+
+    <!-- AI Universe: AI Office (ภาษาไทย) -->
+    <string name="universe_tab_galaxy">กาแล็กซี AI</string>
+    <string name="universe_tab_office">ออฟฟิศ AI</string>
+    <string name="office_camera_2d">2D ไอโซ</string>
+    <string name="office_camera_3d">3D หมุนมุม</string>
+    <string name="office_camera_reset">รีเซ็ตมุมกล้อง</string>
+    <string name="office_camera_zoom_in">ซูมเข้า</string>
+    <string name="office_camera_zoom_out">ซูมออก</string>
+    <string name="office_following_fmt">กำลังติดตาม %1$s</string>
+    <string name="office_stop_following">หยุดติดตาม</string>
+    <string name="office_reports_title">รายงานห้องผู้บริหาร</string>
+    <string name="office_reports_empty_title">ยังไม่มีรายงานถึงผู้บริหาร</string>
+    <string name="office_reports_empty_desc">รายงานงานเสร็จสิ้น คำขออนุมัติ และการแจ้งเตือนสำคัญจาก AI Agent จะแสดงที่นี่</string>
+    <string name="office_report_acknowledge">รับทราบ</string>
+    <string name="office_report_acknowledged">รับทราบแล้ว</string>
+    <string name="office_disconnected_banner">ขาดการเชื่อมต่อ Runtime — แสดงผังล่าสุด</string>
+    <string name="office_empty_agents_title">ออฟฟิศพร้อมต้อนรับ AI Agent</string>
+    <string name="office_empty_agents_desc">โต๊ะทำงานและพื้นที่งานแบบ Pixel Art จะจัดสรรอัตโนมัติ 1:1 เมื่อมี AI Agent จริงในระบบ</string>
+    <string name="office_hint_2d">ลากเพื่อเลื่อน · จีบนิ้วเพื่อซูม · แตะตัวละครหรือห้อง</string>
+    <string name="office_hint_3d">ลากเพื่อหมุน 3D · สองนิ้วเลื่อนและซูม · แตะตัวละคร</string>
+    <string name="office_action_chat">เปิดแชท</string>
+    <string name="office_action_tasks">รายละเอียดงาน</string>
+    <string name="office_action_profile">โปรไฟล์ Agent</string>
+    <string name="office_action_focus">โฟกัส</string>
+    <string name="office_action_follow">ติดตาม</string>
+    <string name="office_action_return_desk">กลับโต๊ะทำงาน</string>
+    <string name="office_action_move_room">ย้ายห้องทำงาน</string>
+    <string name="office_label_room">ห้องปัจจุบัน</string>
+    <string name="office_label_desk">โต๊ะประจำตำแหน่ง</string>
+    <string name="office_label_activity">กิจกรรมและแอนิเมชัน</string>
+    <string name="office_label_task">งานปัจจุบัน</string>
+    <string name="office_label_progress">ความคืบหน้างานจริง</string>
+    <string name="office_label_interaction">การสื่อสารที่กำลังเกิดขึ้น</string>
+    <string name="office_label_recent_events">เหตุการณ์ล่าสุดในออฟฟิศ</string>
+    <string name="office_no_active_task">ยังไม่มีงานที่กำลังดำเนินการ</string>
+    <string name="office_task_dialog_title_fmt">%1$s · รายการงานที่ได้รับมอบหมาย</string>
+    <string name="office_task_dialog_empty">ยังไม่มี Task จริงที่มอบหมายให้ Agent นี้</string>
 </resources>

@@ -334,4 +334,42 @@
     <string name="manager_universe_empty_title">AI Universe is Empty</string>
     <string name="manager_universe_empty_desc">Create a project or add AI agents to see live stars and real-time connections here.</string>
     <string name="manager_universe_hint">Drag to rotate · Pinch to zoom · Tap any star</string>
+
+    <!-- AI Universe: AI Office -->
+    <string name="universe_tab_galaxy">AI Galaxy</string>
+    <string name="universe_tab_office">AI Office</string>
+    <string name="office_camera_2d">2D Iso</string>
+    <string name="office_camera_3d">3D Orbit</string>
+    <string name="office_camera_reset">Reset Camera</string>
+    <string name="office_camera_zoom_in">Zoom In</string>
+    <string name="office_camera_zoom_out">Zoom Out</string>
+    <string name="office_following_fmt">Following %1$s</string>
+    <string name="office_stop_following">Stop Following</string>
+    <string name="office_reports_title">Executive Office Reports</string>
+    <string name="office_reports_empty_title">No Executive Reports Yet</string>
+    <string name="office_reports_empty_desc">Task completions, approvals, and critical alerts from active AI agents will appear here.</string>
+    <string name="office_report_acknowledge">Acknowledge</string>
+    <string name="office_report_acknowledged">Acknowledged</string>
+    <string name="office_disconnected_banner">Runtime Disconnected — showing last known layout</string>
+    <string name="office_empty_agents_title">Office Ready for AI Agents</string>
+    <string name="office_empty_agents_desc">Desks and pixel-art workspaces allocate automatically 1:1 when real AI Agents are registered.</string>
+    <string name="office_hint_2d">Drag to pan · Pinch to zoom · Tap character or room</string>
+    <string name="office_hint_3d">Drag to orbit 3D · Two-finger pan &amp; zoom · Tap character</string>
+    <string name="office_action_chat">Open Chat</string>
+    <string name="office_action_tasks">Task Details</string>
+    <string name="office_action_profile">Agent Profile</string>
+    <string name="office_action_focus">Focus</string>
+    <string name="office_action_follow">Follow</string>
+    <string name="office_action_return_desk">Return to Desk</string>
+    <string name="office_action_move_room">Assign Room</string>
+    <string name="office_label_room">Current Room</string>
+    <string name="office_label_desk">Assigned Desk</string>
+    <string name="office_label_activity">Activity &amp; Animation</string>
+    <string name="office_label_task">Current Task</string>
+    <string name="office_label_progress">Verified Task Progress</string>
+    <string name="office_label_interaction">Active Interaction</string>
+    <string name="office_label_recent_events">Recent Office Events</string>
+    <string name="office_no_active_task">No active task assigned</string>
+    <string name="office_task_dialog_title_fmt">%1$s · Assigned Tasks</string>
+    <string name="office_task_dialog_empty">No real tasks are currently assigned to this agent.</string>
 </resources>

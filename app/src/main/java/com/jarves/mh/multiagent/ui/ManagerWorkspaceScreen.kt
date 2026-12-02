@@ -42,6 +42,7 @@ import com.jarves.mh.multiagent.supervisor.SupervisorDecisionType
 import com.jarves.mh.multiagent.supervisor.SupervisorOperationalStatus
 import com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot
 import com.jarves.mh.multiagent.tasks.TeamTask
+import com.jarves.mh.multiagent.ui.office.AiUniverseHubScreen
 import com.jarves.mh.provider.core.ProviderConfig
 import com.jarves.mh.provider.core.ProviderType
 import com.jarves.mh.runtime.AntigravityAuthState
@@ -305,9 +306,10 @@ fun ManagerWorkspaceScreen(
                     onOpenPlanFile = onOpenPlanFile,
                 )
 
-                ManagerTab.UNIVERSE -> AiUniverse3DScreen(
+                ManagerTab.UNIVERSE -> AiUniverseHubScreen(
                     activeProject = project,
                     allProjects = allProjects,
+                    workspaceDir = workspaceDir,
                     agents = agents,
                     tasks = tasks,
                     multiPartPlan = multiPartPlan,
@@ -319,6 +321,7 @@ fun ManagerWorkspaceScreen(
                     activeChatTargetSlots = activeChatTargetSlots,
                     onSelectProject = onSelectProject,
                     onOpenAgentConfig = onOpenAgentDetail,
+                    onOpenChat = onOpenChat,
                 )
 
                 ManagerTab.DECISIONS -> ManagerDecisionsTab(

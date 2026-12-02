@@ -1,47 +1,35 @@
-# Part 2 Report: UI Components & Screens — Developer Intelligence & Persistent Experience
+# Part 2 Implementation Report: UI Components & Screens (AI Universe — AI Office)
 
+- **Plan ID:** `plan-33179c7a` (v1)
 - **Part ID:** `part-2`
-- **Plan ID:** `plan-dd42162a` (v1)
-- **Step ID:** `step-a5363004`
-- **Assignment ID:** `asgn-81230eed-4`
-- **Assigned Agent:** `agent-02`
+- **Assigned Agent:** `agent-03`
+- **Core Engine Independence:** Zero files modified under `app/src/main/java/com/jarves/mh/multiagent/office/` or `AiUniverse3DScreen.kt`.
 
-## Summary of Implemented Deliverables
+## Deliverables Implemented
+1. **Localized String Resources (EN & TH)**
+   - `app/src/main/res/values/strings_multiagent.xml`
+   - `app/src/main/res/values-th/strings_multiagent.xml`
+   - Added 38 matching UI strings for AI Galaxy / AI Office tabs, 2D/3D camera controls, room navigation, Executive Office reports, agent actions, and empty/disconnected states (zero emojis).
 
-### 1. ViewModel & Reactive State (`com.jarves.mh.ui.intelligence`)
-- **`app/src/main/java/com/jarves/mh/ui/intelligence/DeveloperIntelligenceViewModel.kt`**:
-  - Reactive `StateFlow<DeveloperIntelligenceUiState>` over `DeveloperIntelligenceCoordinator` (all store/engine I/O dispatched off the Main thread on `Dispatchers.IO`).
-  - Full state & actions for all 5 tabs:
-    1. **Developer Profile Dashboard**: confirmed preferences, pending candidates, storage estimate, last updated timestamp, manual add/edit/confirm/deactivate/delete preferences, and chronological `LearningEventEntity` activity timeline.
-    2. **Experience Memory Browser**: search query, 13-category filter, `KnowledgeStatus` filter, detail inspection, revoke, delete, and sanitized JSON export (`serializeExportedKnowledge`).
-    3. **Cross-Project Knowledge Review Queue**: pending verified candidates with human `Approve` (`APPROVED_CROSS_PROJECT` + `KnowledgeReviewEntity`) and `Reject` (`REJECTED`) actions, plus review history.
-    4. **AI Performance Advisor Settings**: `AUTO` / `MANUAL` mode selection, all 8 `AdaptiveTaskPreset` presets, max cost ceiling (USD), live recommendation preview, snapshot save/apply, and configuration history rollback.
-    5. **Privacy & Data Controls**: master learning toggle, `LearningMode`, `CrossProjectApprovalMode`, global & per-project cross-project export/import policies, memory retention settings (`maxExperiencesRetained`, `retentionDays`), JSON export, per-project experience clearing, and delete-all developer memories.
+2. **Isometric Pixel-Art Palette & Sprite Renderer**
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/OfficePixelArtPalette.kt`
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/OfficePixelSpriteRenderer.kt`
+   - Renders warm wood/carpet/tile isometric floorplan, cutaway perimeter walls with windows, area rugs, all 12 furniture types with live active workstation monitor glow, Owner pixel sprite in Executive Office, and 2D pixel-art character sprites (with directional billboard poses, 13 expressive animation states, pixel accessories, activity bubbles, and matching `PixelArtAgentPortrait`) sorted back-to-front via `buildOfficeRenderQueue(...)` in both 2D and 3D modes.
 
-### 2. Jetpack Compose UI (`com.jarves.mh.ui.intelligence`)
-- **`app/src/main/java/com/jarves/mh/ui/intelligence/DeveloperIntelligenceScreen.kt`**:
-  - Preserves ORQEN minimalist monochrome Material 3 design tokens (`OrqenSuccessSoft`, `OrqenWarningSoft`, `OrqenErrorSoft`, `RoundedCornerShape(16.dp)`, vector Material icons only — zero emojis).
-  - Implements all 5 tabbed sections, preference add/edit dialog, experience detail dialog, JSON export preview + clipboard copy dialog, and destructive action confirmation dialogs.
+3. **Interactive Canvas & Material 3 Panels**
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/AiOfficeCanvas.kt`
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/AiOfficePanels.kt`
+   - Implements pan/pinch-zoom (2D Isometric), drag-orbit/pan/pinch-zoom (3D Interactive with 2D billboarded sprites), tap hit-testing for characters and rooms, room & character nameplates, top camera/reports HUD, bottom room navigator, interactive Agent Detail Sheet (with real runtime progress only when non-null, room reassignment, focus/follow/return-to-desk, task details dialog), and Executive Office Reports dialog.
 
-### 3. Localization (English, Thai, Burmese)
-- **`app/src/main/res/values/strings_intelligence.xml`** (English)
-- **`app/src/main/res/values-th/strings_intelligence.xml`** (Thai)
-- **`app/src/main/res/values-my/strings_intelligence.xml`** (Burmese)
-- **`app/src/main/java/com/jarves/mh/ui/theme/AppLanguage.kt`**: Added `BURMESE("my", "Burmese", "မြန်မာ")` to `AppLanguage`.
+4. **Screen Integration & Two-Tab AI Universe Hub**
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/AiOfficeScreen.kt`
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/office/AiUniverseHubScreen.kt`
+   - `app/src/main/java/com/jarves/mh/multiagent/ui/ManagerWorkspaceScreen.kt`
+   - Preserves existing `AiUniverse3DScreen` under `AI Galaxy` and integrates `AiOfficeScreen` under `AI Office` with lifecycle-aware pause/resume, adaptive frame tick, event-driven runtime sync, and `Dispatchers.IO` config persistence.
 
-### 4. Navigation & Settings Integration
-- **`app/src/main/java/com/jarves/mh/ui/MainViewModel.kt`**: Exposed `developerIntelligenceCoordinator` backed by the existing `SqliteOrqenTaskStore`.
-- **`app/src/main/java/com/jarves/mh/ui/SettingsScreenModern.kt`**: Added the "Developer Intelligence & Memory" entry card under `settings_group_ai` with `onOpenDeveloperIntelligence` callback.
-- **`app/src/main/java/com/jarves/mh/ui/PocketDevApp.kt`**: Wired `showDeveloperIntelligence` state, `BackHandler`, `showBottomNav`, and `DeveloperIntelligenceScreen` rendering inside `RootScreen.SETTINGS`.
+5. **Unit Tests**
+   - `app/src/test/java/com/jarves/mh/multiagent/ui/office/AiOfficeUiStateAndPaletteTest.kt`
+   - Verifies visual metadata completeness (zero emojis), back-to-front Painter's algorithm depth ordering in both 2D and 3D modes, active workstation detection, and view-mode persistence preservation.
 
-### 5. Automated Unit & UI State Tests
-- **`app/src/test/java/com/jarves/mh/ui/intelligence/DeveloperIntelligenceViewModelTest.kt`**:
-  - Tests developer profile CRUD + candidate confirmation + secret rejection.
-  - Tests experience browser search, category filtering, JSON export, and individual deletion.
-  - Tests cross-project approval queue (`Approve`, `Reject`, `Revoke`) and `KnowledgeReviewEntity` recording.
-  - Tests AI Performance Advisor preset switching, AUTO apply, MANUAL preview-only, and rollback.
-  - Tests privacy policy updates, per-project sharing opt-out, project experience clearing, and delete-all memories.
-
-### Verification Status
-- Local Gradle execution is disabled per strict GitHub-Only CI policy.
-- All changes are committed and pushed to GitHub (`main`) for full `testOnlineDebugUnitTest` + `assembleOnlineDebug` verification via `.github/workflows/android-build.yml`.
+## Verification
+- Pending GitHub Actions CI run (`android-build.yml` -> `testOnlineDebugUnitTest` + `assembleOnlineDebug`). Local Gradle execution intentionally skipped per repository GitHub-only CI policy.
