@@ -209,7 +209,7 @@ class DeveloperIntelligenceViewModelTest {
             sampleVerifiedExperience(
                 id = "exp-b",
                 projectId = "proj-alpha",
-                category = ExperienceCategory.TESTING_SOLUTION,
+                category = ExperienceCategory.TESTING_STRATEGY,
                 title = "Reuse candidate B",
                 problemDescription = "Robolectric resource lookup failed in JVM unit test.",
                 errorSymptoms = "Resources.NotFoundException during ViewModel test",
@@ -295,7 +295,7 @@ class DeveloperIntelligenceViewModelTest {
             sampleVerifiedExperience(
                 id = "exp-p2",
                 projectId = "proj-beta",
-                category = ExperienceCategory.ANDROID_PLATFORM_FIX,
+                category = ExperienceCategory.TECHNICAL_PATTERN,
                 title = "Beta fix",
                 problemDescription = "Beta foreground service crashed on Android 14 start.",
                 errorSymptoms = "MissingForegroundServiceTypeException",
