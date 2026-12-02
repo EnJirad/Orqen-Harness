@@ -554,6 +554,7 @@ class FileBackedOrqenTaskStore(
         root.put("taskConversationLinks", linkArr)
 
         val taskArr = JSONArray()
+        val stepArr = JSONArray()
         val msgArr = JSONArray()
         val chkArr = JSONArray()
         val evtArr = JSONArray()
@@ -570,6 +571,21 @@ class FileBackedOrqenTaskStore(
                     .put("createdAt", t.createdAt)
                     .put("updatedAt", t.updatedAt),
             )
+            delegate.listStepsForTask(t.taskId).forEach { s ->
+                stepArr.put(
+                    JSONObject()
+                        .put("stepId", s.stepId)
+                        .put("taskId", s.taskId)
+                        .put("sequenceNumber", s.sequenceNumber)
+                        .put("title", s.title)
+                        .put("description", s.description)
+                        .put("assignedAgentId", s.assignedAgentId)
+                        .put("status", s.status.name)
+                        .put("retryCount", s.retryCount)
+                        .put("outputSummary", s.outputSummary)
+                        .put("completedAt", s.completedAt ?: -1L),
+                )
+            }
             delegate.listAgentMessagesForTask(t.taskId, 500).forEach { m ->
                 msgArr.put(
                     JSONObject()
@@ -607,6 +623,7 @@ class FileBackedOrqenTaskStore(
             }
         }
         root.put("tasks", taskArr)
+        root.put("steps", stepArr)
         root.put("agentMessages", msgArr)
         root.put("checkpoints", chkArr)
         root.put("taskEvents", evtArr)
@@ -675,6 +692,25 @@ class FileBackedOrqenTaskStore(
                     messageType = AgentMessageKind.valueOf(o.getString("messageType")),
                     content = o.getString("content"),
                     timestamp = o.optLong("timestamp"),
+                ),
+            )
+        }
+        val stepArr = root.optJSONArray("steps") ?: JSONArray()
+        for (i in 0 until stepArr.length()) {
+            val o = stepArr.getJSONObject(i)
+            val completedAtVal = o.optLong("completedAt", -1L).takeIf { it >= 0L }
+            delegate.upsertStep(
+                TaskStepEntity(
+                    stepId = o.getString("stepId"),
+                    taskId = o.getString("taskId"),
+                    sequenceNumber = o.optInt("sequenceNumber", 0),
+                    title = o.optString("title", ""),
+                    description = o.optString("description", ""),
+                    assignedAgentId = o.optString("assignedAgentId", "agent-02"),
+                    status = StepStatus.valueOf(o.optString("status", StepStatus.PENDING.name)),
+                    retryCount = o.optInt("retryCount", 0),
+                    outputSummary = o.optString("outputSummary", ""),
+                    completedAt = completedAtVal,
                 ),
             )
         }

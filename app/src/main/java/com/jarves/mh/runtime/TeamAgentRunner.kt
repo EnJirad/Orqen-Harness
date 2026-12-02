@@ -795,6 +795,7 @@ class TeamAgentRunner(
                         modelId = resolvedModelId,
                         temperature = agent.config.temperature.toDouble(),
                         maxTokens = agent.config.maxTokens,
+                        options = com.jarves.mh.provider.core.ProviderRequestOptions(sessionId = conversationSessionId),
                     ).collect { chunk ->
                         if (chunk.deltaText.isNotEmpty() && fullText.length < defaultPolicy.maxResponseBytes) {
                             fullText.append(chunk.deltaText)

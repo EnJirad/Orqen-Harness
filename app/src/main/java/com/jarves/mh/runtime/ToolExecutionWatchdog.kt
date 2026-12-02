@@ -185,6 +185,7 @@ data class ProcessExecutionRecord(
     val startedAtMs: Long,
     val lastActivityAtMs: Long,
     val status: ManagedProcessStatus = ManagedProcessStatus.RUNNING,
+    val terminationReason: String? = null,
 )
 
 /**
@@ -193,9 +194,11 @@ data class ProcessExecutionRecord(
  * - Serializes / guards workspace mutations so a retry CANNOT start in the same workspace until any prior
  *   execution's process is confirmed terminated.
  * - Performs safe process-tree termination (graceful -> forcible -> confirmed exit) preventing zombie/orphan processes.
+ * - Retains bounded finished history ([maxRetainedCompletedRecords]) to prevent unbounded RAM growth.
  */
 class ProcessLifecycleManager(
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val maxRetainedCompletedRecords: Int = 256,
 ) {
     private val records = ConcurrentHashMap<String, ProcessExecutionRecord>()
     private val activeProcesses = ConcurrentHashMap<String, Process>()
@@ -283,13 +286,35 @@ class ProcessLifecycleManager(
         records.values.filter { it.status == ManagedProcessStatus.RUNNING || it.status == ManagedProcessStatus.TERMINATING }
 
     @Synchronized
-    fun markFinished(executionId: String, finalStatus: ManagedProcessStatus = ManagedProcessStatus.EXITED) {
+    fun markFinished(
+        executionId: String,
+        finalStatus: ManagedProcessStatus = ManagedProcessStatus.EXITED,
+        terminationReason: String? = null,
+    ) {
         val old = records[executionId]
         if (old != null) {
-            records[executionId] = old.copy(status = finalStatus, lastActivityAtMs = clock())
+            records[executionId] = old.copy(
+                status = finalStatus,
+                lastActivityAtMs = clock(),
+                terminationReason = terminationReason ?: old.terminationReason,
+            )
             workspaceOwners.remove(old.workspaceKey, executionId)
         }
         activeProcesses.remove(executionId)
+        pruneCompletedRecordsIfNeeded()
+    }
+
+    private fun pruneCompletedRecordsIfNeeded() {
+        val limit = maxRetainedCompletedRecords.coerceAtLeast(16)
+        val completed = records.values.filter {
+            it.status != ManagedProcessStatus.RUNNING && it.status != ManagedProcessStatus.TERMINATING
+        }
+        val excess = completed.size - limit
+        if (excess > 0) {
+            completed.sortedBy { it.lastActivityAtMs }
+                .take(excess)
+                .forEach { records.remove(it.executionId) }
+        }
     }
 
     /**
@@ -301,6 +326,7 @@ class ProcessLifecycleManager(
         executionId: String,
         process: Process? = activeProcesses[executionId],
         reasonStatus: ManagedProcessStatus = ManagedProcessStatus.KILLED,
+        terminationReason: String? = null,
         graceMs: Long = 1_000L,
         confirmMs: Long = 4_000L,
     ): Boolean {
@@ -309,11 +335,11 @@ class ProcessLifecycleManager(
         }
         val proc = process ?: activeProcesses[executionId]
         if (proc == null) {
-            markFinished(executionId, reasonStatus)
+            markFinished(executionId, reasonStatus, terminationReason)
             return true
         }
         if (!proc.isAlive) {
-            markFinished(executionId, ManagedProcessStatus.EXITED)
+            markFinished(executionId, ManagedProcessStatus.EXITED, terminationReason)
             return true
         }
         val pid = records[executionId]?.pid ?: extractPid(proc)
@@ -331,7 +357,7 @@ class ProcessLifecycleManager(
         }
         val confirmedDead = !proc.isAlive
         if (confirmedDead) {
-            markFinished(executionId, reasonStatus)
+            markFinished(executionId, reasonStatus, terminationReason ?: reasonStatus.name)
         }
         return confirmedDead
     }

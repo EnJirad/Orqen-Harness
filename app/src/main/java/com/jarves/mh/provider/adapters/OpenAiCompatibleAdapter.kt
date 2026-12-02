@@ -209,62 +209,67 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             requestJson.put("tool_choice", "auto")
         }
 
-        conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode !in 200..299) {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            throw RuntimeException("OpenAI API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
-        }
-
-        val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
-        var line: String?
-        while (reader.readLine().also { line = it } != null) {
-            val l = line?.trim() ?: continue
-            if (l.isEmpty() || l.startsWith(":")) continue
-            if (l.startsWith("data:")) {
-                val data = l.substring(5).trim()
-                if (data == "[DONE]") {
-                    emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))
-                    break
-                }
-                try {
-                    val chunkJson = JSONObject(data)
-                    val choices = chunkJson.optJSONArray("choices")
-                    if (choices != null && choices.length() > 0) {
-                        val first = choices.getJSONObject(0)
-                        val delta = first.optJSONObject("delta")
-                        val content = delta?.optString("content", "") ?: ""
-                        val finish = first.optString("finish_reason", "").takeIf { it.isNotBlank() && it != "null" }
-                        // Native tool calls arrive as index-keyed fragments; emit each one as a delta
-                        // so the loop can accumulate them without buffering the whole response.
-                        val toolDeltas = delta?.optJSONArray("tool_calls")
-                        if (toolDeltas != null) {
-                            for (i in 0 until toolDeltas.length()) {
-                                val tc = toolDeltas.optJSONObject(i) ?: continue
-                                val fn = tc.optJSONObject("function")
-                                emit(
-                                    AiStreamChunk(
-                                        deltaText = "",
-                                        toolCallDelta = ToolCallDelta(
-                                            index = tc.optInt("index", i),
-                                            id = tc.optString("id").takeIf { it.isNotBlank() },
-                                            name = fn?.optString("name")?.takeIf { it.isNotBlank() },
-                                            argumentsFragment = fn?.optString("arguments")
-                                                ?.takeIf { it.isNotEmpty() },
-                                        ),
-                                    ),
-                                )
-                            }
-                        }
-                        if (content.isNotEmpty() || finish != null) {
-                            emit(AiStreamChunk(
-                                deltaText = content,
-                                isFinished = finish != null && finish != "null",
-                                finishReason = finish,
-                            ))
-                        }
-                    }
-                } catch (_: Exception) { }
+        try {
+            conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                throw RuntimeException("OpenAI API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
             }
+
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line?.trim() ?: continue
+                    if (l.isEmpty() || l.startsWith(":")) continue
+                    if (l.startsWith("data:")) {
+                        val data = l.substring(5).trim()
+                        if (data == "[DONE]") {
+                            emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))
+                            break
+                        }
+                        try {
+                            val chunkJson = JSONObject(data)
+                            val choices = chunkJson.optJSONArray("choices")
+                            if (choices != null && choices.length() > 0) {
+                                val first = choices.getJSONObject(0)
+                                val delta = first.optJSONObject("delta")
+                                val content = delta?.optString("content", "") ?: ""
+                                val finish = first.optString("finish_reason", "").takeIf { it.isNotBlank() && it != "null" }
+                                // Native tool calls arrive as index-keyed fragments; emit each one as a delta
+                                // so the loop can accumulate them without buffering the whole response.
+                                val toolDeltas = delta?.optJSONArray("tool_calls")
+                                if (toolDeltas != null) {
+                                    for (i in 0 until toolDeltas.length()) {
+                                        val tc = toolDeltas.optJSONObject(i) ?: continue
+                                        val fn = tc.optJSONObject("function")
+                                        emit(
+                                            AiStreamChunk(
+                                                deltaText = "",
+                                                toolCallDelta = ToolCallDelta(
+                                                    index = tc.optInt("index", i),
+                                                    id = tc.optString("id").takeIf { it.isNotBlank() },
+                                                    name = fn?.optString("name")?.takeIf { it.isNotBlank() },
+                                                    argumentsFragment = fn?.optString("arguments")
+                                                        ?.takeIf { it.isNotEmpty() },
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                                if (content.isNotEmpty() || finish != null) {
+                                    emit(AiStreamChunk(
+                                        deltaText = content,
+                                        isFinished = finish != null && finish != "null",
+                                        finishReason = finish,
+                                    ))
+                                }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            }
+        } finally {
+            runCatching { conn.disconnect() }
         }
     }.flowOn(Dispatchers.IO)
 
