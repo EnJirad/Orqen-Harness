@@ -954,9 +954,10 @@ fun CentralGroupChatScreen(
                                         .border(1.dp, OrqenMint.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
                                         .background(MaterialTheme.colorScheme.surfaceVariant),
                                 ) {
-                                    if (thumb != null) {
+                                    val thumbBitmap = thumb
+                                    if (thumbBitmap != null) {
                                         Image(
-                                            bitmap = thumb,
+                                            bitmap = thumbBitmap,
                                             contentDescription = "Attached image",
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize(),
