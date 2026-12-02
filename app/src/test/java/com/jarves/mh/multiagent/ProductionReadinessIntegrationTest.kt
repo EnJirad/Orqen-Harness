@@ -516,6 +516,8 @@ class ProductionReadinessIntegrationTest {
                 agentId = "agent-01",
                 displayName = "Lead",
                 role = "Lead",
+                providerId = "p",
+                modelId = "m",
                 capabilities = setOf("lead", "architect"),
             ),
         )
@@ -524,6 +526,8 @@ class ProductionReadinessIntegrationTest {
                 agentId = "agent-02",
                 displayName = "Dev",
                 role = "Developer",
+                providerId = "p",
+                modelId = "m",
                 capabilities = setOf("code", "fix"),
             ),
         )
