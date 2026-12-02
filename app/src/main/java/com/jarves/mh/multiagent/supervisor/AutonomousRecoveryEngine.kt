@@ -500,4 +500,22 @@ class AutonomousRecoveryEngine(
     fun resetProviderFailures(providerId: String) {
         providerFailureCounts.remove(providerId)
     }
+
+    /**
+     * Clears stale failure, quota-reset, and switch-budget entries for a newly verified
+     * ([providerId], [modelId]) pair so the supervisor can run on it immediately without waiting.
+     */
+    fun onModelSwitchedAndVerified(providerId: String, modelId: String) {
+        val cleanProvider = providerId.trim()
+        val cleanModel = modelId.trim()
+        if (cleanProvider.isNotEmpty()) {
+            providerFailureCounts.remove(cleanProvider)
+        }
+        val key = "$cleanProvider:$cleanModel"
+        modelQuotaResetAtMs.remove(key)
+        failedModelKeysPerStep.values.forEach { failedSet ->
+            failedSet.remove(key)
+        }
+        modelSwitchCountPerStep.clear()
+    }
 }

@@ -45,6 +45,14 @@ object ModelSwitchVerification {
     const val MESSAGE_MODEL_READY: String = "Model ready — agent resumed"
 
     /**
+     * Returns true when either the provider id or model id changed between [previous] and [updated]
+     * (ignoring leading/trailing whitespace).
+     */
+    fun didModelOrProviderChange(previous: AgentConfig, updated: AgentConfig): Boolean =
+        previous.providerId.trim() != updated.providerId.trim() ||
+            previous.modelId.trim() != updated.modelId.trim()
+
+    /**
      * Human-readable model label for an agent config: the selected model, otherwise the provider id,
      * otherwise the slot name. Never blank so UI labels stay readable.
      */

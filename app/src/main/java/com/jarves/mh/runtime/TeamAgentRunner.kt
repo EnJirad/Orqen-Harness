@@ -5,19 +5,28 @@ import com.jarves.mh.model.AgentKind
 import com.jarves.mh.multiagent.engine.ClassifiedError
 import com.jarves.mh.multiagent.engine.RequestExecutionPolicy
 import com.jarves.mh.multiagent.engine.StructuredErrorClassifier
+import com.jarves.mh.multiagent.model.ActivityType
+import com.jarves.mh.multiagent.model.AgentLifecycleState
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.model.ModelSwitchVerification
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.provider.core.AiMessage
+import com.jarves.mh.provider.core.ConnectionTestResult
 import com.jarves.mh.provider.core.ProviderConfig
 import com.jarves.mh.provider.core.ProviderType
 import com.jarves.mh.provider.manager.ProviderManager
 import java.io.File
 import java.io.RandomAccessFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -69,6 +78,134 @@ class TeamAgentRunner(
     fun clearResponseCache() {
         localResponseCache.clear()
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Instant model-switch verification (Owner requirement)
+    // ---------------------------------------------------------------------------------------------
+
+    private val verificationStates = java.util.concurrent.ConcurrentHashMap<String, ModelVerificationState>()
+    private val verificationJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val verificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Snapshot of the last model-switch verification for one agent slot. */
+    fun verificationState(slotId: String): ModelVerificationState =
+        verificationStates[slotId] ?: ModelVerificationState()
+
+    fun resetVerificationState() {
+        verificationJobs.values.forEach { it.cancel() }
+        verificationJobs.clear()
+        verificationStates.clear()
+    }
+
+    /**
+     * Verifies the freshly selected provider/model for [agent] and, when it is usable, un-pauses the
+     * agent immediately so the very next turn runs on the new model without waiting for a quota reset.
+     *
+     * Cancels any older in-flight verification for the same slot so rapid model switches never race.
+     * Runs in the background (never blocks the caller) and publishes progress through [onState].
+     */
+    fun verifyAndResume(
+        agent: AgentState,
+        providerConfig: ProviderConfig?,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+        onState: (ModelVerificationState) -> Unit = {},
+        onVerifiedUsable: ((AgentState) -> Unit)? = null,
+    ) {
+        val slotId = agent.config.slot.id
+        val modelId = ModelSwitchVerification.modelLabel(agent.config)
+        val checking = ModelSwitchVerification.checking(modelId)
+        verificationJobs.remove(slotId)?.cancel()
+        verificationStates[slotId] = checking
+        onState(checking)
+
+        val job = verificationScope.launch {
+            val outcome = runCatching {
+                val probe = probeModel(agent, providerConfig, isAntigravitySignedIn)
+                if (!probe.first) {
+                    ModelSwitchVerification.resolve(modelId, probeSucceeded = false, probeMessage = probe.second)
+                } else {
+                    val resumed = resumeAgent(agent)
+                    onVerifiedUsable?.invoke(resumed)
+                    ModelSwitchVerification.resolve(modelId, probeSucceeded = true, probeMessage = probe.second)
+                }
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                ModelSwitchVerification.resolve(
+                    modelId = modelId,
+                    probeSucceeded = false,
+                    probeMessage = err.message ?: "Verification failed",
+                )
+            }
+            verificationStates[slotId] = outcome
+            onState(outcome)
+        }
+        verificationJobs[slotId] = job
+    }
+
+    /**
+     * Cheap single-token probe targeting the agent's exact selected [AgentConfig.modelId].
+     * Antigravity CLI agents verify CLI installation + Google OAuth sign-in; API providers run a
+     * real lightweight completion against the exact selected model.
+     */
+    private suspend fun probeModel(
+        agent: AgentState,
+        providerConfig: ProviderConfig?,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+    ): Pair<Boolean, String> {
+        val isAntigravity = agent.config.providerId == "preset-antigravity" ||
+            providerConfig?.type == ProviderType.ANTIGRAVITY
+        if (isAntigravity) {
+            if (!installer.isAgentInstalled(AgentKind.ANTIGRAVITY)) {
+                return false to "Antigravity CLI is not installed"
+            }
+            val signedIn = isAntigravitySignedIn?.invoke(agent.config.slot) ?: run {
+                val authCheck = runCatching {
+                    providerManager.testConnection(
+                        configId = agent.config.providerId.ifBlank { "preset-antigravity" },
+                        modelIdOverride = agent.config.modelId.takeIf { it.isNotBlank() },
+                    )
+                }.getOrNull()
+                authCheck?.isSuccess ?: true
+            }
+            return if (signedIn) {
+                true to "CLI ready"
+            } else {
+                false to "Antigravity account is not signed in"
+            }
+        }
+        val configId = agent.config.providerId
+        if (configId.isBlank()) return false to "No provider selected"
+        val selectedModel = agent.config.modelId.trim().takeIf { it.isNotEmpty() }
+        val result: ConnectionTestResult = runCatching {
+            providerManager.testConnection(configId = configId, modelIdOverride = selectedModel)
+        }.getOrElse {
+            return false to (it.message ?: "Connection test failed")
+        }
+        return result.isSuccess to result.message
+    }
+
+    /**
+     * Un-pauses the agent so its next turn starts on the newly selected model immediately.
+     * [AgentState] nests pause state in [AgentActivityState] + [AgentLifecycleState].
+     */
+    private fun resumeAgent(agent: AgentState): AgentState {
+        localResponseCache.clear()
+        val updated = agent.copy(
+            lifecycleState = AgentLifecycleState.IDLE,
+            isWorking = false,
+            isPaused = false,
+            activityState = agent.activityState.copy(
+                activity = ActivityType.WAITING,
+                lastAction = "Model switched — ready to run",
+                errorDetail = null,
+            ),
+        )
+        onAgentResumed?.invoke(updated)
+        return updated
+    }
+
+    /** Host hook so the ViewModel can persist the resumed agent state. */
+    var onAgentResumed: ((AgentState) -> Unit)? = null
 
     fun cacheBytes(): Long = localResponseCache.currentBytes()
 

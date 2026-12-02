@@ -286,11 +286,28 @@ class AgentHealthMonitor(
             lastActivityAtMs = nowMs,
             lastSuccessfulExecutionAtMs = nowMs,
             consecutiveFailures = 0,
+            recentProviderErrors = emptyList(),
+            rateLimitedUntilMs = 0L,
             connectionAlive = true,
             connectionState = ModelConnectionState.CONNECTED,
         )
         records[agentId] = updated
         return updated
+    }
+
+    /** Clears any active rate-limit window on [providerId] (e.g. after a verified manual model switch). */
+    fun clearProviderRateLimit(providerId: String) {
+        if (providerId.isBlank()) return
+        records.entries.forEach { (id, rec) ->
+            if (rec.providerId == providerId && rec.rateLimitedUntilMs > 0L) {
+                records[id] = rec.copy(
+                    rateLimitedUntilMs = 0L,
+                    healthState = if (rec.healthState == AgentHealthState.RATE_LIMITED) AgentHealthState.HEALTHY else rec.healthState,
+                    connectionAlive = true,
+                    connectionState = ModelConnectionState.CONNECTED,
+                )
+            }
+        }
     }
 
     fun markState(agentId: String, state: AgentHealthState, connectionAlive: Boolean? = null): AgentHealthRecord? {

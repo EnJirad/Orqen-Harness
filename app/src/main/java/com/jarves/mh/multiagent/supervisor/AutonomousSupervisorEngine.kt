@@ -8,6 +8,7 @@ import com.jarves.mh.multiagent.model.LockAcquisitionResult
 import com.jarves.mh.multiagent.persistence.*
 import com.jarves.mh.multiagent.recovery.ExecutionLivenessMonitor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
@@ -155,6 +157,9 @@ class AutonomousSupervisorEngine(
     private val efficiencyMetricsByTask = ConcurrentHashMap<String, TaskEfficiencyMetrics>()
     private val spvConnectionStates = ConcurrentHashMap<String, ModelConnectionState>()
     private val devConnectionStates = ConcurrentHashMap<String, ModelConnectionState>()
+    private val modelSwitchVersionByAgent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val globalModelSwitchVersion = java.util.concurrent.atomic.AtomicLong(0L)
+    private val activeWaitWakeups = java.util.concurrent.CopyOnWriteArrayList<Pair<String?, CompletableDeferred<Unit>>>()
 
     companion object {
         const val MAX_RETAINED_SNAPSHOTS = 32
@@ -295,6 +300,107 @@ class AutonomousSupervisorEngine(
             }
             _snapshots.value = current
         }
+    }
+
+    /**
+     * Called immediately after a user-selected model/provider for [agentId] passes live verification.
+     * Updates the registered profile, clears stale provider/model cooldowns and quota-reset blocks,
+     * marks the agent healthy/connected, and wakes any sleeping quota-reset or retry backoff wait
+     * loops immediately so execution resumes on the verified model without waiting.
+     *
+     * @return true if at least one active sleeping wait loop was woken immediately.
+     */
+    fun notifyAgentModelVerifiedAndReady(
+        agentId: String,
+        providerId: String,
+        modelId: String,
+    ): Boolean {
+        val cleanProvider = providerId.trim()
+        val cleanModel = modelId.trim()
+        if (cleanProvider.isNotEmpty() || cleanModel.isNotEmpty()) {
+            registry.getById(agentId)?.let { existing ->
+                registry.register(
+                    existing.copy(
+                        providerId = cleanProvider.ifBlank { existing.providerId },
+                        modelId = cleanModel.ifBlank { existing.modelId },
+                        updatedAt = nowProvider(),
+                    ),
+                )
+            }
+        }
+        recoveryEngine.onModelSwitchedAndVerified(cleanProvider, cleanModel)
+        healthMonitor.clearProviderRateLimit(cleanProvider)
+        markAgentConnected(agentId, cleanProvider, cleanModel)
+
+        modelSwitchVersionByAgent
+            .computeIfAbsent(agentId) { java.util.concurrent.atomic.AtomicLong(0L) }
+            .incrementAndGet()
+        globalModelSwitchVersion.incrementAndGet()
+
+        var wokeAny = false
+        activeWaitWakeups.forEach { (watchedAgentId, deferred) ->
+            if (watchedAgentId == null || watchedAgentId == agentId) {
+                if (deferred.complete(Unit)) {
+                    wokeAny = true
+                }
+            }
+        }
+        return wokeAny
+    }
+
+    private fun modelSwitchVersionFor(agentId: String?): Long =
+        if (agentId == null) globalModelSwitchVersion.get()
+        else modelSwitchVersionByAgent[agentId]?.get() ?: 0L
+
+    /**
+     * Sleeps up to [waitMs] in bounded slices, waking immediately (<1ms) whenever
+     * [notifyAgentModelVerifiedAndReady] fires for [watchedAgentId] (or any agent when null).
+     *
+     * @return true if woken early by a verified model switch; false if the wait completed or
+     * [onSliceElapsed] requested an early stop.
+     */
+    private suspend fun interruptibleWait(
+        waitMs: Long,
+        watchedAgentId: String? = null,
+        sliceMs: Long = 5_000L,
+        onSliceElapsed: (() -> Boolean)? = null,
+    ): Boolean {
+        if (waitMs <= 0L) return false
+        val startVersion = modelSwitchVersionFor(watchedAgentId)
+        var remainingMs = waitMs
+        while (remainingMs > 0L && currentCoroutineContext().isActive) {
+            if (modelSwitchVersionFor(watchedAgentId) != startVersion) return true
+            val slice = minOf(remainingMs, sliceMs)
+            val wakeSignal = CompletableDeferred<Unit>()
+            val entry = watchedAgentId to wakeSignal
+            activeWaitWakeups.add(entry)
+            try {
+                if (modelSwitchVersionFor(watchedAgentId) != startVersion) return true
+                val woken = coroutineScope {
+                    val delayJob = launch {
+                        delayFn(slice)
+                    }
+                    val wakeJob = launch {
+                        wakeSignal.await()
+                        delayJob.cancel()
+                    }
+                    try {
+                        delayJob.join()
+                        modelSwitchVersionFor(watchedAgentId) != startVersion || wakeSignal.isCompleted
+                    } finally {
+                        wakeJob.cancel()
+                    }
+                }
+                if (woken) return true
+            } finally {
+                activeWaitWakeups.remove(entry)
+            }
+            remainingMs -= slice
+            if (onSliceElapsed != null && !onSliceElapsed()) {
+                return false
+            }
+        }
+        return modelSwitchVersionFor(watchedAgentId) != startVersion
     }
 
     private fun updateMetrics(taskId: String, transform: (TaskEfficiencyMetrics) -> TaskEfficiencyMetrics) {
@@ -1292,8 +1398,11 @@ class AutonomousSupervisorEngine(
                                             when (recoveryPlan.strategy) {
                                                 RecoveryStrategyKind.RETRY_SAME_MODEL -> {
                                                     updateMetrics(taskId) { it.copy(retryCount = it.retryCount + 1, recoveryCount = it.recoveryCount + 1) }
-                                                    if (recoveryPlan.backoffMs > 0L) delayFn(recoveryPlan.backoffMs)
-                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = runStep.retryCount + 1))
+                                                    val wokenByModelSwitch = if (recoveryPlan.backoffMs > 0L) {
+                                                        interruptibleWait(waitMs = recoveryPlan.backoffMs, watchedAgentId = prof.agentId)
+                                                    } else false
+                                                    val nextRetries = if (wokenByModelSwitch) 0 else runStep.retryCount + 1
+                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = nextRetries))
                                                 }
                                                 RecoveryStrategyKind.SWITCH_MODEL_SAME_PROVIDER,
                                                 RecoveryStrategyKind.SWITCH_PROVIDER_AND_MODEL -> {
@@ -2467,9 +2576,12 @@ class AutonomousSupervisorEngine(
                             if (isSpvStep) spvConnectionStates[taskId] = ModelConnectionState.RETRYING
                             else devConnectionStates[taskId] = ModelConnectionState.RETRYING
                             updateMetrics(taskId) { it.copy(retryCount = it.retryCount + 1, recoveryCount = it.recoveryCount + 1) }
-                            if (recoveryPlan.backoffMs > 0L) delayFn(recoveryPlan.backoffMs)
+                            val wokenByModelSwitch = if (recoveryPlan.backoffMs > 0L) {
+                                interruptibleWait(waitMs = recoveryPlan.backoffMs, watchedAgentId = agentProfile.agentId)
+                            } else false
                             updateMetrics(taskId) { it.copy(recoveryDurationMs = it.recoveryDurationMs + (nowProvider() - recoveryStartMs).coerceAtLeast(0L)) }
-                            taskStore.upsertStep(runningStep.copy(status = StepStatus.READY, retryCount = runningStep.retryCount + 1))
+                            val nextRetries = if (wokenByModelSwitch) 0 else runningStep.retryCount + 1
+                            taskStore.upsertStep(runningStep.copy(status = StepStatus.READY, retryCount = nextRetries))
                         }
 
                         RecoveryStrategyKind.SWITCH_MODEL_SAME_PROVIDER,
@@ -2551,27 +2663,66 @@ class AutonomousSupervisorEngine(
                                     detail = waitMsg,
                                 ),
                             )
-                            var remainingMs = waitMs
-                            while (remainingMs > 0L && currentCoroutineContext().isActive) {
-                                val slice = minOf(remainingMs, 5_000L)
-                                delayFn(slice)
-                                remainingMs -= slice
-                                val latest = taskStore.getTask(taskId)
-                                if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
-                                    latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED
-                                ) {
-                                    break
-                                }
-                                taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
-                            }
-                            recoveryEngine.clearFailedModelsForStep(runningStep.stepId)
-                            registry.register(
-                                agentProfile.copy(
-                                    providerId = recoveryPlan.targetProviderId,
-                                    modelId = recoveryPlan.targetModelId,
-                                    updatedAt = nowProvider(),
-                                ),
+                            val wokenByModelSwitch = interruptibleWait(
+                                waitMs = waitMs,
+                                watchedAgentId = agentProfile.agentId,
+                                sliceMs = 5_000L,
+                                onSliceElapsed = {
+                                    val latest = taskStore.getTask(taskId)
+                                    if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
+                                        latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED
+                                    ) {
+                                        false
+                                    } else {
+                                        taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
+                                        true
+                                    }
+                                },
                             )
+                            recoveryEngine.clearFailedModelsForStep(runningStep.stepId)
+                            val latestProfile = registry.getById(agentProfile.agentId)
+                            val userSwitchedModel = wokenByModelSwitch || (
+                                latestProfile != null && (
+                                    latestProfile.providerId != agentProfile.providerId ||
+                                        latestProfile.modelId != agentProfile.modelId
+                                    )
+                                )
+                            if (userSwitchedModel && latestProfile != null) {
+                                val resumedMsg = "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
+                                updateSnapshot(taskId, SupervisorOperationalStatus.SUPERVISING, resumedMsg, activePhase = "SUPERVISING")
+                                onStepLifecycleUpdate(
+                                    StepLifecycleUpdate(
+                                        projectId = task.projectId,
+                                        taskId = taskId,
+                                        stepId = runningStep.stepId,
+                                        stepTitle = runningStep.title,
+                                        agentId = latestProfile.agentId,
+                                        agentDisplayName = latestProfile.displayName,
+                                        phase = "PROGRESS",
+                                        detail = resumedMsg,
+                                    ),
+                                )
+                                recoveryEngine.recordDecision(
+                                    SupervisorDecisionRecord(
+                                        taskId = taskId,
+                                        stepId = runningStep.stepId,
+                                        agentId = latestProfile.agentId,
+                                        decisionType = SupervisorDecisionType.TASK_RESUMED,
+                                        reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during quota wait",
+                                        evidence = "wokenByModelSwitch=$wokenByModelSwitch",
+                                        actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
+                                        result = "RESUMED_IMMEDIATELY",
+                                    ),
+                                )
+                            } else {
+                                registry.register(
+                                    agentProfile.copy(
+                                        providerId = recoveryPlan.targetProviderId,
+                                        modelId = recoveryPlan.targetModelId,
+                                        updatedAt = nowProvider(),
+                                    ),
+                                )
+                            }
                             taskStore.upsertStep(runningStep.copy(status = StepStatus.READY, retryCount = 0))
                         }
 
@@ -3333,22 +3484,29 @@ class AutonomousSupervisorEngine(
             ),
         )
 
-        // Bounded cooldown so we never spin in a tight loop, while remaining responsive to owner stop/pause.
+        // Bounded cooldown so we never spin in a tight loop, while remaining responsive to owner stop/pause
+        // and waking immediately when the user switches an agent to a verified working model.
         val backoffMs = (limits.autoUnblockBaseBackoffMs * attempt).coerceIn(0L, 60_000L)
-        var remainingMs = backoffMs
-        while (remainingMs > 0L && currentCoroutineContext().isActive) {
-            val slice = minOf(remainingMs, 5_000L)
-            delayFn(slice)
-            remainingMs -= slice
-            val latest = taskStore.getTask(task.taskId)
-            if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
-                latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED ||
-                hasPendingOwnerApproval(task.taskId)
-            ) {
-                return false
-            }
-            taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
-        }
+        var stoppedByOwner = false
+        interruptibleWait(
+            waitMs = backoffMs,
+            watchedAgentId = null,
+            sliceMs = 5_000L,
+            onSliceElapsed = {
+                val latest = taskStore.getTask(task.taskId)
+                if (latest == null || latest.ownerStopRequested || latest.pauseRequested ||
+                    latest.status == PersistentTaskStatus.CANCELLED || latest.status == PersistentTaskStatus.PAUSED ||
+                    hasPendingOwnerApproval(task.taskId)
+                ) {
+                    stoppedByOwner = true
+                    false
+                } else {
+                    taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
+                    true
+                }
+            },
+        )
+        if (stoppedByOwner) return false
 
         verificationCycle.resetForNewCycle(nowProvider())
         retryGate.release(retryScopeKey)

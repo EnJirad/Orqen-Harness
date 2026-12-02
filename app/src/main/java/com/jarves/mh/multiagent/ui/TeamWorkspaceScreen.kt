@@ -157,6 +157,7 @@ fun TeamWorkspaceScreen(
     runningTeamProjectName: String?,
     activeSupervisedTaskId: String? = null,
     supervisorSnapshots: Map<String, com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot> = emptyMap(),
+    modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
     pendingDirectivesCount: Int,
     officialQuota: OfficialQuota?,
     estimatedUsage: EstimatedUsage?,
@@ -428,6 +429,7 @@ fun TeamWorkspaceScreen(
                     agentLiveLogs = agentLiveLogs,
                     isTeamRunning = isTeamRunning && runningTeamProjectId == project.id,
                     supervisorSnapshot = activeSnap,
+                    modelVerificationStates = modelVerificationStates,
                     onClose = { showLiveLogsOverlay = false },
                 )
             } else when (activeTab) {
@@ -626,6 +628,7 @@ fun TeamWorkspaceScreen(
                     runningTeamProjectName = runningTeamProjectName,
                     activeSupervisedTaskId = activeSupervisedTaskId,
                     supervisorSnapshots = supervisorSnapshots,
+                    modelVerificationStates = modelVerificationStates,
                     onBackToProjects = onBackToFolders,
                     onJumpToRunningProject = onJumpToRunningProject,
                     onSelectProject = onSelectProject,

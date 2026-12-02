@@ -188,12 +188,21 @@ class ProviderManager(
         return adapters[type] ?: adapters[ProviderType.CUSTOM_API] ?: CustomProviderAdapter()
     }
 
-    suspend fun testConnection(configId: String): ConnectionTestResult = withContext(Dispatchers.IO) {
-        val config = _configs.value.firstOrNull { it.id == configId }
+    suspend fun testConnection(
+        configId: String,
+        modelIdOverride: String? = null,
+    ): ConnectionTestResult = withContext(Dispatchers.IO) {
+        val baseConfig = _configs.value.firstOrNull { it.id == configId }
             ?: return@withContext ConnectionTestResult(isSuccess = false, message = "Provider not found")
+        val trimmedOverride = modelIdOverride?.trim().orEmpty()
+        val effectiveConfig = if (trimmedOverride.isNotEmpty()) {
+            baseConfig.copy(selectedModelId = trimmedOverride)
+        } else {
+            baseConfig
+        }
         val key = getApiKey(configId)
-        val adapter = getAdapter(config.type)
-        adapter.testConnection(config, key)
+        val adapter = getAdapter(effectiveConfig.type)
+        adapter.testConnection(effectiveConfig, key)
     }
 
     suspend fun discoverModels(configId: String): List<ModelInfo> = withContext(Dispatchers.IO) {

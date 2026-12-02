@@ -239,42 +239,8 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
                             break
                         }
                         try {
-                            val chunkJson = JSONObject(data)
-                            val choices = chunkJson.optJSONArray("choices")
-                            if (choices != null && choices.length() > 0) {
-                                val first = choices.getJSONObject(0)
-                                val delta = first.optJSONObject("delta")
-                                val content = delta?.optString("content", "") ?: ""
-                                val finish = first.optString("finish_reason", "").takeIf { it.isNotBlank() && it != "null" }
-                                // Native tool calls arrive as index-keyed fragments; emit each one as a delta
-                                // so the loop can accumulate them without buffering the whole response.
-                                val toolDeltas = delta?.optJSONArray("tool_calls")
-                                if (toolDeltas != null) {
-                                    for (i in 0 until toolDeltas.length()) {
-                                        val tc = toolDeltas.optJSONObject(i) ?: continue
-                                        val fn = tc.optJSONObject("function")
-                                        emit(
-                                            AiStreamChunk(
-                                                deltaText = "",
-                                                toolCallDelta = ToolCallDelta(
-                                                    index = tc.optInt("index", i),
-                                                    id = tc.optString("id").takeIf { it.isNotBlank() },
-                                                    name = fn?.optString("name")?.takeIf { it.isNotBlank() },
-                                                    argumentsFragment = fn?.optString("arguments")
-                                                        ?.takeIf { it.isNotEmpty() },
-                                                ),
-                                            ),
-                                        )
-                                    }
-                                }
-                                if (content.isNotEmpty() || finish != null) {
-                                    emit(AiStreamChunk(
-                                        deltaText = content,
-                                        isFinished = finish != null && finish != "null",
-                                        finishReason = finish,
-                                    ))
-                                }
-                            }
+                            val parsedChunks = parseSseDataPayload(data)
+                            parsedChunks.forEach { emit(it) }
                         } catch (_: Exception) { }
                     }
                 }
@@ -338,6 +304,61 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             error?.optString("message") ?: obj.optString("message", "HTTP $code")
         } catch (_: Exception) {
             if (errorBody.isNotBlank()) errorBody.take(150) else "HTTP $code"
+        }
+    }
+
+    companion object {
+        private fun JSONObject?.optNonNullString(key: String): String {
+            if (this == null || isNull(key)) return ""
+            return optString(key, "")
+        }
+
+        /**
+         * Parses a single OpenAI-compatible SSE `data:` JSON payload into [AiStreamChunk]s while
+         * strictly ignoring JSON `null` values (e.g., `{"delta":{"content":null,"reasoning_content":"..."}}`)
+         * so `org.json.JSONObject.optString` never leaks literal `"null"` strings into responses.
+         */
+        internal fun parseSseDataPayload(data: String): List<AiStreamChunk> {
+            val out = mutableListOf<AiStreamChunk>()
+            val chunkJson = JSONObject(data)
+            val choices = chunkJson.optJSONArray("choices") ?: return out
+            if (choices.length() == 0) return out
+
+            val first = choices.getJSONObject(0)
+            val delta = first.optJSONObject("delta")
+            val content = delta.optNonNullString("content")
+            val finish = first.optNonNullString("finish_reason").takeIf { it.isNotBlank() }
+
+            // Native tool calls arrive as index-keyed fragments; emit each one as a delta
+            // so the loop can accumulate them without buffering the whole response.
+            val toolDeltas = delta?.optJSONArray("tool_calls")
+            if (toolDeltas != null) {
+                for (i in 0 until toolDeltas.length()) {
+                    val tc = toolDeltas.optJSONObject(i) ?: continue
+                    val fn = tc.optJSONObject("function")
+                    out.add(
+                        AiStreamChunk(
+                            deltaText = "",
+                            toolCallDelta = ToolCallDelta(
+                                index = tc.optInt("index", i),
+                                id = tc.optNonNullString("id").takeIf { it.isNotBlank() },
+                                name = fn.optNonNullString("name").takeIf { it.isNotBlank() },
+                                argumentsFragment = fn.optNonNullString("arguments").takeIf { it.isNotEmpty() },
+                            ),
+                        ),
+                    )
+                }
+            }
+            if (content.isNotEmpty() || finish != null) {
+                out.add(
+                    AiStreamChunk(
+                        deltaText = content,
+                        isFinished = finish != null,
+                        finishReason = finish,
+                    ),
+                )
+            }
+            return out
         }
     }
 }

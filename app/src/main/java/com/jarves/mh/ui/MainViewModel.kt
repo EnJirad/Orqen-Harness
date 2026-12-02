@@ -476,6 +476,7 @@ data class AppUiState(
     val teamWorkspaceVisible: Boolean = false,
     val teamScreenMode: TeamScreenMode = TeamScreenMode.PROJECT_LIST,
     val teamAgents: List<AgentState> = emptyList(),
+    val modelVerificationStates: Map<String, com.jarves.mh.multiagent.model.ModelVerificationState> = emptyMap(),
     val teamTasks: List<TeamTask> = emptyList(),
     val teamParts: List<ProjectPart> = emptyList(),
     val teamCurrentPartNumber: Int = 1,
@@ -11011,12 +11012,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val index = current.indexOfFirst { it.config.slot == slot }
         if (index >= 0) {
             val old = current[index]
-            current[index] = old.copy(config = config)
+            val updatedAgent = old.copy(config = config)
+            current[index] = updatedAgent
             saveTeamAgents(current)
+            val modelLabel = com.jarves.mh.multiagent.model.ModelSwitchVerification.modelLabel(config)
+            val modelOrProviderChanged = com.jarves.mh.multiagent.model.ModelSwitchVerification.didModelOrProviderChange(old.config, config)
+            val needsRecoveryResume = old.isPaused ||
+                old.activityState.activity == ActivityType.ERROR ||
+                old.activityState.activity == ActivityType.PAUSED ||
+                (!old.config.isEnabled && config.isEnabled)
+            val shouldVerifyNow = config.isEnabled && (modelOrProviderChanged || needsRecoveryResume)
+
             _state.update {
                 it.copy(
                     teamAgents = current,
-                    toastMessage = "อัปเดต ${config.name} (${config.modelId.ifBlank { config.providerId }}) พร้อมใช้งานในแชทนี้ทันที",
+                    toastMessage = if (shouldVerifyNow) {
+                        if (isThaiUiLanguage()) {
+                            "กำลังตรวจสอบโมเดล $modelLabel ของ ${config.name}..."
+                        } else {
+                            "Verifying $modelLabel for ${config.name}..."
+                        }
+                    } else {
+                        "อัปเดต ${config.name} ($modelLabel) พร้อมใช้งานในแชทนี้ทันที"
+                    },
                 )
             }
             // Instant hot-swap: re-register updated profile in AutonomousSupervisorEngine & clear response cache
@@ -11033,6 +11051,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 message = "Hot-swapped ${config.name} -> ${config.providerId}/${config.modelId} (${config.role.title})",
                 priority = EventPriority.NORMAL,
             )
+            if (shouldVerifyNow) {
+                verifyAndImmediatelyResumeAgent(slot, updatedAgent)
+            }
+        }
+    }
+
+    /**
+     * Verifies the newly saved model for [slot] in the background and, if usable, wakes any
+     * waiting quota/retry backoff and immediately resumes unfinished work without waiting.
+     */
+    private fun verifyAndImmediatelyResumeAgent(slot: AgentSlot, agent: AgentState) {
+        val providerConfig = providerManager.configs.value.firstOrNull { it.id == agent.config.providerId }
+        val expectedProviderId = agent.config.providerId.trim()
+        val expectedModelId = agent.config.modelId.trim()
+        teamAgentRunner.verifyAndResume(
+            agent = agent,
+            providerConfig = providerConfig,
+            isAntigravitySignedIn = { targetSlot ->
+                _state.value.teamAgentAntigravityAuth[targetSlot]?.status == AntigravityAuthStatus.SIGNED_IN ||
+                    _state.value.antigravityAuth.status == AntigravityAuthStatus.SIGNED_IN
+            },
+            onState = { verificationState ->
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    val latestCfg = _state.value.teamAgents.firstOrNull { it.config.slot == slot }?.config
+                    if (latestCfg != null && (latestCfg.providerId.trim() != expectedProviderId || latestCfg.modelId.trim() != expectedModelId)) {
+                        return@launch
+                    }
+                    _state.update { st ->
+                        val nextToast = if (verificationState.phase == com.jarves.mh.multiagent.model.ModelVerificationPhase.UNUSABLE) {
+                            val safeReason = com.jarves.mh.multiagent.ui.UiDisplaySafety.sanitizeForDisplay(verificationState.message).take(120)
+                            if (isThaiUiLanguage()) {
+                                "${agent.config.name}: โมเดล ${verificationState.modelId} ยังไม่พร้อมใช้งาน ($safeReason)"
+                            } else {
+                                "${agent.config.name}: ${verificationState.modelId} unavailable ($safeReason)"
+                            }
+                        } else {
+                            st.toastMessage
+                        }
+                        st.copy(
+                            modelVerificationStates = st.modelVerificationStates + (slot.id to verificationState),
+                            toastMessage = nextToast,
+                        )
+                    }
+                }
+            },
+            onVerifiedUsable = { resumedAgent ->
+                onAgentModelVerifiedUsable(slot, resumedAgent, expectedProviderId, expectedModelId)
+            },
+        )
+    }
+
+    private fun onAgentModelVerifiedUsable(
+        slot: AgentSlot,
+        resumedAgent: AgentState,
+        expectedProviderId: String,
+        expectedModelId: String,
+    ) {
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            val currentAgents = _state.value.teamAgents.toMutableList()
+            val idx = currentAgents.indexOfFirst { it.config.slot == slot }
+            if (idx < 0) return@launch
+            val latest = currentAgents[idx]
+            // Ignore stale probe results if the user switched models again while this probe was running.
+            if (latest.config.providerId.trim() != expectedProviderId || latest.config.modelId.trim() != expectedModelId) {
+                return@launch
+            }
+            val readyLabel = if (isThaiUiLanguage()) "เปลี่ยนโมเดลแล้ว — พร้อมทำงานต่อทันที" else "Model switched — ready to run"
+            val updatedAgent = latest.copy(
+                lifecycleState = if (latest.isWorking) latest.lifecycleState else com.jarves.mh.multiagent.model.AgentLifecycleState.IDLE,
+                isPaused = false,
+                activityState = latest.activityState.copy(
+                    activity = if (latest.isWorking) latest.activityState.activity else ActivityType.WAITING,
+                    lastAction = readyLabel,
+                    errorDetail = null,
+                ),
+            )
+            currentAgents[idx] = updatedAgent
+            saveTeamAgents(currentAgents)
+
+            val modelLabel = com.jarves.mh.multiagent.model.ModelSwitchVerification.modelLabel(latest.config)
+            val wokeWaitingLoop = autonomousSupervisorEngine.notifyAgentModelVerifiedAndReady(
+                agentId = slot.id,
+                providerId = latest.config.providerId,
+                modelId = latest.config.modelId,
+            )
+
+            var resumedTaskNow = false
+            val activeProj = _state.value.activeTeamProject
+            if (autoResumeJob?.isActive == true) {
+                autoResumeJob?.cancel()
+                autoResumeJob = null
+                consecutiveAutoResumeCount = 0
+                resumeTeamWork()
+                resumedTaskNow = true
+            } else if (!_state.value.teamIsRunning && !wokeWaitingLoop && activeProj != null) {
+                val resumableTaskId = withContext(Dispatchers.IO) {
+                    val resumableStatuses = setOf(
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+                    )
+                    val preferred = activeSupervisedTaskId?.let { orqenTaskStore.getTask(it) }?.takeIf { t ->
+                        t.projectId == activeProj.id &&
+                            !t.ownerStopRequested &&
+                            t.status in resumableStatuses &&
+                            (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+                    }
+                    (preferred ?: orqenTaskStore.listTasksForProject(activeProj.id).firstOrNull { t ->
+                        !t.ownerStopRequested &&
+                            t.status in resumableStatuses &&
+                            (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+                    })?.taskId
+                }
+                if (resumableTaskId != null) {
+                    activeSupervisedTaskId = resumableTaskId
+                    consecutiveAutoResumeCount = 0
+                    resumeTeamWork()
+                    resumedTaskNow = true
+                }
+            }
+
+            _state.update { st ->
+                st.copy(
+                    teamAgents = currentAgents,
+                    teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                    teamBannerMessage = null,
+                    teamBannerDetail = null,
+                    toastMessage = if (isThaiUiLanguage()) {
+                        "ตรวจสอบ ${latest.config.name} ($modelLabel) ผ่านแล้ว — เริ่มทำงานต่อทันที"
+                    } else {
+                        "${latest.config.name} ($modelLabel) verified — resuming immediately"
+                    },
+                )
+            }
+            recordCollaborationEvent(
+                type = TeamEventType.TASK_ASSIGNED,
+                senderSlot = slot,
+                message = "Verified ${latest.config.name} ($modelLabel) -> resumed immediately (wokeWait=$wokeWaitingLoop, resumedTask=$resumedTaskNow)",
+                priority = EventPriority.HIGH,
+            )
+            if ((wokeWaitingLoop || resumedTaskNow) && activeProj != null) {
+                appendProjectTeamMessage(
+                    projectId = activeProj.id,
+                    senderSlot = slot,
+                    senderName = latest.config.name,
+                    text = if (isThaiUiLanguage()) {
+                        "ตรวจสอบโมเดลใหม่ ($modelLabel) ผ่านและพร้อมใช้งานแล้ว — กำลังดำเนินการทำงานต่อทันทีโดยไม่ต้องรอครับ"
+                    } else {
+                        "Verified new model ($modelLabel) is ready — resuming work immediately without waiting."
+                    },
+                    messageType = GroupMessageType.PROGRESS_UPDATE,
+                    workStatus = "Working",
+                )
+            }
         }
     }
 
