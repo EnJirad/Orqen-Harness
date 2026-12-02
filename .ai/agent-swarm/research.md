@@ -59,3 +59,16 @@
   - Docker Compose (`docker-compose.local.yml`, `Dockerfile`, `Dockerfile.worker`, `Dockerfile.ui`), Bun runtime, SQLite WAL or PostgreSQL with forward-only SQL migrations, RBAC (`src/rbac/`), OpenAPI codegen.
 - **Limitations on Android:** Neither Docker nor Bun runs natively inside Android app sandboxes.
 - **ORQEN Adaptation:** Keep ORQEN's 100% native Android stack (Kotlin + Jetpack Compose + SQLite WAL + Android Keystore + PRoot Linux + Foreground Service) while adopting Agent Swarm's proven orchestration, memory, and recovery algorithms.
+
+## 3.0 Instant Model-Switch Resume (plan-35aa46f2 — Source-Verified Design Rationale)
+- **Problem (Owner-reported):** after saving a newly selected AI model, agents stayed blocked for the
+  remainder of their quota window / retry backoff before picking up the new model.
+- **Pattern adopted from Agent Swarm:** the heartbeat monitor's `SKIP_AUTO_RESUME_TYPES` +
+  `recoverWaitingRuns` approach — control-plane waits must be *interruptible events*, not fixed sleeps.
+- **ORQEN implementation:** `AutonomousSupervisorEngine.interruptibleWait(...)` (CompletableDeferred wake
+  handles) + `notifyAgentModelVerifiedAndReady(agentId, providerId, modelId)`; probe executed on
+  `Dispatchers.IO` via `TeamAgentRunner.verifyAndResume(...)` with per-slot job cancellation;
+  exact-model probing via `ProviderManager.testConnection(configId, modelIdOverride)`.
+- **Verification:** CI `android-build` run `46981784358` (head `b3504bf`) — `testOnlineDebugUnitTest`
+  and `assembleOnlineDebug` both `success`; wake-up latency asserted `< 5 s` in
+  `ModelSwitchInstantResumeTest`.

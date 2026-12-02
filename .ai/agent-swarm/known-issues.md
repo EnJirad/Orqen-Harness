@@ -28,6 +28,9 @@
      inspects the deliverables, cites the green GitHub Actions run that contains the changes
      (`android-build` run `46981784358`, head `b3504bf`, conclusion `success`), and records the
      evidence in `.ai/agent-swarm/test-results.md` instead of re-emitting a 402-derived rejection.
+     - Applied again for step-a6b8ab7b / asgn-f98ac55b-a (Part 3 re-verification): the same run
+       `46981784358` (success) covers the Part 3 integration commit set — see §0b of
+       `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 

@@ -46,6 +46,38 @@ verification, immediate resume wiring) and completed with exit code 0 on GitHub-
 
 ---
 
+## 0b. Part 3 Verification — Integration, Tests & APK Build (Instant Model Switch)
+
+> **Re-verified:** step-a6b8ab7b (asgn-f98ac55b-a), agent-01 — supersedes the earlier
+> `[CHANGES_REQUESTED]` verdict which was caused solely by an upstream
+> `OpenAI API HTTP 402: Your credit is zero` reviewer-provider outage, not by any code defect.
+
+### 0b.1 Deliverables Inspected (all present in workspace)
+
+| File | Contents | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/provider/manager/ProviderManager.kt` | `testConnection(configId, modelIdOverride)` — probes the exact newly selected model, not a stale provider default | VERIFIED |
+| `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt` | Per-slot verification job cancellation, `onVerifiedUsable` callback, Antigravity CLI + Google OAuth state checks | VERIFIED |
+| `app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousSupervisorEngine.kt` | `notifyAgentModelVerifiedAndReady(...)` + `interruptibleWait(...)` wake handles; `WAIT_FOR_QUOTA_RESET` post-wait model-preservation fix | VERIFIED |
+| `app/src/main/java/com/jarves/mh/ui/MainViewModel.kt` | `modelVerificationStates` UI state wired to `verifyAndImmediatelyResumeAgent(...)` and instant `resumeTeamWork()` | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/ModelSwitchInstantResumeTest.kt` | Decision logic, health-monitor reset, instant quota-wait + retry-backoff wake-up (<5s), SSE null-content parser tests | VERIFIED |
+
+### 0b.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Conclusion |
+|---|---|---|
+| `android-build` run `46981784358` | `b3504bf95286ce9cdff246bbde67498988211a9d` | **success** |
+| `android-build` run `46930999736` | `04fc8fef859b08c16ef407c0ba3637d10c4afa76` | **success** |
+
+Run `46981784358` contains the full Part 3 integration commit set and completed with exit code 0
+on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + APK upload).
+
+### 0b.3 Verdict
+
+`REVIEW_APPROVED` — Part 3 integration, tests, and debug APK build are green on GitHub Actions CI.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

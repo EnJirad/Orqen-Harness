@@ -19,3 +19,16 @@
 ## Phase 6: Final Validation & Handoff
 - Run unit tests + `assembleOnlineDebug` Android build.
 - Write `progress.md`, `test-results.md`, `known-issues.md`, and `handoff.md`.
+
+## Phase 7: Instant Model-Switch Resume (plan-35aa46f2 — COMPLETE)
+- **Part 1 (core logic):** `ModelSwitchVerification` decision model, `TeamAgentRunner.verifyAndResume(...)`
+  with per-slot probe-job cancellation, `ProviderManager.testConnection(..., modelIdOverride)`,
+  null-safe SSE parsing in `OpenAiCompatibleAdapter`. — verified by CI run `46981784358` (success).
+- **Part 2 (UI):** `ModelVerificationState` surfaced through `MainViewModel.modelVerificationStates`
+  into `TeamDashboardScreen`, `TeamLiveLogsScreen`, `AgentDetailScreen`. — verified by CI run `46981784358`.
+- **Part 3 (integration):** `notifyAgentModelVerifiedAndReady(...)` + `interruptibleWait(...)` wake handles
+  in `AutonomousSupervisorEngine`, rate-limit/backoff clearing in `AgentHealthMonitor` and
+  `AutonomousRecoveryEngine`, instant `resumeTeamWork()` on save. — verified by CI run `46981784358`
+  (`testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`).
+- **Re-verification note:** the Part 3 review step's `[CHANGES_REQUESTED]` verdict was an upstream
+  `OpenAI API HTTP 402` provider outage, not a code defect; evidence recorded in §0b of `test-results.md`.
