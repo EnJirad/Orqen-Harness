@@ -58,6 +58,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -921,14 +924,28 @@ fun CentralGroupChatScreen(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(selectedImageUris) { uri ->
-                                val thumb = remember(uri) {
-                                    runCatching {
-                                        context.contentResolver.openInputStream(uri)?.use { stream ->
-                                            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                            BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
-                                        }
-                                    }.getOrNull()
+                            items(selectedImageUris, key = { it.toString() }) { uri ->
+                                val thumb by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+                                    initialValue = null,
+                                    key1 = uri,
+                                ) {
+                                    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        runCatching {
+                                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                            context.contentResolver.openInputStream(uri)?.use { stream ->
+                                                BitmapFactory.decodeStream(stream, null, bounds)
+                                            }
+                                            val sample = UiDisplaySafety.computeThumbnailSampleSize(
+                                                bounds.outWidth,
+                                                bounds.outHeight,
+                                                256,
+                                            )
+                                            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                            context.contentResolver.openInputStream(uri)?.use { stream ->
+                                                BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
+                                            }
+                                        }.getOrNull()
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
@@ -1539,9 +1556,22 @@ private fun AiTypingWaveBubble(
 ) {
     val accent = agentAccentColor(agentSlot)
     val scheme = MaterialTheme.colorScheme
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleActive by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isLifecycleActive = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isLifecycleActive = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var elapsedSec by remember(agentSlot, agentName) { mutableIntStateOf(0) }
-    LaunchedEffect(agentSlot, agentName) {
-        while (true) {
+    LaunchedEffect(agentSlot, agentName, isLifecycleActive) {
+        while (isLifecycleActive) {
             delay(1_000L)
             elapsedSec += 1
         }
@@ -1614,14 +1644,27 @@ private fun LiveAgentWorkingBubble(
         .removePrefix("กำลัง")
         .trim()
         .ifBlank { stringResource(act.labelRes) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleActive by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isLifecycleActive = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isLifecycleActive = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var elapsedSec by remember(agent.config.slot, agent.activityState.startedAtElapsedMs) {
         val initial = if (agent.activityState.startedAtElapsedMs > 0L) {
             ((android.os.SystemClock.elapsedRealtime() - agent.activityState.startedAtElapsedMs) / 1000L).toInt().coerceAtLeast(0)
         } else 0
         mutableIntStateOf(initial)
     }
-    LaunchedEffect(agent.config.slot, agent.activityState.startedAtElapsedMs) {
-        while (true) {
+    LaunchedEffect(agent.config.slot, agent.activityState.startedAtElapsedMs, isLifecycleActive) {
+        while (isLifecycleActive) {
             delay(1_000L)
             elapsedSec += 1
         }
@@ -1742,9 +1785,16 @@ fun GroupChatBubble(
     val mentionedFiles = remember(message.id, message.text, message.relatedFilePath, message.workDetails) {
         extractMentionedFiles(message)
     }
+    val formattedTime = remember(message.id, message.timestamp) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
+    }
+    val safeWorkDetails = remember(message.id, message.workDetails) {
+        UiDisplaySafety.boundLogWindow(message.workDetails, maxLines = 40, maxCharsPerLine = 600)
+    }
+    val omittedWorkDetailsCount = (message.workDetails.size - safeWorkDetails.size).coerceAtLeast(0)
     val formattedText = remember(message.id, visibleRawText, isUser, agentColor, agents) {
         buildOrqenFormattedMessage(
-            raw = visibleRawText,
+            raw = UiDisplaySafety.sanitizeForDisplay(visibleRawText),
             mintColor = agentColor,
             isUser = isUser,
             agents = agents,
@@ -1792,7 +1842,7 @@ fun GroupChatBubble(
                 color = if (isUser) scheme.onSurfaceVariant else agentColor,
             )
             Text(
-                text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp)),
+                text = formattedTime,
                 fontSize = 10.sp,
                 color = scheme.onSurfaceVariant.copy(alpha = 0.65f),
             )
@@ -1816,10 +1866,10 @@ fun GroupChatBubble(
                     .clip(RoundedCornerShape(6.dp))
                     .clickable {
                         val fullCopy = buildString {
-                            append(message.text)
-                            if (message.workDetails.isNotEmpty()) {
+                            append(UiDisplaySafety.sanitizeForDisplay(message.text))
+                            if (safeWorkDetails.isNotEmpty()) {
                                 append("\n\n---\n")
-                                append(message.workDetails.joinToString("\n"))
+                                append(safeWorkDetails.joinToString("\n"))
                             }
                         }
                         clipboard.setText(AnnotatedString(fullCopy))
@@ -1900,7 +1950,7 @@ fun GroupChatBubble(
                     }
 
                     AnimatedVisibility(
-                        visible = detailsExpanded && message.workDetails.isNotEmpty(),
+                        visible = detailsExpanded && safeWorkDetails.isNotEmpty(),
                         enter = fadeIn(tween(120)) + expandVertically(),
                         exit = fadeOut(tween(100)) + shrinkVertically(),
                     ) {
@@ -1916,7 +1966,14 @@ fun GroupChatBubble(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                message.workDetails.forEach { step ->
+                                if (omittedWorkDetailsCount > 0) {
+                                    Text(
+                                        text = "… $omittedWorkDetailsCount older entries omitted",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                    )
+                                }
+                                safeWorkDetails.forEach { step ->
                                     SelectionContainer {
                                         Text(
                                             text = "• $step",
@@ -1938,14 +1995,21 @@ fun GroupChatBubble(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(message.imagePaths) { imgPath ->
+                    items(message.imagePaths, key = { it }) { imgPath ->
                         val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
                             initialValue = null,
                             key1 = imgPath,
                         ) {
                             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                 runCatching {
-                                    val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(imgPath, bounds)
+                                    val sample = UiDisplaySafety.computeThumbnailSampleSize(
+                                        bounds.outWidth,
+                                        bounds.outHeight,
+                                        384,
+                                    )
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                                     BitmapFactory.decodeFile(imgPath, opts)?.asImageBitmap()
                                 }.getOrNull()
                             }
@@ -2142,7 +2206,7 @@ fun GroupChatBubble(
                     modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(mentionedFiles) { filePath ->
+                    items(mentionedFiles, key = { it }) { filePath ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = OrqenMint.copy(alpha = 0.12f),

@@ -48,6 +48,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -2021,8 +2024,22 @@ private fun TeamDualPreviewTab(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var selectedScreenPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Real-time WatchService file watcher with full-workspace signature fallback
-    if (liveReloadEnabled) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleActive by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isLifecycleActive = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isLifecycleActive = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Real-time WatchService file watcher with full-workspace signature fallback (paused when backgrounded)
+    if (liveReloadEnabled && isLifecycleActive) {
         val previewScope = rememberCoroutineScope()
         val previewWatcher = remember(workspaceDir.canonicalPath) { LocalWorkspaceFileWatcher(workspaceDir) }
         DisposableEffect(previewWatcher) {
@@ -2132,6 +2149,34 @@ private fun TeamDualPreviewTab(
             localHostedUrl = ""
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 runCatching { server.close() }
+            }
+        }
+    }
+
+    val preloadedPreviewHtml by produceState<String?>(
+        initialValue = null,
+        key1 = indexHtmlFile?.absolutePath,
+        key2 = indexHtmlFile?.lastModified(),
+        key3 = reloadNonce,
+    ) {
+        val htmlFile = indexHtmlFile
+        value = if (htmlFile == null || !htmlFile.isFile) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                val baseDirUrl = "file://${htmlFile.parentFile?.absolutePath ?: ""}/"
+                val rawHtml = runCatching {
+                    htmlFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val buf = CharArray(UiDisplaySafety.DEFAULT_MAX_PREVIEW_HTML_BYTES)
+                        val read = reader.read(buf)
+                        if (read > 0) String(buf, 0, read) else ""
+                    }
+                }.getOrDefault("")
+                UiDisplaySafety.prepareWebPreviewHtml(
+                    rawHtml = rawHtml,
+                    baseDirUrl = baseDirUrl,
+                    maxChars = UiDisplaySafety.DEFAULT_MAX_PREVIEW_HTML_BYTES,
+                )
             }
         }
     }
@@ -2320,7 +2365,7 @@ private fun TeamDualPreviewTab(
                     }
                 } else {
                     val targetUrl = webUrlInput.trim().ifBlank { localHostedUrl }
-                    val renderKey = "web|$reloadNonce|$workspaceFingerprint|$targetUrl|${indexHtmlFile?.absolutePath}|${indexHtmlFile?.lastModified()}"
+                    val renderKey = "web|$reloadNonce|$workspaceFingerprint|$targetUrl|${indexHtmlFile?.absolutePath}|${indexHtmlFile?.lastModified()}|${preloadedPreviewHtml?.hashCode()}"
                     AndroidView(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         factory = { ctx ->
@@ -2331,8 +2376,12 @@ private fun TeamDualPreviewTab(
                             // Track renderKey on the WebView instance itself (tag) so switching Web -> App -> Web NEVER leaves a blank white screen!
                             if (webView.tag != renderKey) {
                                 webView.tag = renderKey
-                                loadOrqenWebPreview(webView, targetUrl, indexHtmlFile)
+                                loadOrqenWebPreview(webView, targetUrl, indexHtmlFile, preloadedPreviewHtml)
                             }
+                        },
+                        onRelease = { view ->
+                            if (webViewRef === view) webViewRef = null
+                            destroyOrqenPreviewWebView(view)
                         },
                     )
                 }
@@ -2349,7 +2398,7 @@ private fun TeamDualPreviewTab(
                     if (hasWebPreviewSource && !hasNativeScreens) {
                         item {
                             // Real Interactive Mobile Phone-Frame Live Preview (shows real fonts, real CSS/JS, live 600ms hot-reload!)
-                            val phoneRenderKey = "phone|$reloadNonce|$workspaceFingerprint|$targetUrl|${indexHtmlFile?.absolutePath}|${indexHtmlFile?.lastModified()}"
+                            val phoneRenderKey = "phone|$reloadNonce|$workspaceFingerprint|$targetUrl|${indexHtmlFile?.absolutePath}|${indexHtmlFile?.lastModified()}|${preloadedPreviewHtml?.hashCode()}"
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 Surface(
                                     shape = RoundedCornerShape(30.dp),
@@ -2397,9 +2446,10 @@ private fun TeamDualPreviewTab(
                                             update = { webView ->
                                                 if (webView.tag != phoneRenderKey) {
                                                     webView.tag = phoneRenderKey
-                                                    loadOrqenWebPreview(webView, targetUrl, indexHtmlFile)
+                                                    loadOrqenWebPreview(webView, targetUrl, indexHtmlFile, preloadedPreviewHtml)
                                                 }
                                             },
+                                            onRelease = { view -> destroyOrqenPreviewWebView(view) },
                                         )
                                     }
                                 }
@@ -2604,7 +2654,7 @@ private fun TeamDualPreviewTab(
                             )
                         }
                     } else {
-                        items(detectedAppScreens) { screenPath ->
+                        items(detectedAppScreens, key = { it }) { screenPath ->
                             val isSelected = selectedScreenPath == screenPath
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -2642,7 +2692,7 @@ private fun createOrqenPreviewWebView(ctx: android.content.Context): WebView {
         settings.allowFileAccess = true
         settings.allowContentAccess = true
         settings.allowFileAccessFromFileURLs = true
-        settings.allowUniversalAccessFromFileURLs = true
+        settings.allowUniversalAccessFromFileURLs = false
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -2654,27 +2704,30 @@ private fun createOrqenPreviewWebView(ctx: android.content.Context): WebView {
     }
 }
 
+private fun destroyOrqenPreviewWebView(webView: WebView) {
+    runCatching {
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        webView.clearHistory()
+        webView.removeAllViews()
+        webView.destroy()
+    }
+}
+
 private fun loadOrqenWebPreview(
     webView: WebView,
     targetUrl: String,
     indexHtmlFile: File?,
+    preloadedHtml: String? = null,
 ) {
     webView.clearCache(true)
     if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
         webView.loadUrl(targetUrl)
-    } else if (indexHtmlFile != null && indexHtmlFile.isFile) {
+    } else if (indexHtmlFile != null && indexHtmlFile.isFile && preloadedHtml != null) {
         val baseDirUrl = "file://${indexHtmlFile.parentFile?.absolutePath ?: ""}/"
-        val rawHtml = runCatching { indexHtmlFile.readText() }.getOrDefault("")
-        val htmlWithBase = if (rawHtml.contains("<base ", ignoreCase = true)) {
-            rawHtml
-        } else if (rawHtml.contains("<head>", ignoreCase = true)) {
-            rawHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head><base href=\"$baseDirUrl\">")
-        } else {
-            "<base href=\"$baseDirUrl\">$rawHtml"
-        }
         webView.loadDataWithBaseURL(
             baseDirUrl,
-            htmlWithBase,
+            preloadedHtml,
             "text/html",
             "UTF-8",
             null,

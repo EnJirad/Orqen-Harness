@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,9 +37,16 @@ fun PrivateAgentChatScreen(
 ) {
     BackHandler(onBack = onBack)
     var inputText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
     val activity = agentState.activityState.activity
     val activityColor = ActivityVisuals.colorFor(activity)
     val activityIcon = ActivityVisuals.iconFor(activity)
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -122,6 +130,7 @@ fun PrivateAgentChatScreen(
 
             // Message list
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -129,7 +138,7 @@ fun PrivateAgentChatScreen(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(messages) { msg ->
+                items(messages, key = { it.id }) { msg ->
                     GroupChatBubble(message = msg)
                 }
             }

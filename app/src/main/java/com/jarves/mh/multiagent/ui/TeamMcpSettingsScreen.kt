@@ -53,6 +53,10 @@ fun TeamMcpSettingsScreen(
     var permRefreshTick by remember { mutableIntStateOf(0) }
 
     val enabledForTeam = teamEnabledMap[workspaceId]
+    val escalatedRequests = remember(requests) {
+        requests.filter { it.status == McpRequestStatus.ESCALATED_TO_OWNER || it.status == McpRequestStatus.PENDING }
+    }
+    val activeGrants = remember(grants) { grants.filter { it.isActive() } }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -83,7 +87,7 @@ fun TeamMcpSettingsScreen(
         Column(Modifier.fillMaxSize().padding(pad)) {
             TabRow(selectedTabIndex = selectedTab) {
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Servers & Agents", fontSize = 12.sp) })
-                val pendingCount = requests.count { it.status == McpRequestStatus.ESCALATED_TO_OWNER || it.status == McpRequestStatus.PENDING }
+                val pendingCount = escalatedRequests.size
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Grants${if (pendingCount > 0) " ($pendingCount)" else ""}", fontSize = 12.sp) })
                 Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Audit (${auditLog.size})", fontSize = 12.sp) })
             }
@@ -224,9 +228,11 @@ fun TeamMcpSettingsScreen(
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    val escalated = requests.filter { it.status == McpRequestStatus.ESCALATED_TO_OWNER || it.status == McpRequestStatus.PENDING }
-                    item { Text("Pending Owner Approvals (${escalated.size})", fontWeight = FontWeight.Bold, fontSize = 13.sp) }
-                    items(escalated, key = { it.requestId }) { req ->
+                    item { Text("Pending Owner Approvals (${escalatedRequests.size})", fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+                    items(escalatedRequests, key = { it.requestId }) { req ->
+                        val safeReason = remember(req.requestId, req.decisionReason, req.justification) {
+                            UiDisplaySafety.sanitizeForDisplay(req.decisionReason ?: req.justification)
+                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, PocketOrange.copy(alpha = 0.6f)),
@@ -234,7 +240,7 @@ fun TeamMcpSettingsScreen(
                         ) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("${req.requesterAgentId} (${req.assignedRole}) -> ${req.toolId}", fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                                Text(req.decisionReason ?: req.justification, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(safeReason, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = {
@@ -255,7 +261,6 @@ fun TeamMcpSettingsScreen(
                         }
                     }
 
-                    val activeGrants = grants.filter { it.isActive() }
                     item {
                         Spacer(Modifier.height(6.dp))
                         Text("Active Scoped Grants (${activeGrants.size})", fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -294,6 +299,9 @@ fun TeamMcpSettingsScreen(
                         }
                     } else {
                         items(auditLog.take(80), key = { it.eventId }) { rec ->
+                            val safeAuditReason = remember(rec.eventId, rec.decisionReason) {
+                                UiDisplaySafety.sanitizeForDisplay(rec.decisionReason)
+                            }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
@@ -301,7 +309,7 @@ fun TeamMcpSettingsScreen(
                             ) {
                                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text("[${rec.decision.name}] ${rec.requestingAgentId} -> ${rec.toolId}", fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-                                    Text("By ${rec.supervisorId}: ${rec.decisionReason}", fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("By ${rec.supervisorId}: $safeAuditReason", fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }

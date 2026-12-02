@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.stringResource
 import com.jarves.mh.R
+import com.jarves.mh.multiagent.ui.UiDisplaySafety
 import com.jarves.mh.ui.theme.AppThemeMode
 import com.jarves.mh.ui.theme.PocketGreen
 import com.jarves.mh.ui.theme.PocketOrange
@@ -168,16 +169,24 @@ fun TerminalScreen(
         terminalScrollState.scrollTo(terminalScrollState.maxValue)
     }
 
-    val quickCommands = listOf(
-        "uname -a",
-        "ls -la",
-        "pwd",
-        "node -v",
-        "python3 --version",
-        "df -h",
-        "free -m",
-        "claude --version",
-    )
+    val quickCommands = remember {
+        listOf(
+            "uname -a",
+            "ls -la",
+            "pwd",
+            "node -v",
+            "python3 --version",
+            "df -h",
+            "free -m",
+            "claude --version",
+        )
+    }
+    val boundedLines = remember(lines) {
+        UiDisplaySafety.boundTailWindow(lines, UiDisplaySafety.DEFAULT_MAX_TERMINAL_COMMANDS)
+    }
+    val safeLiveOutput = remember(liveOutput) {
+        UiDisplaySafety.sanitizeAndBoundLiveOutput(sanitizeTerminalOutput(liveOutput))
+    }
 
     Scaffold(
         modifier = if (compactHeader) Modifier else Modifier.statusBarsPadding(),
@@ -340,21 +349,34 @@ fun TerminalScreen(
                 ) {
                     SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (lines.isEmpty()) {
+                            if (boundedLines.items.isEmpty()) {
                                 Text(
                                     stringResource(R.string.workspace_terminal_ready),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 12.sp,
                                     color = emptyStateColor,
                                 )
+                            } else if (boundedLines.omittedCount > 0) {
+                                Text(
+                                    "… ${boundedLines.omittedCount} older commands hidden from view to conserve memory",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = emptyStateColor,
+                                )
                             }
 
-                            lines.forEach { item ->
+                            boundedLines.items.forEach { item ->
+                                val safeOutput = remember(item.command, item.output) {
+                                    UiDisplaySafety.sanitizeAndBoundLiveOutput(
+                                        sanitizeTerminalOutput(item.output),
+                                        maxChars = 8_000,
+                                    )
+                                }
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     TerminalCommandPrompt(promptPath = terminalPromptPath, command = item.command, isDark = isDark)
-                                    if (item.output.isNotEmpty()) {
+                                    if (safeOutput.isNotEmpty()) {
                                         Text(
-                                            text = sanitizeTerminalOutput(item.output),
+                                            text = safeOutput,
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 12.sp,
                                             lineHeight = 18.sp,
@@ -369,9 +391,9 @@ fun TerminalScreen(
                                 TerminalCommandPrompt(promptPath = terminalPromptPath, command = currentCommand, isDark = isDark)
                             }
 
-                            if (liveOutput.isNotBlank()) {
+                            if (safeLiveOutput.isNotBlank()) {
                                 Text(
-                                    sanitizeTerminalOutput(liveOutput),
+                                    safeLiveOutput,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,

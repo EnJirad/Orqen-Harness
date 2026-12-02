@@ -253,8 +253,10 @@ fun TeamDashboardScreen(
 
     if (showGitHubRepoDialog) {
         val clipboard = LocalClipboardManager.current
-        val filteredRepositories = githubRepositories.filter { repository ->
-            repositorySearch.isBlank() || repository.fullName.contains(repositorySearch, ignoreCase = true)
+        val filteredRepositories = remember(githubRepositories, repositorySearch) {
+            githubRepositories.filter { repository ->
+                repositorySearch.isBlank() || repository.fullName.contains(repositorySearch, ignoreCase = true)
+            }
         }
         AlertDialog(
             onDismissRequest = { if (!gitCloneRunning) showGitHubRepoDialog = false },
@@ -839,7 +841,7 @@ fun TeamDashboardScreen(
                                     val fallbackOptions = listOf("" to stringResource(R.string.quota_fallback_auto_coding)) +
                                         realPlanModels.map { it to it }
                                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        items(fallbackOptions) { (modelId, label) ->
+                                        items(fallbackOptions, key = { it.first }) { (modelId, label) ->
                                             FilterChip(
                                                 selected = continuousConfig.fallbackModelId == modelId,
                                                 onClick = { onUpdateContinuousConfig(continuousConfig.copy(fallbackModelId = modelId)) },

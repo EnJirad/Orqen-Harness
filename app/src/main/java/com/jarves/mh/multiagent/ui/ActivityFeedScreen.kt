@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,6 +37,7 @@ fun ActivityFeedContent(
     modifier: Modifier = Modifier,
 ) {
     var selectedFilter by remember { mutableStateOf("ALL") }
+    var visibleLimit by remember(selectedFilter) { mutableIntStateOf(UiDisplaySafety.DEFAULT_FEED_PAGE_SIZE) }
 
     val filteredEvents = remember(events, selectedFilter) {
         when (selectedFilter) {
@@ -46,6 +48,9 @@ fun ActivityFeedContent(
             "TESTS" -> events.filter { it.event.type == TeamEventType.BUG_FOUND || it.event.message.contains("test", ignoreCase = true) }
             else -> events
         }
+    }
+    val visibleEvents = remember(filteredEvents, visibleLimit) {
+        filteredEvents.take(visibleLimit)
     }
 
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -134,11 +139,28 @@ fun ActivityFeedContent(
                 contentPadding = PaddingValues(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(filteredEvents) { item ->
+                itemsIndexed(
+                    items = visibleEvents,
+                    key = { idx, item -> "${item.event.timestamp}-${item.event.type.name}-${item.event.senderSlot?.id ?: "sys"}-$idx" },
+                ) { _, item ->
                     ActivityEventItem(
                         item = item,
                         formattedTime = timeFormat.format(Date(item.event.timestamp)),
                     )
+                }
+                if (filteredEvents.size > visibleEvents.size) {
+                    item(key = "load-more-feed") {
+                        OutlinedButton(
+                            onClick = { visibleLimit += UiDisplaySafety.DEFAULT_FEED_PAGE_SIZE },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = "Load more (${filteredEvents.size - visibleEvents.size} remaining)",
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -248,8 +270,12 @@ fun ActivityEventItem(
 
             Spacer(Modifier.height(8.dp))
 
+            val safeMessage = remember(item.event.message, item.event.type) {
+                UiDisplaySafety.sanitizeForDisplay(item.event.message)
+                    .ifBlank { "Event: ${item.event.type.name}" }
+            }
             Text(
-                text = item.event.message.ifBlank { "Event: ${item.event.type.name}" },
+                text = safeMessage,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )

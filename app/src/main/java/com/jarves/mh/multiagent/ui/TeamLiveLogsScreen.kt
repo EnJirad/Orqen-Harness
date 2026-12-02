@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import com.jarves.mh.multiagent.model.ActivityType
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.supervisor.AgentHealthRecord
+import com.jarves.mh.multiagent.supervisor.AgentHealthState
 import com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot
 import com.jarves.mh.ui.theme.OrqenObsidian
 import com.jarves.mh.ui.theme.OrqenSurface
@@ -201,8 +203,11 @@ fun TeamLiveLogsScreen(
                     color = PocketOrange,
                 )
                 if (supervisorSnapshot.statusDetail.isNotBlank()) {
+                    val safeDetail = remember(supervisorSnapshot.statusDetail) {
+                        UiDisplaySafety.sanitizeForDisplay(supervisorSnapshot.statusDetail)
+                    }
                     Text(
-                        text = supervisorSnapshot.statusDetail,
+                        text = safeDetail,
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -251,10 +256,12 @@ fun TeamLiveLogsScreen(
         ) {
             items(visibleAgents, key = { it.config.slot.id }) { agent ->
                 val logs = agentLiveLogs[agent.config.slot].orEmpty()
+                val healthRecord = supervisorSnapshot?.agentHealth?.get(agent.config.slot.id)
                 val isExpanded = expandedCards[agent.config.slot] ?: (selectedFilter != null)
                 AgentLiveLogCard(
                     agent = agent,
                     logs = logs,
+                    healthRecord = healthRecord,
                     expanded = isExpanded,
                     onToggleExpand = {
                         expandedCards[agent.config.slot] = !isExpanded
@@ -309,6 +316,7 @@ private fun LiveFilterChip(
 private fun AgentLiveLogCard(
     agent: AgentState,
     logs: List<String>,
+    healthRecord: AgentHealthRecord? = null,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
 ) {
@@ -421,9 +429,76 @@ private fun AgentLiveLogCard(
                 }
             }
 
-            // Current task & active tool/action
-            val currentTask = agent.activityState.currentTask.trim()
-            val lastAction = agent.activityState.lastAction.trim()
+            // Current task, recovery health state & active tool/action
+            val currentTask = remember(agent.activityState.currentTask) {
+                UiDisplaySafety.sanitizeForDisplay(agent.activityState.currentTask).trim()
+            }
+            val lastAction = remember(agent.activityState.lastAction) {
+                UiDisplaySafety.sanitizeForDisplay(agent.activityState.lastAction).trim()
+            }
+            val degradedHealth = healthRecord?.takeIf {
+                it.healthState in setOf(
+                    AgentHealthState.RECOVERING,
+                    AgentHealthState.RATE_LIMITED,
+                    AgentHealthState.TIMEOUT,
+                    AgentHealthState.SUSPECTED_STALL,
+                    AgentHealthState.PROVIDER_ERROR,
+                    AgentHealthState.UNAVAILABLE,
+                )
+            }
+            if (degradedHealth != null) {
+                val healthColor = when (degradedHealth.healthState) {
+                    AgentHealthState.RECOVERING -> Color(0xFFFBBF24)
+                    AgentHealthState.RATE_LIMITED,
+                    AgentHealthState.SUSPECTED_STALL,
+                    -> Color(0xFFF59E0B)
+                    else -> Color(0xFFF87171)
+                }
+                val healthLabel = remember(degradedHealth.healthState, degradedHealth.consecutiveFailures) {
+                    UiDisplaySafety.formatHealthBadgeLabel(
+                        state = degradedHealth.healthState,
+                        consecutiveFailures = degradedHealth.consecutiveFailures,
+                    )
+                }
+                val recentErr = remember(degradedHealth.recentProviderErrors) {
+                    degradedHealth.recentProviderErrors.lastOrNull()?.let {
+                        UiDisplaySafety.sanitizeAndBoundLine(it, maxChars = 160)
+                    }.orEmpty()
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(healthColor.copy(alpha = 0.12f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = healthLabel,
+                        tint = healthColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = healthLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = healthColor,
+                        )
+                        if (recentErr.isNotBlank()) {
+                            Text(
+                                text = recentErr,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
             if (currentTask.isNotBlank() || lastAction.isNotBlank()) {
                 Column(
                     modifier = Modifier
@@ -514,7 +589,13 @@ private fun AgentLiveLogCard(
                         color = Color(0xFF64748B),
                     )
                 } else {
-                    val displayed = if (expanded) logs.takeLast(40) else logs.takeLast(5)
+                    val displayed = remember(logs, expanded) {
+                        UiDisplaySafety.boundLogWindow(
+                            lines = logs,
+                            maxLines = if (expanded) UiDisplaySafety.DEFAULT_MAX_LOG_LINES else 5,
+                            maxCharsPerLine = UiDisplaySafety.DEFAULT_MAX_LOG_LINE_CHARS,
+                        )
+                    }
                     displayed.forEach { entry ->
                         val lineColor = when {
                             entry.contains("ERROR", ignoreCase = true) ||

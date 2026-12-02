@@ -186,6 +186,12 @@ private fun highlightCodeLine(line: String, lang: String): AnnotatedString = bui
     }
 }
 
+private data class HighlightedCodeState(
+    val lines: List<AnnotatedString> = emptyList(),
+    val totalLines: Int = 0,
+    val wasTruncated: Boolean = false,
+)
+
 @Composable
 fun SyntaxHighlightedCodeView(
     code: String,
@@ -194,21 +200,30 @@ fun SyntaxHighlightedCodeView(
     targetLine: Int? = null,
 ) {
     val lang = remember(fileName) { detectFileLanguageBadge(fileName) }
-    val highlightedLines by produceState<List<AnnotatedString>>(
-        initialValue = emptyList(),
+    val codeState by produceState(
+        initialValue = HighlightedCodeState(),
         key1 = code,
         key2 = lang,
     ) {
         value = withContext(Dispatchers.IO) {
-            val rawLines = code.split('\n')
-            val maxHighlight = minOf(rawLines.size, 1500)
-            List(rawLines.size) { idx ->
-                val ln = rawLines[idx]
+            val bounded = UiDisplaySafety.boundCodeLines(
+                code = code,
+                maxDisplayLines = UiDisplaySafety.DEFAULT_MAX_CODE_DISPLAY_LINES,
+            )
+            val maxHighlight = minOf(bounded.lines.size, 1500)
+            val annotated = List(bounded.lines.size) { idx ->
+                val ln = bounded.lines[idx]
                 if (idx < maxHighlight) highlightCodeLine(ln, lang)
                 else AnnotatedString(ln, SpanStyle(color = CODE_TEXT))
             }
+            HighlightedCodeState(
+                lines = annotated,
+                totalLines = bounded.totalLines,
+                wasTruncated = bounded.wasTruncated,
+            )
         }
     }
+    val highlightedLines = codeState.lines
 
     val hScroll = rememberScrollState()
     val vListState = rememberLazyListState()
@@ -249,7 +264,11 @@ fun SyntaxHighlightedCodeView(
                     )
                 }
                 Text(
-                    text = "${highlightedLines.size} บรรทัด",
+                    text = if (codeState.wasTruncated) {
+                        "${codeState.totalLines} บรรทัด (แสดง ${highlightedLines.size} บรรทัดแรก)"
+                    } else {
+                        "${codeState.totalLines} บรรทัด"
+                    },
                     color = Color(0xFF94A3B8),
                     fontSize = 10.sp,
                 )
@@ -520,9 +539,13 @@ fun FormattedMarkdownDocumentView(
                                 4 -> 13.sp
                                 else -> 12.5.sp
                             }
+                            val headingTint = if (block.level == 1) primaryColor else textColor
+                            val renderedHeading = remember(block.text, headingTint, codeInlineBg, codeInlineFg) {
+                                renderInlineMarkdown(block.text, headingTint, codeInlineBg, codeInlineFg)
+                            }
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = renderInlineMarkdown(block.text, if (block.level == 1) primaryColor else textColor, codeInlineBg, codeInlineFg),
+                                    text = renderedHeading,
                                     fontSize = size,
                                     fontWeight = FontWeight.Bold,
                                     lineHeight = size * 1.35f,
@@ -533,6 +556,9 @@ fun FormattedMarkdownDocumentView(
                             }
                         }
                         is MdBlock.Bullet -> {
+                            val renderedBullet = remember(block.text, textColor, codeInlineBg, codeInlineFg) {
+                                renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg)
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -568,7 +594,7 @@ fun FormattedMarkdownDocumentView(
                                     }
                                 }
                                 Text(
-                                    text = renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg),
+                                    text = renderedBullet,
                                     fontSize = 13.sp,
                                     lineHeight = 20.sp,
                                     modifier = Modifier.weight(1f),
@@ -576,6 +602,9 @@ fun FormattedMarkdownDocumentView(
                             }
                         }
                         is MdBlock.Quote -> {
+                            val renderedQuote = remember(block.text, textColor, codeInlineBg, codeInlineFg) {
+                                renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg)
+                            }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = primaryColor.copy(alpha = 0.08f),
@@ -583,7 +612,7 @@ fun FormattedMarkdownDocumentView(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg),
+                                    text = renderedQuote,
                                     fontSize = 12.5.sp,
                                     lineHeight = 19.sp,
                                     fontStyle = FontStyle.Italic,
@@ -607,10 +636,11 @@ fun FormattedMarkdownDocumentView(
                                         fontFamily = FontFamily.Monospace,
                                     )
                                     val codeScroll = rememberScrollState()
-                                    // Remembered: without this every scroll/theme change re-tokenized
-                                    // the whole snippet on the UI thread.
+                                    // Remembered and bounded: stops huge code blocks from saturating UI memory.
                                     val highlighted = remember(block.code, block.lang) {
-                                        block.code.split('\n').map { highlightCodeLine(it, block.lang) }
+                                        UiDisplaySafety.boundCodeLines(block.code, maxDisplayLines = 500)
+                                            .lines
+                                            .map { highlightCodeLine(it, block.lang) }
                                     }
                                     Column(modifier = Modifier.horizontalScroll(codeScroll)) {
                                         highlighted.forEach { line ->
@@ -627,8 +657,11 @@ fun FormattedMarkdownDocumentView(
                             }
                         }
                         is MdBlock.Paragraph -> {
+                            val renderedParagraph = remember(block.text, textColor, codeInlineBg, codeInlineFg) {
+                                renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg)
+                            }
                             Text(
-                                text = renderInlineMarkdown(block.text, textColor, codeInlineBg, codeInlineFg),
+                                text = renderedParagraph,
                                 fontSize = 13.sp,
                                 lineHeight = 20.sp,
                             )

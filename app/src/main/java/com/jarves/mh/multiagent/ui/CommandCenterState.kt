@@ -297,6 +297,12 @@ class OrqenCommandCenterController(
         val trimmed = text.trim()
         if (trimmed.isBlank()) return false
         if (!processedSubmissionTokens.add(submissionToken)) return false
+        while (processedSubmissionTokens.size > MAX_SUBMISSION_TOKENS) {
+            val iter = processedSubmissionTokens.iterator()
+            if (!iter.hasNext()) break
+            iter.next()
+            iter.remove()
+        }
         chatController.postMessage(
             conversationId = conversationId,
             projectId = projectId,
@@ -408,6 +414,8 @@ class OrqenCommandCenterController(
     }
 
     companion object {
+        const val MAX_SUBMISSION_TOKENS = 512
+
         /**
          * Masks API keys for UI display — never shows complete secrets after saving.
          */
