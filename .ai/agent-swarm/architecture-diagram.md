@@ -10,7 +10,7 @@ flowchart TB
     Mem["HierarchicalMemoryManager (5-Scope Persistent Memory: PROJECT, AGENT, TASK, EXECUTION, DECISION)"]
     Comm["AgentCommunicationManager & TeamEventBus"]
     Run["RuntimeStepExecutionAdapter & TeamAgentRunner (PRoot CLI + API Providers + LocalWorkspaceWebServer)"]
-    MV["Instant Model-Switch Verification: ModelSwitchVerification (pure logic) + TeamAgentRunner.verifyAndResume (IO probe → immediate resume) + notifyAgentModelVerifiedAndReady (supervisor wake) — verified by ModelSwitchInstantResumeTest on GitHub Actions (runs 46981784358 head b3504bf, 46985889711 head 59b7563, 46987134005 head 916c8bb, all success; see §0a of test-results.md)"]
+    MV["Instant Model-Switch Verification: ModelSwitchVerification (pure logic) + StructuredErrorClassifier (HTTP 402/zero-credit/Daily Pass → QUOTA_EXHAUSTED) + TeamAgentRunner.verifyAndResume (IO probe → immediate resume + timer reset) + notifyAgentModelVerifiedAndReady (supervisor wake) — verified by ModelSwitchInstantResumeTest on GitHub Actions (runs 46981784358 head b3504bf, 46985889711 head 59b7563, 46987134005 head 916c8bb, 46990741475 head e453323, 46993857354 head 2d36d8a, all success; see §0a & §0d of test-results.md)"]
     Sec["McpAuthorizationEngine, AgentPermissionGuard, SecretSanitizer, FileLockManager"]
     DB["OrqenTaskStore (SQLite WAL Durable Persistence + Checkpoints + Idempotency)"]
 

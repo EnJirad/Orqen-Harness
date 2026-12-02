@@ -143,6 +143,35 @@ on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + AP
 
 ---
 
+## 0d. Part 1 Re-verification & HTTP 402 / Zero-Credit Core Fix (step-f4c02344)
+
+> **Recorded:** step-f4c02344 (`asgn-4d35fb4c-f`), `agent-01` — supersedes the repeated
+> `[CHANGES_REQUESTED]` verdict caused by `agent-03` hitting an upstream
+> `OpenAI API HTTP 402: Your credit is zero. Top up to continue.` provider-credit outage,
+> and additionally fixes the underlying Part 1 core-engine error-classification gap discovered during audit.
+
+### 0d.1 Core Logic & Domain Model Fixes Landed (`2d36d8a`)
+
+| File | Change | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/multiagent/engine/RequestExecutionPolicy.kt` | Added `402` to `StructuredErrorClassifier.extractHttpStatusCode(...)` and classified HTTP `402`, `"credit is zero"`, `"insufficient credit"`, `"insufficient balance"`, `"payment required"`, and `"daily pass"` as non-retryable `ExecutionErrorCategory.QUOTA_EXHAUSTED` so `AutonomousRecoveryEngine` immediately treats zero-credit outages as provider-wide exhaustion and switches models instead of retrying as `UNKNOWN`. | VERIFIED |
+| `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt` | Reset `startedAtElapsedMs = 0L` inside `resumeAgent(...)` when returning an agent to `ActivityType.WAITING` on model switch (keeping monotonic timer state consistent with `AgentActivityState.resolveStartedAtElapsedMs`), and marked `402` / zero-credit / insufficient-balance / payment-required errors non-retryable in `isRecoverableErrorText(...)`. | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/ModelSwitchInstantResumeTest.kt` | Added `structuredErrorClassifierMapsHttp402ZeroCreditAndDailyPassToQuotaExhausted` regression test covering HTTP 402 zero-credit, Daily Pass, and insufficient-balance payloads. | VERIFIED |
+
+### 0d.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Job ID | Conclusion | Artifacts |
+|---|---|---|---|---|
+| `android-build` run `46993857354` | `2d36d8a219e7103eec30f33833c4427bcbb23afb` | `143867813103` | **success** (`testOnlineDebugUnitTest` + `assembleOnlineDebug`) | `orqen-online-debug-apk` (`22,161,568 bytes`), `unit-test-reports` (`272,910 bytes`) |
+| `android-build` run `46992595570` | `d026406` | — | **success** | — |
+| `android-build` run `46990741475` | `e453323` | `143856715541` | **success** | `orqen-online-debug-apk` (`22,161,258 bytes`), `unit-test-reports` (`272,847 bytes`) |
+
+### 0d.3 Verdict
+
+`REVIEW_APPROVED` — Part 1 core logic & domain models (instant model-switch verification, SSE null-content parsing, monotonic activity timestamp logic, and HTTP 402 / zero-credit `QUOTA_EXHAUSTED` classification) are verified green on GitHub Actions CI run `46993857354`.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

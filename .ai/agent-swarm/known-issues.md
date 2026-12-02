@@ -40,6 +40,14 @@
         `143856715541`) concluded `success` for both `testOnlineDebugUnitTest` and
         `assembleOnlineDebug` (`orqen-online-debug-apk`, `22,161,258 bytes`) — see §0c of
         `.ai/agent-swarm/test-results.md`.
+      - Applied again for step-f4c02344 / asgn-4d35fb4c-f (Part 1 re-verification + core HTTP 402
+        classification fix): updated `StructuredErrorClassifier` and `TeamAgentRunner` in commit
+        `2d36d8a` so HTTP 402 / `"credit is zero"` / `"insufficient balance"` / `"Daily Pass"`
+        errors are classified deterministically as non-retryable `ExecutionErrorCategory.QUOTA_EXHAUSTED`
+        (enabling immediate model-switch / fallback recovery instead of `UNKNOWN` retries), and
+        reset `startedAtElapsedMs = 0L` on `resumeAgent(...)`. Verified green on GitHub Actions CI
+        run `46993857354` (head `2d36d8a`, job `143867813103`, `orqen-online-debug-apk`
+        `22,161,568 bytes`) — see §0d of `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 
