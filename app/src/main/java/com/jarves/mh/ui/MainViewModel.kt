@@ -1955,6 +1955,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         teamAgentRunner.reapDeadProcesses()
         runCatching { autonomousSupervisorEngine.memoryManager.trimInMemoryCache(keepProjectId = activeTeamProjId) }
+        runCatching {
+            autonomousSupervisorEngine.trimCompletedTaskMemory(
+                keepTaskIds = setOfNotNull(_state.value.activeSupervisedTaskId),
+            )
+        }
         _state.update { current ->
             current.copy(
                 projectTerminalLines = current.projectTerminalLines.takeLast(MEMORY_PRESSURE_TERMINAL_LINES),

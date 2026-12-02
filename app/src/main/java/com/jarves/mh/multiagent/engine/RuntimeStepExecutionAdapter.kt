@@ -109,7 +109,8 @@ class RuntimeStepExecutionAdapter(
             enableWorkspaceTools = true,
             readOnlyTools = false,
             allowSkipPermissions = true,
-            sessionId = agentSession?.sessionId,
+            sessionId = agentSession?.sessionId
+                ?: com.jarves.mh.runtime.CoreAgentPolicy.sessionIdFor(input.agent.agentId, projectSlug),
             nativeConversationId = agentSession?.nativeConversationId,
             agentId = input.agent.agentId,
         )
@@ -235,6 +236,16 @@ class RuntimeStepExecutionAdapter(
                     relatedStepId = input.step.stepId,
                 )
                 onProgress(input.task.taskId, input.step.stepId, input.agent.agentId, "Requesting assistance from ${helperProfile.name}…")
+                val helperSession = sessionManager?.getOrCreateSession(
+                    agentId = helperProfile.agentId,
+                    projectId = input.task.projectId,
+                    taskId = input.task.taskId,
+                    assignmentId = "${input.step.stepId}:help",
+                    providerId = helperProfile.providerId,
+                    modelId = helperProfile.modelId,
+                )
+                val helperSessionId = helperSession?.sessionId
+                    ?: com.jarves.mh.runtime.CoreAgentPolicy.sessionIdFor(helperProfile.agentId, projectSlug)
                 val helperReq = RuntimeExecutionRequest(
                     agent = toAgentState(helperProfile),
                     providerConfig = providerConfigResolver(helperProfile.providerId),
@@ -245,12 +256,24 @@ class RuntimeStepExecutionAdapter(
                     stepId = input.step.stepId,
                     enableWorkspaceTools = true,
                     readOnlyTools = true,
+                    sessionId = helperSessionId,
+                    nativeConversationId = helperSession?.nativeConversationId,
+                    agentId = helperProfile.agentId,
+                    permissions = com.jarves.mh.runtime.AgentPermissionGuard.forTaskExecution(
+                        role = com.jarves.mh.runtime.ExecutionAgentRole.REVIEWER,
+                        allowShell = true,
+                        allowMcp = mcpManager != null,
+                        allowDelete = false,
+                    ),
                 )
                 val helperRes = runCatching {
                     runtime.execute(helperReq) { prog ->
                         onProgress(input.task.taskId, input.step.stepId, helperProfile.agentId, prog)
                     }
                 }.getOrNull()
+                if (helperSession != null && !helperRes?.nativeConversationId.isNullOrBlank()) {
+                    sessionManager?.updateNativeConversationId(helperSession.sessionId, helperRes!!.nativeConversationId!!)
+                }
                 if (helperRes != null && helperRes.success && helperRes.outputText.isNotBlank()) {
                     communicationManager?.sendDirect(
                         taskId = input.task.taskId,

@@ -44,6 +44,7 @@ data class RuntimeExecutionRequest(
     val sessionId: String? = null,
     val nativeConversationId: String? = null,
     val agentId: String? = null,
+    val permissions: com.jarves.mh.runtime.AgentExecutionPermissions? = null,
 )
 
 data class RuntimeExecutionResponse(
@@ -135,6 +136,8 @@ class TeamAgentRunnerRuntimeAdapter(
             nativeConversationId = request.nativeConversationId,
             fileLockManager = fileLockManager,
             mcpToolInvoker = scopedMcpInvoker,
+            sessionId = request.sessionId,
+            permissions = request.permissions,
             onProgress = onProgress,
         )
         val completed = System.currentTimeMillis()

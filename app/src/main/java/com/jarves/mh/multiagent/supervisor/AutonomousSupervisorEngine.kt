@@ -149,13 +149,58 @@ class AutonomousSupervisorEngine(
     )
 
     private val activeSupervisedTasks = ConcurrentHashMap.newKeySet<String>()
+    private val snapshotLock = Any()
     private val _snapshots = MutableStateFlow<Map<String, SupervisorUiSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, SupervisorUiSnapshot>> = _snapshots.asStateFlow()
     private val efficiencyMetricsByTask = ConcurrentHashMap<String, TaskEfficiencyMetrics>()
     private val spvConnectionStates = ConcurrentHashMap<String, ModelConnectionState>()
     private val devConnectionStates = ConcurrentHashMap<String, ModelConnectionState>()
 
+    companion object {
+        const val MAX_RETAINED_SNAPSHOTS = 32
+
+        private val TERMINAL_SNAPSHOT_STATUSES = setOf(
+            SupervisorOperationalStatus.COMPLETED,
+            SupervisorOperationalStatus.CANCELLED,
+            SupervisorOperationalStatus.BLOCKED,
+        )
+    }
+
     fun snapshotFor(taskId: String): SupervisorUiSnapshot? = _snapshots.value[taskId]
+
+    /**
+     * Evicts completed/cancelled/blocked task snapshots and their recovery audit trails from RAM
+     * while preserving active tasks and any explicitly requested [keepTaskIds].
+     */
+    fun trimCompletedTaskMemory(keepTaskIds: Set<String> = emptySet()): Int {
+        val evictedIds = mutableListOf<String>()
+        synchronized(snapshotLock) {
+            val next = LinkedHashMap(_snapshots.value)
+            val it = next.entries.iterator()
+            while (it.hasNext()) {
+                val (tid, snap) = it.next()
+                if (snap.status in TERMINAL_SNAPSHOT_STATUSES &&
+                    tid !in keepTaskIds &&
+                    tid !in activeSupervisedTasks
+                ) {
+                    it.remove()
+                    evictedIds.add(tid)
+                }
+            }
+            if (evictedIds.isNotEmpty()) {
+                _snapshots.value = next
+            }
+        }
+        evictedIds.forEach { evictTaskAuxiliaryState(it) }
+        return evictedIds.size
+    }
+
+    private fun evictTaskAuxiliaryState(taskId: String) {
+        efficiencyMetricsByTask.remove(taskId)
+        spvConnectionStates.remove(taskId)
+        devConnectionStates.remove(taskId)
+        recoveryEngine.clearTaskState(taskId)
+    }
 
     /**
      * Agent-Swarm-inspired Heartbeat Recovery Sweep:
@@ -236,18 +281,20 @@ class AutonomousSupervisorEngine(
     fun markAgentConnected(agentId: String, providerId: String = "", modelId: String = "") {
         healthMonitor.markHealthy(agentId, providerId, modelId, nowProvider())
         val isSpv = agentId == AgentSlot.AGENT_1.id
-        val current = LinkedHashMap(_snapshots.value)
-        current.keys.forEach { tid ->
-            if (isSpv) spvConnectionStates[tid] = ModelConnectionState.CONNECTED
-            else devConnectionStates[tid] = ModelConnectionState.CONNECTED
-            val snap = current[tid] ?: return@forEach
-            current[tid] = snap.copy(
-                agentHealth = healthMonitor.snapshotAll(),
-                spvConnectionState = spvConnectionStates[tid] ?: snap.spvConnectionState,
-                devConnectionState = devConnectionStates[tid] ?: snap.devConnectionState,
-            )
+        synchronized(snapshotLock) {
+            val current = LinkedHashMap(_snapshots.value)
+            current.keys.forEach { tid ->
+                if (isSpv) spvConnectionStates[tid] = ModelConnectionState.CONNECTED
+                else devConnectionStates[tid] = ModelConnectionState.CONNECTED
+                val snap = current[tid] ?: return@forEach
+                current[tid] = snap.copy(
+                    agentHealth = healthMonitor.snapshotAll(),
+                    spvConnectionState = spvConnectionStates[tid] ?: snap.spvConnectionState,
+                    devConnectionState = devConnectionStates[tid] ?: snap.devConnectionState,
+                )
+            }
+            _snapshots.value = current
         }
-        _snapshots.value = current
     }
 
     private fun updateMetrics(taskId: String, transform: (TaskEfficiencyMetrics) -> TaskEfficiencyMetrics) {
@@ -3376,8 +3423,25 @@ class AutonomousSupervisorEngine(
             spvConnectionState = spvConnectionStates[taskId] ?: ModelConnectionState.CONNECTED,
             devConnectionState = devConnectionStates[taskId] ?: ModelConnectionState.CONNECTED,
         )
-        val next = LinkedHashMap(_snapshots.value)
-        next[taskId] = snap
-        _snapshots.value = next
+        val evictedIds = mutableListOf<String>()
+        synchronized(snapshotLock) {
+            val next = LinkedHashMap(_snapshots.value)
+            next[taskId] = snap
+            if (next.size > MAX_RETAINED_SNAPSHOTS) {
+                val it = next.entries.iterator()
+                while (it.hasNext() && next.size > MAX_RETAINED_SNAPSHOTS) {
+                    val (existingId, existingSnap) = it.next()
+                    if (existingId != taskId &&
+                        existingId !in activeSupervisedTasks &&
+                        existingSnap.status in TERMINAL_SNAPSHOT_STATUSES
+                    ) {
+                        it.remove()
+                        evictedIds.add(existingId)
+                    }
+                }
+            }
+            _snapshots.value = next
+        }
+        evictedIds.forEach { evictTaskAuxiliaryState(it) }
     }
 }

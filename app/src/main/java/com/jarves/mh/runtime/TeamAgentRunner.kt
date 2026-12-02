@@ -147,6 +147,8 @@ class TeamAgentRunner(
         fileLockManager: com.jarves.mh.multiagent.locks.FileLockManager? = null,
         mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
         projectId: String? = null,
+        sessionId: String? = null,
+        permissions: AgentExecutionPermissions? = null,
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult = withContext(Dispatchers.IO) {
         val (safeWorkspaceDir, safeSlug) = resolveSafeWorkspace(workspaceDir, projectSlug, projectId)
@@ -237,7 +239,7 @@ class TeamAgentRunner(
                 agyRes
             }
         } else {
-            val apiPrompt = if (enableWorkspaceTools && !readOnlyTools) {
+            val apiPrompt = if (enableWorkspaceTools && !readOnlyTools && permissions?.readOnly != true && permissions?.allowWorkspaceTools != false) {
                 antigravityWorkspacePrompt(safeSlug, effectivePrompt)
             } else {
                 effectivePrompt
@@ -256,6 +258,8 @@ class TeamAgentRunner(
                 agentId = agentId ?: agent.config.slot.id,
                 fileLockManager = fileLockManager,
                 mcpToolInvoker = mcpToolInvoker,
+                sessionId = sessionId,
+                permissions = permissions,
                 onProgress = onProgress,
             )
         }
@@ -638,6 +642,8 @@ class TeamAgentRunner(
         agentId: String? = null,
         fileLockManager: com.jarves.mh.multiagent.locks.FileLockManager? = null,
         mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
+        sessionId: String? = null,
+        permissions: AgentExecutionPermissions? = null,
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult {
         val cfg = providerConfig ?: return TeamAgentExecutionResult(
@@ -654,45 +660,59 @@ class TeamAgentRunner(
         onProgress("Calling ${cfg.name} (${agent.config.modelId})…")
         val adapter = providerManager.getAdapter(cfg.type)
         val hasLinuxRuntime = runCatching { installer.installedRuntime(); true }.getOrDefault(false)
+        val effectivePermissions = permissions ?: AgentExecutionPermissions(
+            allowWorkspaceTools = enableWorkspaceTools,
+            readOnly = readOnlyTools,
+            allowShellCommands = hasLinuxRuntime,
+            allowFileDeletion = !readOnlyTools,
+            allowMcpTools = mcpToolInvoker != null,
+            allowTaskCreation = false,
+            allowDelegation = false,
+        )
+        val toolsEnabled = enableWorkspaceTools && effectivePermissions.allowWorkspaceTools
+        val effectiveReadOnly = readOnlyTools || effectivePermissions.readOnly
+        val effectiveAllowShell = hasLinuxRuntime && effectivePermissions.allowShellCommands
+        val effectiveMcpInvoker = if (effectivePermissions.allowMcpTools) mcpToolInvoker else null
         // Native function calling when the protocol supports it. The text protocol stays as the
         // fallback so capability never depends on the provider.
         val nativeTools = CoreAgentPolicy.supportsNativeTools(cfg.protocol)
-        val toolSpecs = if (enableWorkspaceTools && nativeTools) {
+        val toolSpecs = if (toolsEnabled && nativeTools) {
             WorkspaceToolExecutor.toolSpecs(
-                allowShell = hasLinuxRuntime,
-                readOnly = readOnlyTools,
+                allowShell = effectiveAllowShell,
+                readOnly = effectiveReadOnly,
                 webEnabled = WebIntelligenceProvider.peek() != null,
-                mcpEnabled = mcpToolInvoker != null,
+                mcpEnabled = effectiveMcpInvoker != null,
             )
         } else {
             emptyList()
         }
-        // Stable per-agent, per-project conversation identity. Keyed on the provider alone (the old
-        // behaviour) every agent in every project shared one remote session.
-        val conversationSessionId = CoreAgentPolicy.sessionIdFor(
-            agentId ?: agent.config.slot.id,
-            projectSlug,
-        )
+        // Stable per-agent, per-project conversation identity. Preserves explicit session IDs
+        // supplied by AgentSessionManager / sub-agent callers; otherwise derives a deterministic one.
+        val conversationSessionId = sessionId?.takeIf { it.isNotBlank() }
+            ?: CoreAgentPolicy.sessionIdFor(
+                agentId ?: agent.config.slot.id,
+                projectSlug,
+            )
         val systemInstruction = buildString {
             appendLine(agent.config.customPrompt.ifBlank { agent.config.role.systemInstructions })
             appendLine()
             appendLine(
                 CoreAgentPolicy.antigravityExecutionProtocol(
-                    readOnly = readOnlyTools || !enableWorkspaceTools,
+                    readOnly = effectiveReadOnly || !toolsEnabled,
                     githubOnlyCi = BuildModePolicy.githubOnly,
                 ),
             )
             appendLine()
-            if (enableWorkspaceTools) {
+            if (toolsEnabled) {
                 // Owner policy: Chat Mode (readOnlyTools=true) can inspect everything & run diagnostic/check
                 // commands via run_command — ONLY file writes/edits/deletes are blocked. Task Mode allows ALL tools.
                 appendLine(
                     WorkspaceToolExecutor.toolPromptInstructions(
-                        allowShell = hasLinuxRuntime,
-                        readOnly = readOnlyTools,
+                        allowShell = effectiveAllowShell,
+                        readOnly = effectiveReadOnly,
                         // Only advertise what this session can actually execute (audit RC12).
                         webEnabled = WebIntelligenceProvider.peek() != null,
-                        mcpEnabled = mcpToolInvoker != null,
+                        mcpEnabled = effectiveMcpInvoker != null,
                         nativeTools = toolSpecs.isNotEmpty(),
                     ),
                 )
@@ -720,17 +740,18 @@ class TeamAgentRunner(
         }
         return try {
             val resolvedModelId = agent.config.modelId.ifBlank { cfg.selectedModelId }
-            if (enableWorkspaceTools) {
-                val cmdRunner = if (hasLinuxRuntime) ProotWorkspaceCommandRunner(installer, context.cacheDir) else null
+            if (toolsEnabled) {
+                val cmdRunner = if (effectiveAllowShell) ProotWorkspaceCommandRunner(installer, context.cacheDir) else null
                 val executor = WorkspaceToolExecutor(
                     workspaceDir = workspaceDir,
                     projectSlug = projectSlug,
                     commandRunner = cmdRunner,
-                    allowShellCommands = hasLinuxRuntime,
-                    readOnly = readOnlyTools,
+                    allowShellCommands = effectiveAllowShell,
+                    readOnly = effectiveReadOnly,
                     agentId = agentId,
                     fileLockManager = fileLockManager,
-                    mcpToolInvoker = mcpToolInvoker,
+                    mcpToolInvoker = effectiveMcpInvoker,
+                    permissions = effectivePermissions,
                 )
                 // No whole-loop withTimeout: a fixed wall-clock window around the entire step cut
                 // off agents that were progressing normally. The loop bounds each request
@@ -748,7 +769,7 @@ class TeamAgentRunner(
                     maxResponseBytes = defaultPolicy.maxResponseBytes,
                     executor = executor,
                     workspaceDir = workspaceDir,
-                    extractFencedFiles = ::extractAndWriteFiles,
+                    extractFencedFiles = if (effectiveReadOnly) { _, _ -> emptyList() } else ::extractAndWriteFiles,
                     maxTurns = CoreAgentPolicy.MAX_TURNS,
                     tools = toolSpecs,
                     sessionId = conversationSessionId,
