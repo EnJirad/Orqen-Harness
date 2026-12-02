@@ -8,6 +8,7 @@ import com.jarves.mh.multiagent.engine.ExecutionErrorCategory
 import com.jarves.mh.multiagent.engine.RuntimeCapabilities
 import com.jarves.mh.multiagent.engine.RuntimeExecutionRequest
 import com.jarves.mh.multiagent.engine.RuntimeExecutionResponse
+import com.jarves.mh.multiagent.engine.StructuredErrorClassifier
 import com.jarves.mh.multiagent.model.AgentConfig
 import com.jarves.mh.multiagent.model.AgentRole
 import com.jarves.mh.multiagent.model.AgentRoleType
@@ -461,5 +462,27 @@ class ModelSwitchInstantResumeTest {
         assertNull(delta!!.id)
         assertNull(delta.name)
         assertEquals("{\"path\":\"a.kt\"}", delta.argumentsFragment)
+    }
+
+    @Test
+    fun structuredErrorClassifierMapsHttp402ZeroCreditAndDailyPassToQuotaExhausted() {
+        val http402 = StructuredErrorClassifier.classify(
+            "OpenAI API HTTP 402: Your credit is zero. Top up to continue.",
+        )
+        assertEquals(ExecutionErrorCategory.QUOTA_EXHAUSTED, http402.category)
+        assertFalse(http402.retryable)
+        assertEquals(402, http402.httpStatusCode)
+
+        val dailyPass = StructuredErrorClassifier.classify(
+            "Activate Daily Pass to use this model",
+        )
+        assertEquals(ExecutionErrorCategory.QUOTA_EXHAUSTED, dailyPass.category)
+        assertFalse(dailyPass.retryable)
+
+        val insufficientBalance = StructuredErrorClassifier.classify(
+            "Insufficient balance for this request",
+        )
+        assertEquals(ExecutionErrorCategory.QUOTA_EXHAUSTED, insufficientBalance.category)
+        assertFalse(insufficientBalance.retryable)
     }
 }

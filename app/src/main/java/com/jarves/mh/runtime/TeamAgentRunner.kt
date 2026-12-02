@@ -197,6 +197,7 @@ class TeamAgentRunner(
             activityState = agent.activityState.copy(
                 activity = ActivityType.WAITING,
                 lastAction = "Model switched — ready to run",
+                startedAtElapsedMs = 0L,
                 errorDetail = null,
             ),
         )
@@ -1005,12 +1006,16 @@ class TeamAgentRunner(
     private fun isRecoverableErrorText(msg: String): Boolean {
         val lower = msg.lowercase()
         val permanent = lower.contains("401") ||
+            lower.contains("402") ||
             lower.contains("403") ||
             lower.contains("unauthorized") ||
             lower.contains("api key") ||
             lower.contains("not installed") ||
             lower.contains("sign in") ||
-            lower.contains("invalid_api_key")
+            lower.contains("invalid_api_key") ||
+            lower.contains("credit is zero") ||
+            lower.contains("insufficient balance") ||
+            lower.contains("payment required")
         return !permanent
     }
 

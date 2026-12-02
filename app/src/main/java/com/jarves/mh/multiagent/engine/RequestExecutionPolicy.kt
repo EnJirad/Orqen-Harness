@@ -91,12 +91,18 @@ object StructuredErrorClassifier {
             )
         }
 
-        // 3. Quota / billing exhaustion — non-retryable on same model; supports per-model switch & reset countdown
-        if ((lower.contains("quota") && (lower.contains("exhaust") || lower.contains("exceed") || lower.contains("depleted") || lower.contains("reached") || lower.contains("limit"))) ||
+        // 3. Quota / billing / credit exhaustion — non-retryable on same model; supports per-model switch & reset countdown
+        if (detectedCode == 402 ||
+            (lower.contains("quota") && (lower.contains("exhaust") || lower.contains("exceed") || lower.contains("depleted") || lower.contains("reached") || lower.contains("limit"))) ||
             lower.contains("individual quota") ||
             lower.contains("insufficient_quota") ||
             lower.contains("billing") ||
-            lower.contains("credits exhausted")
+            lower.contains("credits exhausted") ||
+            lower.contains("credit is zero") ||
+            lower.contains("insufficient credit") ||
+            lower.contains("insufficient balance") ||
+            lower.contains("payment required") ||
+            lower.contains("daily pass")
         ) {
             val resetMs = parseResetDurationMs(message)
             return ClassifiedError(
@@ -204,7 +210,7 @@ object StructuredErrorClassifier {
     }
 
     private fun extractHttpStatusCode(lower: String): Int? {
-        val m = Regex("""\b(401|403|404|408|429|500|502|503|504)\b""").find(lower)
+        val m = Regex("""\b(401|402|403|404|408|429|500|502|503|504)\b""").find(lower)
         return m?.groupValues?.get(1)?.toIntOrNull()
     }
 }
