@@ -209,9 +209,9 @@ class RetryGate {
         val previous = inFlight.putIfAbsent(key, nowMillis)
         if (previous == null) return true
         // A claim older than [staleAfterMillis] is treated as leaked rather than permanently held.
+        // Use atomic compare-and-replace so two concurrent threads cannot both claim the same expired slot.
         if (nowMillis - previous > staleAfterMillis) {
-            inFlight[key] = nowMillis
-            return true
+            return inFlight.replace(key, previous, nowMillis)
         }
         return false
     }

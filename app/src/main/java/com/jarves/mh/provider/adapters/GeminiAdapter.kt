@@ -19,12 +19,13 @@ class GeminiAdapter : ProviderAdapter {
 
     override suspend fun testConnection(config: ProviderConfig, apiKey: String): ConnectionTestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
         try {
             val base = config.baseUrl.trim().ifBlank { "https://generativelanguage.googleapis.com" }.trimEnd('/')
             val model = config.selectedModelId.ifBlank { "gemini-2.5-flash" }
             val endpoint = "$base/v1beta/models/$model:generateContent"
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 12_000
                 readTimeout = 20_000
@@ -74,6 +75,8 @@ class GeminiAdapter : ProviderAdapter {
                 detectedProtocol = ApiProtocol.GEMINI_DEV_API,
                 errorDetail = e.stackTraceToString().take(500),
             )
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -81,9 +84,10 @@ class GeminiAdapter : ProviderAdapter {
         val base = config.baseUrl.trim().ifBlank { "https://generativelanguage.googleapis.com" }.trimEnd('/')
         val endpoint = "$base/v1beta/models"
         val models = mutableListOf<ModelInfo>()
+        var conn: HttpURLConnection? = null
         try {
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
@@ -112,7 +116,10 @@ class GeminiAdapter : ProviderAdapter {
                     }
                 }
             }
-        } catch (_: Exception) { }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
 
         if (models.isEmpty()) {
             models.addAll(listOf(
@@ -185,63 +192,68 @@ class GeminiAdapter : ProviderAdapter {
             requestJson.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
         }
 
-        conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode !in 200..299) {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            throw RuntimeException("Gemini API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
-        }
-
-        val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
-        var line: String?
-        while (reader.readLine().also { line = it } != null) {
-            val l = line?.trim() ?: continue
-            if (l.isEmpty() || l.startsWith(":")) continue
-            if (l.startsWith("data:")) {
-                val data = l.substring(5).trim()
-                try {
-                    val root = JSONObject(data)
-                    val candidates = root.optJSONArray("candidates")
-                    if (candidates != null && candidates.length() > 0) {
-                        val candidate = candidates.getJSONObject(0)
-                        val content = candidate.optJSONObject("content")
-                        val parts = content?.optJSONArray("parts")
-                        val finishReason = candidate.optString("finishReason", "").takeIf { it.isNotBlank() && it != "null" }
-                        var text = ""
-                        var toolIndex = 0
-                        if (parts != null) {
-                            for (p in 0 until parts.length()) {
-                                val part = parts.getJSONObject(p)
-                                val functionCall = part.optJSONObject("functionCall")
-                                if (functionCall != null) {
-                                    // Gemini delivers a complete functionCall in one part — no fragments.
-                                    emit(
-                                        AiStreamChunk(
-                                            deltaText = "",
-                                            toolCallDelta = ToolCallDelta(
-                                                index = toolIndex++,
-                                                name = functionCall.optString("name").takeIf { it.isNotBlank() },
-                                                argumentsFragment = functionCall.optJSONObject("args")?.toString()
-                                                    ?: "{}",
-                                            ),
-                                        ),
-                                    )
-                                    continue
-                                }
-                                text += part.optString("text", "")
-                            }
-                        }
-                        if (text.isNotEmpty() || finishReason != null) {
-                            emit(AiStreamChunk(
-                                deltaText = text,
-                                isFinished = finishReason != null && finishReason != "null",
-                                finishReason = finishReason,
-                            ))
-                        }
-                    }
-                } catch (_: Exception) { }
+        try {
+            conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                throw RuntimeException("Gemini API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
             }
+
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line?.trim() ?: continue
+                    if (l.isEmpty() || l.startsWith(":")) continue
+                    if (l.startsWith("data:")) {
+                        val data = l.substring(5).trim()
+                        try {
+                            val root = JSONObject(data)
+                            val candidates = root.optJSONArray("candidates")
+                            if (candidates != null && candidates.length() > 0) {
+                                val candidate = candidates.getJSONObject(0)
+                                val content = candidate.optJSONObject("content")
+                                val parts = content?.optJSONArray("parts")
+                                val finishReason = candidate.optString("finishReason", "").takeIf { it.isNotBlank() && it != "null" }
+                                var text = ""
+                                var toolIndex = 0
+                                if (parts != null) {
+                                    for (p in 0 until parts.length()) {
+                                        val part = parts.getJSONObject(p)
+                                        val functionCall = part.optJSONObject("functionCall")
+                                        if (functionCall != null) {
+                                            // Gemini delivers a complete functionCall in one part — no fragments.
+                                            emit(
+                                                AiStreamChunk(
+                                                    deltaText = "",
+                                                    toolCallDelta = ToolCallDelta(
+                                                        index = toolIndex++,
+                                                        name = functionCall.optString("name").takeIf { it.isNotBlank() },
+                                                        argumentsFragment = functionCall.optJSONObject("args")?.toString()
+                                                            ?: "{}",
+                                                    ),
+                                                ),
+                                            )
+                                            continue
+                                        }
+                                        text += part.optString("text", "")
+                                    }
+                                }
+                                if (text.isNotEmpty() || finishReason != null) {
+                                    emit(AiStreamChunk(
+                                        deltaText = text,
+                                        isFinished = finishReason != null && finishReason != "null",
+                                        finishReason = finishReason,
+                                    ))
+                                }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            }
+            emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "STOP"))
+        } finally {
+            runCatching { conn.disconnect() }
         }
-        emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "STOP"))
     }.flowOn(Dispatchers.IO)
 
     override suspend fun fetchOfficialQuota(config: ProviderConfig, apiKey: String): OfficialQuota = withContext(Dispatchers.IO) {

@@ -34,6 +34,21 @@ data class AgentExecutionPermissions(
     val allowDelegation: Boolean,
 )
 
+enum class ToolPermissionDecision {
+    ALLOWED,
+    DENIED_TOOLS_DISABLED,
+    DENIED_READ_ONLY,
+    DENIED_SHELL_DISABLED,
+    DENIED_DELETE_DISABLED,
+    DENIED_MCP_DISABLED,
+}
+
+data class ToolPermissionCheckResult(
+    val allowed: Boolean,
+    val decision: ToolPermissionDecision,
+    val reason: String,
+)
+
 /**
  * Architectural permission guard.
  *
@@ -42,6 +57,8 @@ data class AgentExecutionPermissions(
  * - REVIEWER role defaults to read-only inspection so reviewers inspect independently
  *   without silently editing implementation files.
  * - SPV, DEVELOPER, QA, and SOLO all share the same underlying execution engine.
+ * - Privilege escalation is architecturally impossible via [delegatePermissions]:
+ *   a granter can NEVER delegate a capability it does not itself possess.
  */
 object AgentPermissionGuard {
     fun forChatMode(): AgentExecutionPermissions = AgentExecutionPermissions(
@@ -87,6 +104,99 @@ object AgentPermissionGuard {
             allowTaskCreation = false,
             allowDelegation = false,
         )
+    }
+
+    /**
+     * Intersects [requested] permissions with [granter] permissions so that an agent can NEVER
+     * self-escalate and a Manager/Supervisor can only delegate capabilities within its own grant.
+     */
+    fun delegatePermissions(
+        granter: AgentExecutionPermissions,
+        requested: AgentExecutionPermissions,
+    ): AgentExecutionPermissions {
+        if (!granter.allowDelegation) {
+            return AgentExecutionPermissions(
+                allowWorkspaceTools = granter.allowWorkspaceTools && requested.allowWorkspaceTools,
+                readOnly = granter.readOnly || requested.readOnly,
+                allowShellCommands = granter.allowShellCommands && requested.allowShellCommands,
+                allowFileDeletion = granter.allowFileDeletion && requested.allowFileDeletion && !granter.readOnly,
+                allowMcpTools = granter.allowMcpTools && requested.allowMcpTools,
+                allowTaskCreation = false,
+                allowDelegation = false,
+            )
+        }
+        return AgentExecutionPermissions(
+            allowWorkspaceTools = granter.allowWorkspaceTools && requested.allowWorkspaceTools,
+            readOnly = granter.readOnly || requested.readOnly,
+            allowShellCommands = granter.allowShellCommands && requested.allowShellCommands,
+            allowFileDeletion = granter.allowFileDeletion && requested.allowFileDeletion && !granter.readOnly,
+            allowMcpTools = granter.allowMcpTools && requested.allowMcpTools,
+            allowTaskCreation = granter.allowTaskCreation && requested.allowTaskCreation,
+            allowDelegation = granter.allowDelegation && requested.allowDelegation,
+        )
+    }
+
+    /**
+     * Evaluates whether [toolName] is permitted under [permissions].
+     * Enforced architecturally at the [WorkspaceToolExecutor] boundary.
+     */
+    fun evaluateTool(
+        permissions: AgentExecutionPermissions,
+        toolName: String,
+    ): ToolPermissionCheckResult {
+        val normalized = toolName.lowercase().trim()
+        if (!permissions.allowWorkspaceTools) {
+            return ToolPermissionCheckResult(
+                allowed = false,
+                decision = ToolPermissionDecision.DENIED_TOOLS_DISABLED,
+                reason = "Tool '$normalized' denied: workspace tool execution is disabled for this session.",
+            )
+        }
+        return when (normalized) {
+            "write_file", "edit_file", "rename_file", "move_file" -> {
+                if (permissions.readOnly) {
+                    ToolPermissionCheckResult(
+                        allowed = false,
+                        decision = ToolPermissionDecision.DENIED_READ_ONLY,
+                        reason = "Tool '$normalized' denied: executor is in read-only mode.",
+                    )
+                } else {
+                    ToolPermissionCheckResult(true, ToolPermissionDecision.ALLOWED, "Allowed")
+                }
+            }
+            "delete_file" -> when {
+                permissions.readOnly -> ToolPermissionCheckResult(
+                    allowed = false,
+                    decision = ToolPermissionDecision.DENIED_READ_ONLY,
+                    reason = "Tool 'delete_file' denied: executor is in read-only mode.",
+                )
+                !permissions.allowFileDeletion -> ToolPermissionCheckResult(
+                    allowed = false,
+                    decision = ToolPermissionDecision.DENIED_DELETE_DISABLED,
+                    reason = "Tool 'delete_file' denied: file deletion is disabled by permission policy.",
+                )
+                else -> ToolPermissionCheckResult(true, ToolPermissionDecision.ALLOWED, "Allowed")
+            }
+            "run_command" -> if (!permissions.allowShellCommands) {
+                ToolPermissionCheckResult(
+                    allowed = false,
+                    decision = ToolPermissionDecision.DENIED_SHELL_DISABLED,
+                    reason = "Tool 'run_command' denied: shell execution is disabled by permission policy.",
+                )
+            } else {
+                ToolPermissionCheckResult(true, ToolPermissionDecision.ALLOWED, "Allowed")
+            }
+            "mcp_call" -> if (!permissions.allowMcpTools) {
+                ToolPermissionCheckResult(
+                    allowed = false,
+                    decision = ToolPermissionDecision.DENIED_MCP_DISABLED,
+                    reason = "Tool 'mcp_call' denied: MCP tool execution is disabled by permission policy.",
+                )
+            } else {
+                ToolPermissionCheckResult(true, ToolPermissionDecision.ALLOWED, "Allowed")
+            }
+            else -> ToolPermissionCheckResult(true, ToolPermissionDecision.ALLOWED, "Allowed")
+        }
     }
 }
 

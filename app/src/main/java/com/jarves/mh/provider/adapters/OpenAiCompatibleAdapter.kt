@@ -27,6 +27,7 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
         val isOpenCode = base.contains("opencode", ignoreCase = true) ||
             config.name.contains("opencode", ignoreCase = true)
         val hasSessionHeader = config.customHeaders.keys.any { it.equals("x-opencode-session", ignoreCase = true) }
+        val hasGenericSession = config.customHeaders.keys.any { it.equals("x-session-id", ignoreCase = true) }
         if (isOpenCode && !hasSessionHeader) {
             // Prefer the caller's per-conversation identity. The old fallback keyed the header on the
             // provider config id, which every agent in every project shares, so OpenCode saw one
@@ -34,16 +35,20 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             val sessionId = requestSessionId?.takeIf { it.isNotBlank() }
                 ?: "orqen-${config.id.ifBlank { java.util.UUID.randomUUID().toString() }}"
             conn.setRequestProperty("x-opencode-session", sessionId)
+            if (!hasGenericSession) {
+                conn.setRequestProperty("x-session-id", sessionId)
+            }
         }
     }
 
     override suspend fun testConnection(config: ProviderConfig, apiKey: String): ConnectionTestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
         try {
             val base = config.baseUrl.trim().trimEnd('/')
             val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 12_000
                 readTimeout = 20_000
@@ -95,6 +100,8 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
                 detectedProtocol = ApiProtocol.OPENAI_CHAT,
                 errorDetail = e.stackTraceToString().take(500),
             )
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -102,9 +109,10 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
         val base = config.baseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
         val endpoint = "$base/models"
         val models = mutableListOf<ModelInfo>()
+        var conn: HttpURLConnection? = null
         try {
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
@@ -127,7 +135,10 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
                     }
                 }
             }
-        } catch (_: Exception) { }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
         models
     }
 

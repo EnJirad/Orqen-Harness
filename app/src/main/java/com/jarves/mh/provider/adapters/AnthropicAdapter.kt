@@ -17,13 +17,35 @@ class AnthropicAdapter : ProviderAdapter {
     override val type: ProviderType = ProviderType.ANTHROPIC
     override val protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES
 
+    private fun applyProviderHeaders(
+        conn: HttpURLConnection,
+        config: ProviderConfig,
+        base: String,
+        requestSessionId: String? = null,
+    ) {
+        config.customHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        val isOpenCode = base.contains("opencode", ignoreCase = true) ||
+            config.name.contains("opencode", ignoreCase = true)
+        val hasOpenCodeSession = config.customHeaders.keys.any { it.equals("x-opencode-session", ignoreCase = true) }
+        val hasGenericSession = config.customHeaders.keys.any { it.equals("x-session-id", ignoreCase = true) }
+        if (isOpenCode && !hasOpenCodeSession) {
+            val sessionId = requestSessionId?.takeIf { it.isNotBlank() }
+                ?: "orqen-${config.id.ifBlank { java.util.UUID.randomUUID().toString() }}"
+            conn.setRequestProperty("x-opencode-session", sessionId)
+            if (!hasGenericSession) {
+                conn.setRequestProperty("x-session-id", sessionId)
+            }
+        }
+    }
+
     override suspend fun testConnection(config: ProviderConfig, apiKey: String): ConnectionTestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
         try {
             val base = config.baseUrl.trim().ifBlank { "https://api.anthropic.com" }.trimEnd('/')
             val endpoint = if (base.endsWith("/messages")) base else "$base/v1/messages"
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 12_000
                 readTimeout = 20_000
@@ -32,7 +54,7 @@ class AnthropicAdapter : ProviderAdapter {
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("x-api-key", apiKey.trim())
                 setRequestProperty("anthropic-version", "2023-06-01")
-                config.customHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                applyProviderHeaders(this, config, base)
             }
 
             val model = config.selectedModelId.ifBlank { "claude-3-5-haiku-20241022" }
@@ -74,6 +96,8 @@ class AnthropicAdapter : ProviderAdapter {
                 detectedProtocol = ApiProtocol.ANTHROPIC_MESSAGES,
                 errorDetail = e.stackTraceToString().take(500),
             )
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -81,15 +105,16 @@ class AnthropicAdapter : ProviderAdapter {
         val base = config.baseUrl.trim().ifBlank { "https://api.anthropic.com" }.trimEnd('/')
         val endpoint = "$base/v1/models"
         val models = mutableListOf<ModelInfo>()
+        var conn: HttpURLConnection? = null
         try {
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
                 setRequestProperty("x-api-key", apiKey.trim())
                 setRequestProperty("anthropic-version", "2023-06-01")
-                config.customHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                applyProviderHeaders(this, config, base)
             }
             if (conn.responseCode in 200..299) {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -106,7 +131,10 @@ class AnthropicAdapter : ProviderAdapter {
                     }
                 }
             }
-        } catch (_: Exception) { }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
 
         if (models.isEmpty()) {
             models.addAll(listOf(
@@ -142,7 +170,7 @@ class AnthropicAdapter : ProviderAdapter {
             setRequestProperty("x-api-key", apiKey.trim())
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("anthropic-beta", "prompt-caching-2024-07-31")
-            config.customHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+            applyProviderHeaders(this, config, base, options.sessionId)
         }
 
         val messagesArray = JSONArray()
@@ -230,73 +258,79 @@ class AnthropicAdapter : ProviderAdapter {
             requestJson.put("tools", ToolSchemaRenderer.anthropic(options.tools))
         }
 
-        conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
-        if (conn.responseCode !in 200..299) {
-            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            throw RuntimeException("Anthropic API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
-        }
-
-        val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
-        var line: String?
-        while (reader.readLine().also { line = it } != null) {
-            val l = line?.trim() ?: continue
-            if (l.isEmpty() || l.startsWith(":")) continue
-            if (l.startsWith("data:")) {
-                val data = l.substring(5).trim()
-                try {
-                    val eventObj = JSONObject(data)
-                    val eventType = eventObj.optString("type")
-                    if (eventType == "content_block_start") {
-                        // A new tool_use block opens with its id/name; the arguments arrive as
-                        // partial_json fragments on later content_block_delta events.
-                        val block = eventObj.optJSONObject("content_block")
-                        if (block?.optString("type") == "tool_use") {
-                            emit(
-                                AiStreamChunk(
-                                    deltaText = "",
-                                    toolCallDelta = ToolCallDelta(
-                                        index = eventObj.optInt("index", 0),
-                                        id = block.optString("id").takeIf { it.isNotBlank() },
-                                        name = block.optString("name").takeIf { it.isNotBlank() },
-                                    ),
-                                ),
-                            )
-                        }
-                    } else if (eventType == "content_block_delta") {
-                        val delta = eventObj.optJSONObject("delta")
-                        val text = delta?.optString("text", "") ?: ""
-                        if (text.isNotEmpty()) {
-                            emit(AiStreamChunk(deltaText = text, isFinished = false))
-                        }
-                        if (delta?.optString("type") == "input_json_delta") {
-                            val fragment = delta.optString("partial_json", "")
-                            if (fragment.isNotEmpty()) {
-                                emit(
-                                    AiStreamChunk(
-                                        deltaText = "",
-                                        toolCallDelta = ToolCallDelta(
-                                            index = eventObj.optInt("index", 0),
-                                            argumentsFragment = fragment,
-                                        ),
-                                    ),
-                                )
-                            }
-                        }
-                    } else if (eventType == "message_stop") {
-                        emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))
-                        break
-                    }
-                } catch (_: Exception) { }
+        try {
+            conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                throw RuntimeException("Anthropic API HTTP ${conn.responseCode}: ${parseErrorMessage(err, conn.responseCode)}")
             }
+
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line?.trim() ?: continue
+                    if (l.isEmpty() || l.startsWith(":")) continue
+                    if (l.startsWith("data:")) {
+                        val data = l.substring(5).trim()
+                        try {
+                            val eventObj = JSONObject(data)
+                            val eventType = eventObj.optString("type")
+                            if (eventType == "content_block_start") {
+                                // A new tool_use block opens with its id/name; the arguments arrive as
+                                // partial_json fragments on later content_block_delta events.
+                                val block = eventObj.optJSONObject("content_block")
+                                if (block?.optString("type") == "tool_use") {
+                                    emit(
+                                        AiStreamChunk(
+                                            deltaText = "",
+                                            toolCallDelta = ToolCallDelta(
+                                                index = eventObj.optInt("index", 0),
+                                                id = block.optString("id").takeIf { it.isNotBlank() },
+                                                name = block.optString("name").takeIf { it.isNotBlank() },
+                                            ),
+                                        ),
+                                    )
+                                }
+                            } else if (eventType == "content_block_delta") {
+                                val delta = eventObj.optJSONObject("delta")
+                                val text = delta?.optString("text", "") ?: ""
+                                if (text.isNotEmpty()) {
+                                    emit(AiStreamChunk(deltaText = text, isFinished = false))
+                                }
+                                if (delta?.optString("type") == "input_json_delta") {
+                                    val fragment = delta.optString("partial_json", "")
+                                    if (fragment.isNotEmpty()) {
+                                        emit(
+                                            AiStreamChunk(
+                                                deltaText = "",
+                                                toolCallDelta = ToolCallDelta(
+                                                    index = eventObj.optInt("index", 0),
+                                                    argumentsFragment = fragment,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                            } else if (eventType == "message_stop") {
+                                emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))
+                                break
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            }
+        } finally {
+            runCatching { conn.disconnect() }
         }
     }.flowOn(Dispatchers.IO)
 
     override suspend fun fetchOfficialQuota(config: ProviderConfig, apiKey: String): OfficialQuota = withContext(Dispatchers.IO) {
         val base = config.baseUrl.trim().ifBlank { "https://api.anthropic.com" }.trimEnd('/')
         val endpoint = if (base.endsWith("/messages")) base else "$base/v1/messages"
+        var conn: HttpURLConnection? = null
         try {
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8_000
                 readTimeout = 8_000
@@ -304,6 +338,7 @@ class AnthropicAdapter : ProviderAdapter {
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("x-api-key", apiKey.trim())
                 setRequestProperty("anthropic-version", "2023-06-01")
+                applyProviderHeaders(this, config, base)
             }
             // Send empty message to provoke ratelimit header response
             conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
@@ -336,6 +371,8 @@ class AnthropicAdapter : ProviderAdapter {
                 isAvailable = false,
                 unavailableReason = "Could not reach Anthropic: ${e.message}",
             )
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 

@@ -229,16 +229,24 @@ class AgentResourceManager(
         val provLimit = providerConcurrencyLimits[providerId] ?: maxConcurrentAgents
         val provSem = providerSemaphores.computeIfAbsent(providerId) { Semaphore(provLimit.coerceAtLeast(1)) }
         queuedCount.incrementAndGet()
-        return globalSemaphore.withPermit {
-            provSem.withPermit {
-                queuedCount.decrementAndGet()
-                val cur = activeCount.incrementAndGet()
-                peakActive.updateAndGet { prev -> maxOf(prev, cur) }
-                try {
-                    block()
-                } finally {
-                    activeCount.decrementAndGet()
+        var dequeued = false
+        try {
+            return globalSemaphore.withPermit {
+                provSem.withPermit {
+                    dequeued = true
+                    queuedCount.decrementAndGet()
+                    val cur = activeCount.incrementAndGet()
+                    peakActive.updateAndGet { prev -> maxOf(prev, cur) }
+                    try {
+                        block()
+                    } finally {
+                        activeCount.decrementAndGet()
+                    }
                 }
+            }
+        } finally {
+            if (!dequeued) {
+                queuedCount.decrementAndGet()
             }
         }
     }

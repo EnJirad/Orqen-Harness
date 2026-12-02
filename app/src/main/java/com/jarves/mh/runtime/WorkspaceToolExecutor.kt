@@ -261,7 +261,18 @@ class WorkspaceToolExecutor(
     private val agentId: String? = null,
     private val fileLockManager: FileLockManager? = null,
     private val mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
+    private val permissions: AgentExecutionPermissions? = null,
 ) {
+    private val effectivePermissions: AgentExecutionPermissions = permissions ?: AgentExecutionPermissions(
+        allowWorkspaceTools = true,
+        readOnly = readOnly,
+        allowShellCommands = allowShellCommands,
+        allowFileDeletion = !readOnly,
+        allowMcpTools = mcpToolInvoker != null,
+        allowTaskCreation = false,
+        allowDelegation = false,
+    )
+
     private val blockedCommandPatterns = listOf(
         Regex("""rm\s+-rf\s+/(?:\s|$)"""),
         Regex("""mkfs\."""),
@@ -278,6 +289,20 @@ class WorkspaceToolExecutor(
         stepId: String? = null,
     ): Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?> = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
+        val permCheck = AgentPermissionGuard.evaluateTool(effectivePermissions, toolName)
+        if (!permCheck.allowed) {
+            return@withContext Triple(
+                ToolExecutionEvidence(
+                    toolName = toolName.lowercase().trim(),
+                    startedAtMs = started,
+                    completedAtMs = System.currentTimeMillis(),
+                    stderr = permCheck.reason,
+                    success = false,
+                ),
+                null,
+                null,
+            )
+        }
         val args = runCatching { JSONObject(argsJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
         when (toolName.lowercase().trim()) {
             "read_file" -> {
@@ -715,15 +740,16 @@ class WorkspaceToolExecutor(
                         null,
                     )
                 }
-                val (ok, output) = mcpToolInvoker.invoke(mcpToolId, mcpArgs)
+                val (ok, rawOutput) = mcpToolInvoker.invoke(mcpToolId, mcpArgs)
+                val safeOutput = SecretSanitizer.sanitize(rawOutput)
                 Triple(
                     ToolExecutionEvidence(
                         toolName = "mcp_call",
                         targetPath = mcpToolId,
                         startedAtMs = started,
                         completedAtMs = System.currentTimeMillis(),
-                        stdout = if (ok) output.take(16_000) else "",
-                        stderr = if (ok) "" else output.take(8_000),
+                        stdout = if (ok) safeOutput.take(16_000) else "",
+                        stderr = if (ok) "" else safeOutput.take(8_000),
                         success = ok,
                     ),
                     null,

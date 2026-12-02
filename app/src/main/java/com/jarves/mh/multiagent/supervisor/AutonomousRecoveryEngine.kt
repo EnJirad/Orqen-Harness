@@ -147,7 +147,7 @@ class AutonomousRecoveryEngine(
     private val unavailableProviders: () -> Set<String> = { emptySet() },
     private val limits: RecoveryLimitsConfig = RecoveryLimitsConfig(),
 ) {
-    private val decisionAudit = ConcurrentHashMap<String, MutableList<SupervisorDecisionRecord>>()
+    private val decisionAudit = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArrayList<SupervisorDecisionRecord>>()
     private val failedModelKeysPerStep = ConcurrentHashMap<String, MutableSet<String>>()
     private val modelQuotaResetAtMs = ConcurrentHashMap<String, Long>()
     private val modelSwitchCountPerStep = ConcurrentHashMap<String, Int>()
@@ -155,16 +155,31 @@ class AutonomousRecoveryEngine(
     private val providerFailureCounts = ConcurrentHashMap<String, Int>()
     private val processedRecoveryIds = ConcurrentHashMap.newKeySet<String>()
 
+    companion object {
+        const val MAX_AUDIT_ENTRIES_PER_TASK = 500
+        const val MAX_PROCESSED_RECOVERY_IDS = 2_000
+    }
+
     fun clearFailedModelsForStep(stepId: String) {
         failedModelKeysPerStep.remove(stepId)
         modelSwitchCountPerStep.remove(stepId)
+    }
+
+    fun clearTaskState(taskId: String) {
+        decisionAudit.remove(taskId)
     }
 
     fun auditTrail(taskId: String): List<SupervisorDecisionRecord> =
         decisionAudit[taskId]?.toList().orEmpty()
 
     fun recordDecision(record: SupervisorDecisionRecord): SupervisorDecisionRecord {
-        decisionAudit.computeIfAbsent(record.taskId) { mutableListOf() }.add(record)
+        val list = decisionAudit.computeIfAbsent(record.taskId) { java.util.concurrent.CopyOnWriteArrayList() }
+        synchronized(list) {
+            list.add(record)
+            while (list.size > MAX_AUDIT_ENTRIES_PER_TASK) {
+                list.removeAt(0)
+            }
+        }
         if (taskStore.getTask(record.taskId) != null) {
             taskStore.insertTaskEvent(
                 TaskEventEntity(
@@ -199,6 +214,9 @@ class AutonomousRecoveryEngine(
         nowMs: Long = System.currentTimeMillis(),
     ): RecoveryPlan {
         // Deduplicate concurrent recovery requests for the same execution
+        if (processedRecoveryIds.size >= MAX_PROCESSED_RECOVERY_IDS) {
+            processedRecoveryIds.clear()
+        }
         if (!processedRecoveryIds.add(recoveryKey)) {
             return RecoveryPlan(
                 strategy = RecoveryStrategyKind.BLOCK_NEEDS_ATTENTION,
@@ -211,7 +229,9 @@ class AutonomousRecoveryEngine(
         }
 
         // Safely release old execution lease & file locks before authorizing replacement
+        // Release by dynamic agentId first (covers both AgentSlot IDs and custom dynamic IDs).
         livenessMonitor.releaseLease(task.taskId, step.stepId, failedAgent.agentId)
+        fileLockManager.releaseAllForAgentId(failedAgent.agentId)
         AgentSlot.fromId(failedAgent.agentId)?.let { fileLockManager.releaseAllForAgent(it) }
 
         val providerFails = providerFailureCounts.merge(failedAgent.providerId, 1, Int::plus) ?: 1

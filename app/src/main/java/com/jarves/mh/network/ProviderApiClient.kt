@@ -33,6 +33,9 @@ sealed interface ConnectionValidation {
  * context to return user-facing messages in the language picked inside the app.
  */
 class ProviderApiClient(private val context: Context? = null) {
+    /** Stable fallback OpenCode session identity reused across requests on this client instance. */
+    private val defaultOpenCodeSessionId: String = "orqen-client-${UUID.randomUUID()}"
+
     private fun text(@androidx.annotation.StringRes id: Int, fallback: String, vararg args: Any): String =
         context?.let { AppStrings.get(it, id, *args) } ?: fallback
 
@@ -40,6 +43,7 @@ class ProviderApiClient(private val context: Context? = null) {
         baseUrl: String,
         apiKey: String,
         protocol: ProviderProtocol,
+        sessionId: String? = null,
     ): ModelDiscoveryResult = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank()) {
             return@withContext ModelDiscoveryResult.Failure(text(R.string.rt_api_enter_base_url, "Enter a base URL first."))
@@ -57,7 +61,7 @@ class ProviderApiClient(private val context: Context? = null) {
             // not reduce discovery to the models allowed by that key's preferences.
             // The saved key is still used for validation and all inference requests.
             val discoveryKey = if (isOpenRouterCatalogEndpoint(endpoint)) "" else apiKey
-            val response = request(endpoint, "GET", discoveryKey, protocol = protocol)
+            val response = request(endpoint, "GET", discoveryKey, protocol = protocol, sessionId = sessionId)
             when {
                 response.code == 401 || response.code == 403 -> {
                     authError = true
@@ -109,6 +113,7 @@ class ProviderApiClient(private val context: Context? = null) {
         discoveredModels: List<DiscoveredModel>,
         openRouterProviderOrder: String = "",
         openRouterAllowFallbacks: Boolean = true,
+        sessionId: String? = null,
     ): ConnectionValidation = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank() || model.isBlank()) {
             return@withContext ConnectionValidation.Failure(text(R.string.rt_api_required_fields, "Base URL, model, and API key are required."))
@@ -118,7 +123,7 @@ class ProviderApiClient(private val context: Context? = null) {
         // Gateways may need to cold-start a model before returning the first token.
         // A ten-second validation timeout produced false "network" failures even
         // though discovery and the endpoint itself were healthy.
-        val response = request(endpoint, "POST", apiKey, body, protocol, connectTimeoutMs = 12_000, readTimeoutMs = 45_000)
+        val response = request(endpoint, "POST", apiKey, body, protocol, connectTimeoutMs = 12_000, readTimeoutMs = 45_000, sessionId = sessionId)
         when {
             response.code in 200..299 -> ConnectionValidation.Success(text(R.string.rt_api_connection_verified, "Connection verified."))
             response.code == 401 || response.code == 403 -> ConnectionValidation.Failure(
@@ -175,6 +180,7 @@ class ProviderApiClient(private val context: Context? = null) {
         protocol: ProviderProtocol,
         connectTimeoutMs: Int = 12_000,
         readTimeoutMs: Int = 20_000,
+        sessionId: String? = null,
     ): HttpResult {
         if (!LocalNetwork.isPlainHttpAllowed(endpoint)) {
             return HttpResult(0, "", text(R.string.rt_api_http_public, "Plain http:// is only allowed for local network addresses. Use https:// for this server."))
@@ -189,9 +195,9 @@ class ProviderApiClient(private val context: Context? = null) {
                 if (apiKey.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $apiKey")
                 }
-                if (endpoint.startsWith("https://opencode.ai/zen/")) {
-                    // OpenCode Zen expects requests to identify the OpenCode client and session.
-                    val openCodeSession = "session-${UUID.randomUUID()}"
+                if (endpoint.contains("opencode", ignoreCase = true)) {
+                    // OpenCode Zen expects requests to identify the OpenCode client and a stable session.
+                    val openCodeSession = sessionId?.trim()?.takeIf { it.isNotBlank() } ?: defaultOpenCodeSessionId
                     setRequestProperty("User-Agent", "opencode/1.18.20")
                     setRequestProperty("x-session-id", openCodeSession)
                     setRequestProperty("x-opencode-session", openCodeSession)
@@ -202,21 +208,24 @@ class ProviderApiClient(private val context: Context? = null) {
                 }
                 if (body != null) doOutput = true
             }
-            if (body != null) connection.outputStream.use { it.write(body.toByteArray()) }
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val responseBody = stream?.bufferedReader()?.use { reader ->
-                buildString {
-                    val buffer = CharArray(8 * 1024)
-                    while (length < MAX_PROVIDER_RESPONSE_CHARS) {
-                        val count = reader.read(buffer, 0, minOf(buffer.size, MAX_PROVIDER_RESPONSE_CHARS - length))
-                        if (count <= 0) break
-                        append(buffer, 0, count)
+            try {
+                if (body != null) connection.outputStream.use { it.write(body.toByteArray()) }
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val responseBody = stream?.bufferedReader()?.use { reader ->
+                    buildString {
+                        val buffer = CharArray(8 * 1024)
+                        while (length < MAX_PROVIDER_RESPONSE_CHARS) {
+                            val count = reader.read(buffer, 0, minOf(buffer.size, MAX_PROVIDER_RESPONSE_CHARS - length))
+                            if (count <= 0) break
+                            append(buffer, 0, count)
+                        }
                     }
-                }
-            }.orEmpty()
-            connection.disconnect()
-            HttpResult(code, responseBody)
+                }.orEmpty()
+                HttpResult(code, responseBody)
+            } finally {
+                runCatching { connection.disconnect() }
+            }
         }.getOrElse { HttpResult(0, "", it.message ?: text(R.string.rt_api_network_failed, "Network connection failed")) }
     }
 
