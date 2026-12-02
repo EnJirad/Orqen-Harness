@@ -241,4 +241,50 @@ class UiProductionReadinessTest {
         )
         assertEquals("preset-openai", ModelSwitchVerification.modelLabel(fallbackCfg))
     }
+
+    @Test
+    fun agentElapsedSessionTrackerDoesNotResetOnActivityUpdatesUntilAgentStops(): Unit {
+        val tracker = AgentElapsedSessionTracker()
+        val t0 = 100_000L
+
+        // Agent starts working at t0
+        val s0 = tracker.syncActiveAgents(mapOf(AgentSlot.AGENT_2 to t0), nowElapsedMs = t0)
+        assertEquals(t0, s0[AgentSlot.AGENT_2])
+        assertEquals(0, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = t0))
+
+        // 18 seconds later, backend updates activity and overwrites startedAtElapsedMs = t0 + 18_000L
+        val t18 = t0 + 18_000L
+        val s18 = tracker.syncActiveAgents(mapOf(AgentSlot.AGENT_2 to t18), nowElapsedMs = t18)
+        assertEquals(
+            "Start timestamp must remain pinned to t0 across continuous tool transitions",
+            t0,
+            s18[AgentSlot.AGENT_2],
+        )
+        assertEquals(18, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = t18))
+
+        // 65 seconds later, another tool update bumps startedAtElapsedMs again; timer keeps counting accurately
+        val t65 = t0 + 65_000L
+        tracker.syncActiveAgents(mapOf(AgentSlot.AGENT_2 to t65), nowElapsedMs = t65)
+        assertEquals(65, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = t65))
+        assertEquals("1m 5s", formatHarnessElapsedSeconds(tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = t65)))
+
+        // Agent finishes (no longer active) -> session cleared
+        tracker.syncActiveAgents(emptyMap(), nowElapsedMs = t65 + 1_000L)
+        assertEquals(0, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = t65 + 2_000L))
+
+        // Brand-new task starts later -> begins cleanly from 0s
+        val newRunStart = t65 + 10_000L
+        tracker.syncActiveAgents(mapOf(AgentSlot.AGENT_2 to newRunStart), nowElapsedMs = newRunStart)
+        assertEquals(0, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = newRunStart))
+        assertEquals(4, tracker.elapsedSecondsFor(AgentSlot.AGENT_2, nowElapsedMs = newRunStart + 4_000L))
+    }
+
+    @Test
+    fun computeElapsedSecondsAndChatInputCapBoundsAreSafe(): Unit {
+        assertEquals(0, computeElapsedSeconds(0L, 50_000L))
+        assertEquals(0, computeElapsedSeconds(60_000L, 50_000L))
+        assertEquals(42, computeElapsedSeconds(10_000L, 52_900L))
+        assertTrue(CHAT_INPUT_MAX_LINES in 3..5)
+        assertTrue(CHAT_INPUT_MAX_HEIGHT_DP in 72..120)
+    }
 }

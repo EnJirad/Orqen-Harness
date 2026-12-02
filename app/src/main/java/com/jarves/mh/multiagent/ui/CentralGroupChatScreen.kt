@@ -27,10 +27,12 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -58,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -212,6 +215,26 @@ fun CentralGroupChatScreen(
         effectiveTypingAgents.entries.filter { (slot, _) ->
             !(hasStreaming && slot == streamingAgentSlot)
         }
+    }
+    val elapsedTracker = remember(draftConversationKey) { AgentElapsedSessionTracker() }
+    val activeSlotStartHints = remember(workingAgents, effectiveTypingAgents, hasStreaming, streamingAgentSlot, agents) {
+        buildMap<AgentSlot, Long> {
+            workingAgents.forEach { put(it.config.slot, it.activityState.startedAtElapsedMs) }
+            effectiveTypingAgents.keys.forEach { slot ->
+                val agentStart = agents.firstOrNull { it.config.slot == slot }?.activityState?.startedAtElapsedMs ?: 0L
+                putIfAbsent(slot, agentStart)
+            }
+            if (hasStreaming && streamingAgentSlot != null) {
+                val agentStart = agents.firstOrNull { it.config.slot == streamingAgentSlot }?.activityState?.startedAtElapsedMs ?: 0L
+                putIfAbsent(streamingAgentSlot, agentStart)
+            }
+        }
+    }
+    val sessionStartsBySlot = remember(elapsedTracker, activeSlotStartHints) {
+        elapsedTracker.syncActiveAgents(
+            activeSlotsWithReportedStartMs = activeSlotStartHints,
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+        )
     }
     val totalItems = messages.size + workingAgents.size + (if (hasStreaming) 1 else 0) + visibleThinkingAgents.size
     var prevTotalCount by remember { mutableIntStateOf(totalItems) }
@@ -378,22 +401,23 @@ fun CentralGroupChatScreen(
                     }
                 },
                 actions = {
-                    if (onOpenLiveVoice != null) {
-                        IconButton(onClick = onOpenLiveVoice) {
-                            Icon(
-                                Icons.Default.GraphicEq,
-                                contentDescription = stringResource(R.string.live_voice),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                    // Trash button shifted to the left of the Git Push button
+                    // Trash button on the left
                     if (onClearChat != null && messages.isNotEmpty()) {
                         IconButton(onClick = { showClearConfirm = true }) {
                             Icon(
                                 Icons.Default.DeleteSweep,
                                 contentDescription = stringResource(R.string.chat_clear_all),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    // Live Voice microphone button in the middle (to the right of Trash, left of Git Push)
+                    if (onOpenLiveVoice != null) {
+                        IconButton(onClick = onOpenLiveVoice) {
+                            Icon(
+                                Icons.Default.Mic,
+                                contentDescription = stringResource(R.string.live_voice),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
@@ -744,6 +768,8 @@ fun CentralGroupChatScreen(
                     LiveAgentWorkingBubble(
                         agent = agent,
                         logs = agentLiveLogs[agent.config.slot].orEmpty(),
+                        sessionStartElapsedMs = sessionStartsBySlot[agent.config.slot]
+                            ?: agent.activityState.startedAtElapsedMs,
                     )
                 }
                 if (hasStreaming) {
@@ -764,6 +790,7 @@ fun CentralGroupChatScreen(
                         agentName = thinkName,
                         agentSlot = thinkSlot,
                         agentIcon = thinkAgent?.let { AgentIconCatalog.iconFor(it.config) },
+                        sessionStartElapsedMs = sessionStartsBySlot[thinkSlot] ?: 0L,
                         onCancel = { onCancelThinkingAgent(thinkSlot) },
                     )
                 }
@@ -828,12 +855,12 @@ fun CentralGroupChatScreen(
                 }
             }
 
-            // Input Bar
+            // Input Bar (Grok-style unified frame: capped-height text area on top, upload & send toolbar below)
             Surface(
                 color = MaterialTheme.colorScheme.background,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(12.dp)) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
                     // Mode helper text placed ABOVE mode buttons so it never gets in the way of the text input box!
                     Text(
                         text = when (selectedType) {
@@ -1063,139 +1090,142 @@ fun CentralGroupChatScreen(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(
-                            onClick = { showUploadSheet = true },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AttachFile,
-                                contentDescription = "Upload Media or Files",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
+                    val mentionVisualTransformation = remember(agents) {
+                        androidx.compose.ui.text.input.VisualTransformation { text ->
+                            val highlighted = buildAnnotatedString {
+                                append(text.text)
+                                val rawStr = text.text
+                                val lowerStr = rawStr.lowercase()
+                                val sortedAgents = agents.sortedByDescending { it.config.name.length }
+                                sortedAgents.forEach { ag ->
+                                    val color = agentAccentColor(ag.config.slot)
+                                    val tokens = listOf("@${ag.config.name}", "@${ag.config.slot.defaultName}", "@${ag.config.slot.id}")
+                                        .distinct()
+                                    tokens.forEach { tok ->
+                                        val lowerTok = tok.lowercase()
+                                        var idx = lowerStr.indexOf(lowerTok)
+                                        while (idx >= 0) {
+                                            addStyle(
+                                                SpanStyle(
+                                                    color = color,
+                                                    fontWeight = FontWeight.Bold,
+                                                    background = color.copy(alpha = 0.14f),
+                                                ),
+                                                idx,
+                                                idx + tok.length,
+                                            )
+                                            idx = lowerStr.indexOf(lowerTok, startIndex = idx + tok.length)
+                                        }
+                                    }
+                                }
+                            }
+                            androidx.compose.ui.text.input.TransformedText(
+                                highlighted,
+                                androidx.compose.ui.text.input.OffsetMapping.Identity,
                             )
                         }
-                        if (onOpenLiveVoice != null) {
-                            Spacer(Modifier.width(8.dp))
-                            IconButton(
-                                onClick = onOpenLiveVoice,
+                    }
+
+                    val canSend = inputValue.text.isNotBlank() || selectedImageUris.isNotEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(0.9.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // Top section: capped-height text input so long drafts stay compact above the keyboard
+                            Box(
                                 modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                    .fillMaxWidth()
+                                    .heightIn(min = 38.dp, max = CHAT_INPUT_MAX_HEIGHT_DP.dp)
+                                    .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 6.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Mic,
-                                    contentDescription = stringResource(R.string.live_voice),
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(20.dp),
+                                if (inputValue.text.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.chat_send_to_team),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = inputValue,
+                                    onValueChange = { inputValue = it },
+                                    maxLines = CHAT_INPUT_MAX_LINES,
+                                    visualTransformation = mentionVisualTransformation,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        lineHeight = 20.sp,
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        val mentionVisualTransformation = remember(agents) {
-                            androidx.compose.ui.text.input.VisualTransformation { text ->
-                                val highlighted = buildAnnotatedString {
-                                    append(text.text)
-                                    val rawStr = text.text
-                                    val lowerStr = rawStr.lowercase()
-                                    val sortedAgents = agents.sortedByDescending { it.config.name.length }
-                                    sortedAgents.forEach { ag ->
-                                        val color = agentAccentColor(ag.config.slot)
-                                        val tokens = listOf("@${ag.config.name}", "@${ag.config.slot.defaultName}", "@${ag.config.slot.id}")
-                                            .distinct()
-                                        tokens.forEach { tok ->
-                                            val lowerTok = tok.lowercase()
-                                            var idx = lowerStr.indexOf(lowerTok)
-                                            while (idx >= 0) {
-                                                addStyle(
-                                                    SpanStyle(
-                                                        color = color,
-                                                        fontWeight = FontWeight.Bold,
-                                                        background = color.copy(alpha = 0.14f),
-                                                    ),
-                                                    idx,
-                                                    idx + tok.length,
-                                                )
-                                                idx = lowerStr.indexOf(lowerTok, startIndex = idx + tok.length)
+
+                            // Bottom section inside the same frame: upload (left) & send (right), never overlapping typed text
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                IconButton(
+                                    onClick = { showUploadSheet = true },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AttachFile,
+                                        contentDescription = "Upload Media or Files",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        if (canSend) {
+                                            pendingUserSendScroll = true
+                                            val finalPrompt = inputValue.text.ifBlank { "ช่วยวิเคราะห์รูปภาพ/ไฟล์ที่แนบมาและออกแบบ/สร้างตามนี้" }
+                                            val sendOk = runCatching {
+                                                if (selectedImageUris.isNotEmpty() && onSendMessageWithImages != null) {
+                                                    onSendMessageWithImages(finalPrompt, selectedType, targetSlot, selectedImageUris)
+                                                } else {
+                                                    onSendMessage(finalPrompt, selectedType, targetSlot)
+                                                }
+                                                true
+                                            }.getOrDefault(false)
+                                            if (sendOk) {
+                                                inputValue = androidx.compose.ui.text.input.TextFieldValue("")
+                                                onDraftTextChanged("")
+                                                selectedImageUris = emptyList()
+                                                selectedType = GroupMessageType.NORMAL
+                                                targetSlot = null
                                             }
                                         }
-                                    }
+                                    },
+                                    enabled = canSend,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (canSend) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                        ),
+                                ) {
+                                    Icon(
+                                        Icons.Default.ArrowUpward,
+                                        contentDescription = "Send",
+                                        tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
-                                androidx.compose.ui.text.input.TransformedText(
-                                    highlighted,
-                                    androidx.compose.ui.text.input.OffsetMapping.Identity,
-                                )
                             }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .border(0.8.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(22.dp))
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                        ) {
-                            if (inputValue.text.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.chat_send_to_team),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                )
-                            }
-                            BasicTextField(
-                                value = inputValue,
-                                onValueChange = { inputValue = it },
-                                visualTransformation = mentionVisualTransformation,
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        val canSend = inputValue.text.isNotBlank() || selectedImageUris.isNotEmpty()
-                        IconButton(
-                            onClick = {
-                                if (canSend) {
-                                    pendingUserSendScroll = true
-                                    val finalPrompt = inputValue.text.ifBlank { "ช่วยวิเคราะห์รูปภาพ/ไฟล์ที่แนบมาและออกแบบ/สร้างตามนี้" }
-                                    val sendOk = runCatching {
-                                        if (selectedImageUris.isNotEmpty() && onSendMessageWithImages != null) {
-                                            onSendMessageWithImages(finalPrompt, selectedType, targetSlot, selectedImageUris)
-                                        } else {
-                                            onSendMessage(finalPrompt, selectedType, targetSlot)
-                                        }
-                                        true
-                                    }.getOrDefault(false)
-                                    if (sendOk) {
-                                        inputValue = androidx.compose.ui.text.input.TextFieldValue("")
-                                        onDraftTextChanged("")
-                                        selectedImageUris = emptyList()
-                                        selectedType = GroupMessageType.NORMAL
-                                        targetSlot = null
-                                    }
-                                }
-                            },
-                            enabled = canSend,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant),
-                        ) {
-                            Icon(
-                                Icons.Default.ArrowUpward,
-                                contentDescription = "Send",
-                                tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
                         }
                     }
                 }
@@ -1289,6 +1319,51 @@ internal const val CHAT_AUTO_COLLAPSE_MAX_CHARS = 420
 internal const val CHAT_AUTO_COLLAPSE_MAX_LINES = 8
 internal const val CHAT_COLLAPSED_PREVIEW_LINES = 6
 internal const val CHAT_COLLAPSED_PREVIEW_CHARS = 380
+internal const val CHAT_INPUT_MAX_LINES = 4
+internal const val CHAT_INPUT_MAX_HEIGHT_DP = 92
+
+/**
+ * Tracks monotonic work-session start timestamps per agent slot so an active agent's
+ * elapsed timer keeps counting continuously across activity/tool transitions instead of
+ * resetting to 0s every time backend activity telemetry updates `startedAtElapsedMs`.
+ */
+internal class AgentElapsedSessionTracker {
+    private val sessionStartBySlot = linkedMapOf<AgentSlot, Long>()
+
+    fun syncActiveAgents(
+        activeSlotsWithReportedStartMs: Map<AgentSlot, Long>,
+        nowElapsedMs: Long,
+    ): Map<AgentSlot, Long> {
+        val activeSlots = activeSlotsWithReportedStartMs.keys
+        val iterator = sessionStartBySlot.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().key !in activeSlots) {
+                iterator.remove()
+            }
+        }
+        activeSlotsWithReportedStartMs.forEach { (slot, reportedStartMs) ->
+            val validReported = if (reportedStartMs in 1L..nowElapsedMs) reportedStartMs else nowElapsedMs
+            val existing = sessionStartBySlot[slot]
+            if (existing == null) {
+                sessionStartBySlot[slot] = validReported
+            } else if (validReported < existing) {
+                // Only ever move start timestamp earlier (e.g. if user opened chat mid-run), never forward!
+                sessionStartBySlot[slot] = validReported
+            }
+        }
+        return sessionStartBySlot.toMap()
+    }
+
+    fun elapsedSecondsFor(slot: AgentSlot, nowElapsedMs: Long): Int {
+        val startMs = sessionStartBySlot[slot] ?: return 0
+        return computeElapsedSeconds(startMs, nowElapsedMs)
+    }
+}
+
+internal fun computeElapsedSeconds(startElapsedMs: Long, nowElapsedMs: Long): Int {
+    if (startElapsedMs <= 0L) return 0
+    return ((nowElapsedMs - startElapsedMs) / 1000L).toInt().coerceAtLeast(0)
+}
 
 /**
  * Returns true when a chat message is long enough that it should automatically start collapsed
@@ -1553,6 +1628,7 @@ private fun AiTypingWaveBubble(
     agentName: String,
     agentSlot: AgentSlot? = null,
     agentIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    sessionStartElapsedMs: Long = 0L,
     onCancel: (() -> Unit)? = null,
 ) {
     val accent = agentAccentColor(agentSlot)
@@ -1570,11 +1646,16 @@ private fun AiTypingWaveBubble(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var elapsedSec by remember(agentSlot, agentName) { mutableIntStateOf(0) }
-    LaunchedEffect(agentSlot, agentName, isLifecycleActive) {
+    val effectiveStartMs = remember(agentSlot, agentName, sessionStartElapsedMs) {
+        if (sessionStartElapsedMs > 0L) sessionStartElapsedMs else android.os.SystemClock.elapsedRealtime()
+    }
+    var elapsedSec by remember(effectiveStartMs) {
+        mutableIntStateOf(computeElapsedSeconds(effectiveStartMs, android.os.SystemClock.elapsedRealtime()))
+    }
+    LaunchedEffect(effectiveStartMs, isLifecycleActive) {
         while (isLifecycleActive) {
+            elapsedSec = computeElapsedSeconds(effectiveStartMs, android.os.SystemClock.elapsedRealtime())
             delay(1_000L)
-            elapsedSec += 1
         }
     }
     Column(
@@ -1635,6 +1716,7 @@ private fun AiTypingWaveBubble(
 private fun LiveAgentWorkingBubble(
     agent: AgentState,
     logs: List<String>,
+    sessionStartElapsedMs: Long = 0L,
 ) {
     var expanded by rememberSaveable(agent.config.slot.id) { mutableStateOf(false) }
     val act = agent.activityState.activity
@@ -1658,16 +1740,21 @@ private fun LiveAgentWorkingBubble(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var elapsedSec by remember(agent.config.slot, agent.activityState.startedAtElapsedMs) {
-        val initial = if (agent.activityState.startedAtElapsedMs > 0L) {
-            ((android.os.SystemClock.elapsedRealtime() - agent.activityState.startedAtElapsedMs) / 1000L).toInt().coerceAtLeast(0)
-        } else 0
-        mutableIntStateOf(initial)
+    // Use continuous work-session start timestamp (never reset when activity/tool updates bump startedAtElapsedMs)
+    val effectiveStartMs = remember(agent.config.slot, sessionStartElapsedMs) {
+        when {
+            sessionStartElapsedMs > 0L -> sessionStartElapsedMs
+            agent.activityState.startedAtElapsedMs > 0L -> agent.activityState.startedAtElapsedMs
+            else -> android.os.SystemClock.elapsedRealtime()
+        }
     }
-    LaunchedEffect(agent.config.slot, agent.activityState.startedAtElapsedMs, isLifecycleActive) {
+    var elapsedSec by remember(effectiveStartMs) {
+        mutableIntStateOf(computeElapsedSeconds(effectiveStartMs, android.os.SystemClock.elapsedRealtime()))
+    }
+    LaunchedEffect(effectiveStartMs, isLifecycleActive) {
         while (isLifecycleActive) {
+            elapsedSec = computeElapsedSeconds(effectiveStartMs, android.os.SystemClock.elapsedRealtime())
             delay(1_000L)
-            elapsedSec += 1
         }
     }
 
@@ -1678,47 +1765,56 @@ private fun LiveAgentWorkingBubble(
             .padding(start = 12.dp, top = 3.dp, bottom = 4.dp),
         horizontalAlignment = Alignment.Start,
     ) {
-        // AndroidHarness-style collapsible live activity header row
-        Row(
+        // Reliable 44dp+ touch-target collapsible live activity header row
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (expanded) scheme.surfaceContainerLow else Color.Transparent,
+            border = if (expanded) BorderStroke(0.8.dp, scheme.outlineVariant.copy(alpha = 0.45f)) else null,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .clickable { expanded = !expanded }
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(role = Role.Button) { expanded = !expanded },
         ) {
-            HarnessActivityGlyph(icon = actIcon, tint = agentColor, live = true, size = 15.dp)
-            Text(
-                text = agent.config.name,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = agentColor,
-            )
-            HarnessShimmerText(
-                text = shortStatus,
-                running = true,
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Text(
-                text = formatHarnessElapsedSeconds(elapsedSec),
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
-            )
-            Icon(
-                imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                contentDescription = null,
-                tint = scheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp),
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HarnessActivityGlyph(icon = actIcon, tint = agentColor, live = true, size = 15.dp)
+                Text(
+                    text = agent.config.name,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = agentColor,
+                )
+                HarnessShimmerText(
+                    text = shortStatus,
+                    running = true,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = formatHarnessElapsedSeconds(elapsedSec),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (expanded) "ย่อการทำงาน" else "ดูการทำงาน",
+                    tint = scheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
 
-        // AndroidHarness-style neutral rounded-16dp activity drawer
+        // Bounded scrollable activity drawer with dedicated bottom collapse bar
         AnimatedVisibility(
             visible = expanded,
-            enter = fadeIn(tween(120)) + expandVertically(),
-            exit = fadeOut(tween(100)) + shrinkVertically(),
+            enter = fadeIn(tween(100)) + expandVertically(tween(120)),
+            exit = fadeOut(tween(80)) + shrinkVertically(tween(100)),
         ) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1728,26 +1824,55 @@ private fun LiveAgentWorkingBubble(
                     .fillMaxWidth()
                     .padding(top = 4.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (logs.isEmpty()) {
-                        Text(
-                            text = agent.activityState.lastAction.ifBlank { shortStatus },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = scheme.onSurfaceVariant,
-                        )
-                    } else {
-                        logs.takeLast(10).forEach { logLine ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (logs.isEmpty()) {
                             Text(
-                                text = "• $logLine",
+                                text = agent.activityState.lastAction.ifBlank { shortStatus },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = scheme.onSurfaceVariant,
                             )
+                        } else {
+                            logs.takeLast(10).forEach { logLine ->
+                                Text(
+                                    text = "• $logLine",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                            }
                         }
+                    }
+                    HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.35f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 38.dp)
+                            .clickable(role = Role.Button) { expanded = false }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "ย่อ",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "ย่อรายละเอียด",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -1920,40 +2045,61 @@ fun GroupChatBubble(
             modifier = contentModifier,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // AndroidHarness-style collapsible thinking/activity disclosure (collapsed by default)
-            if (!isUser && (message.workDetails.isNotEmpty() || !message.workStatus.isNullOrBlank())) {
+            // Reliable collapsible thinking/activity disclosure (44dp+ touch target, bounded scrollable drawer, top & bottom collapse)
+            if (!isUser && (safeWorkDetails.isNotEmpty() || !message.workStatus.isNullOrBlank())) {
+                val hasExpandableDetails = safeWorkDetails.isNotEmpty()
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (detailsExpanded && hasExpandableDetails) scheme.surfaceContainerLow else scheme.surfaceContainerLowest,
+                        border = BorderStroke(
+                            width = 0.8.dp,
+                            color = scheme.outlineVariant.copy(alpha = if (detailsExpanded && hasExpandableDetails) 0.55f else 0.35f),
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { detailsExpanded = !detailsExpanded }
-                            .padding(vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (hasExpandableDetails) {
+                                    Modifier.clickable(role = Role.Button) { detailsExpanded = !detailsExpanded }
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) {
-                        HarnessActivityGlyph(icon = Icons.Default.AutoAwesome, tint = scheme.onSurfaceVariant, live = false, size = 14.dp)
-                        Text(
-                            text = message.workStatus?.takeIf { it.isNotBlank() }
-                                ?: stringResource(R.string.chat_work_details_expand, message.workDetails.size),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        Icon(
-                            imageVector = if (detailsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = scheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            HarnessActivityGlyph(icon = Icons.Default.AutoAwesome, tint = scheme.onSurfaceVariant, live = false, size = 15.dp)
+                            Text(
+                                text = message.workStatus?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.chat_work_details_expand, message.workDetails.size),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (hasExpandableDetails) {
+                                Icon(
+                                    imageVector = if (detailsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                    contentDescription = if (detailsExpanded) "ย่อรายละเอียด" else "ดูรายละเอียด",
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
                     }
 
                     AnimatedVisibility(
-                        visible = detailsExpanded && safeWorkDetails.isNotEmpty(),
-                        enter = fadeIn(tween(120)) + expandVertically(),
-                        exit = fadeOut(tween(100)) + shrinkVertically(),
+                        visible = detailsExpanded && hasExpandableDetails,
+                        enter = fadeIn(tween(100)) + expandVertically(tween(120)),
+                        exit = fadeOut(tween(80)) + shrinkVertically(tween(100)),
                     ) {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -1963,19 +2109,23 @@ fun GroupChatBubble(
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                if (omittedWorkDetailsCount > 0) {
-                                    Text(
-                                        text = "… $omittedWorkDetailsCount older entries omitted",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = scheme.onSurfaceVariant.copy(alpha = 0.75f),
-                                    )
-                                }
-                                safeWorkDetails.forEach { step ->
-                                    SelectionContainer {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 260.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (omittedWorkDetailsCount > 0) {
+                                        Text(
+                                            text = "… $omittedWorkDetailsCount older entries omitted",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                        )
+                                    }
+                                    safeWorkDetails.forEach { step ->
                                         Text(
                                             text = "• $step",
                                             style = MaterialTheme.typography.bodySmall,
@@ -1983,6 +2133,29 @@ fun GroupChatBubble(
                                             color = scheme.onSurfaceVariant,
                                         )
                                     }
+                                }
+                                HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.35f))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 40.dp)
+                                        .clickable(role = Role.Button) { detailsExpanded = false }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowUp,
+                                        contentDescription = "ย่อรายละเอียด",
+                                        tint = scheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "ย่อรายละเอียด",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                         }
@@ -2030,6 +2203,41 @@ fun GroupChatBubble(
                 }
             }
 
+            // Top collapse control when a long message is expanded so user never has to scroll past hundreds of lines to collapse it
+            if (isLongMessage && messageExpanded) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = scheme.surfaceContainer,
+                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) { messageExpanded = false },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = "ย่อข้อความ",
+                            tint = if (isUser) scheme.onSurfaceVariant else agentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "ย่อข้อความ",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isUser) scheme.onSurfaceVariant else agentColor,
+                        )
+                    }
+                }
+            }
+
             androidx.compose.foundation.text.ClickableText(
                 text = formattedText,
                 style = MaterialTheme.typography.bodyMedium.copy(
@@ -2045,25 +2253,32 @@ fun GroupChatBubble(
                 },
             )
 
-            // Auto-collapse expand/collapse chip for long messages
+            // Auto-collapse expand/collapse bar for long messages (reliable 40dp+ touch target)
             if (isLongMessage) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = scheme.surfaceContainer,
                     border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
-                    modifier = Modifier.clickable { messageExpanded = !messageExpanded },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) { messageExpanded = !messageExpanded },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.Center,
                     ) {
                         Icon(
                             imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                            contentDescription = null,
+                            contentDescription = if (messageExpanded) "ย่อข้อความ" else "ดูเพิ่มเติม",
                             tint = if (isUser) scheme.onSurfaceVariant else agentColor,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(18.dp),
                         )
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = if (messageExpanded) {
                                 "ย่อข้อความ"
