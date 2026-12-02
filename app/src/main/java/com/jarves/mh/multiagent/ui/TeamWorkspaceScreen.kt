@@ -803,12 +803,23 @@ private fun TeamFilesTab(
                     forceOverwriteOnConflict = forceOverwrite,
                 )
             }
-            editorState = saved
+            val latest = editorState
+            if (selectedFile?.canonicalPath != snapshot.file.canonicalPath || latest == null) {
+                return@launch
+            }
+            val merged = when {
+                latest.editorContent != snapshot.editorContent && saved.status == EditorSyncStatus.SYNCED ->
+                    LiveFileEditorSyncEngine.onUserEdit(saved, latest.editorContent)
+                latest.editorContent != snapshot.editorContent ->
+                    saved.copy(editorContent = latest.editorContent)
+                else -> saved
+            }
+            editorState = merged
             if (saved.status == EditorSyncStatus.SYNCED) {
                 lastSyncTimestampMs = System.currentTimeMillis()
                 watcher.requestImmediateResync()
                 refreshTick++
-                if (closeOnSuccess) {
+                if (closeOnSuccess && !merged.isDirty) {
                     selectedFile = null
                     editorState = null
                     showUnsavedExitDialog = false
@@ -1004,8 +1015,11 @@ private fun TeamFilesTab(
             editorState = null
             return@LaunchedEffect
         }
-        editorState = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             runCatching { LiveFileEditorSyncEngine.loadFile(workspaceDir, file) }.getOrNull()
+        }
+        if (selectedFile?.canonicalPath == file.canonicalPath) {
+            editorState = loaded
         }
     }
 
@@ -1018,8 +1032,17 @@ private fun TeamFilesTab(
         val reconciled = withContext(Dispatchers.IO) {
             LiveFileEditorSyncEngine.reconcileWithDisk(current, autoReloadWhenClean = true)
         }
-        if (reconciled != editorState) {
-            editorState = reconciled
+        val latest = editorState
+        if (selectedFile?.canonicalPath != openTarget.canonicalPath || latest == null) {
+            return@LaunchedEffect
+        }
+        val merged = LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+            latestState = latest,
+            snapshotBeforeIo = current,
+            reconciled = reconciled,
+        )
+        if (merged != null && merged != latest) {
+            editorState = merged
         }
     }
 
@@ -1148,9 +1171,13 @@ private fun TeamFilesTab(
                     EditorSyncBanner(
                         state = activeEditor,
                         onReloadLatest = {
+                            val snapshot = activeEditor
                             coroutineScope.launch {
-                                editorState = withContext(Dispatchers.IO) {
-                                    LiveFileEditorSyncEngine.reloadLatestFromDisk(workspaceDir, activeEditor)
+                                val reloaded = withContext(Dispatchers.IO) {
+                                    LiveFileEditorSyncEngine.reloadLatestFromDisk(workspaceDir, snapshot)
+                                }
+                                if (selectedFile?.canonicalPath == snapshot.file.canonicalPath) {
+                                    editorState = reloaded
                                 }
                             }
                         },

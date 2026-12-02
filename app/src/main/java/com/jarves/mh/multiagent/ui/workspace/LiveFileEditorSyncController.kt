@@ -228,6 +228,70 @@ object LiveFileEditorSyncEngine {
         }
     }
 
+    /**
+     * Safely merges the result of an asynchronous [reconcileWithDisk] call (computed on IO from
+     * [snapshotBeforeIo]) back onto the current UI-thread [latestState].
+     *
+     * Guarantees that user keystrokes, saves, file switches, or file closures occurring while IO
+     * was in flight are never overwritten by a stale reconcile result.
+     */
+    fun mergeAsyncReconcileResult(
+        latestState: LiveEditorState?,
+        snapshotBeforeIo: LiveEditorState,
+        reconciled: LiveEditorState,
+    ): LiveEditorState? {
+        if (latestState == null) return null
+        if (latestState.file.canonicalPath != snapshotBeforeIo.file.canonicalPath) return latestState
+        if (latestState.status == EditorSyncStatus.SAVING) return latestState
+        if (latestState == snapshotBeforeIo) return reconciled
+
+        // If an explicit save or reload updated the loaded baseline while reconcile was in flight,
+        // this reconcile result was computed against an obsolete baseline and must be discarded.
+        if (latestState.loadedVersion != snapshotBeforeIo.loadedVersion) return latestState
+
+        if (reconciled.status == EditorSyncStatus.DELETED_EXTERNALLY) {
+            return latestState.copy(
+                latestDiskVersion = reconciled.latestDiskVersion,
+                externalDiskContent = null,
+                status = EditorSyncStatus.DELETED_EXTERNALLY,
+                lastExternalUpdateAtMs = reconciled.lastExternalUpdateAtMs,
+            )
+        }
+
+        val diskChanged = reconciled.latestDiskVersion.exists && (
+            reconciled.latestDiskVersion.contentSha256 != latestState.loadedVersion.contentSha256 ||
+                reconciled.latestDiskVersion.sizeBytes != latestState.loadedVersion.sizeBytes
+            )
+        if (!diskChanged) {
+            return latestState.copy(latestDiskVersion = reconciled.latestDiskVersion)
+        }
+
+        if (latestState.isBinary || latestState.isImage || latestState.isApk) {
+            return reconciled
+        }
+
+        val diskText = reconciled.externalDiskContent
+            ?: if (reconciled.status == EditorSyncStatus.AUTO_RELOADED) reconciled.loadedDiskContent else null
+
+        return if (latestState.isDirty) {
+            latestState.copy(
+                latestDiskVersion = reconciled.latestDiskVersion,
+                externalDiskContent = diskText,
+                status = EditorSyncStatus.CONFLICT,
+                lastExternalUpdateAtMs = reconciled.lastExternalUpdateAtMs,
+            )
+        } else if (reconciled.status == EditorSyncStatus.AUTO_RELOADED) {
+            reconciled
+        } else {
+            latestState.copy(
+                latestDiskVersion = reconciled.latestDiskVersion,
+                externalDiskContent = diskText,
+                status = EditorSyncStatus.OUTDATED_EXTERNAL_UPDATE,
+                lastExternalUpdateAtMs = reconciled.lastExternalUpdateAtMs,
+            )
+        }
+    }
+
     fun reloadLatestFromDisk(workspaceDir: File, state: LiveEditorState): LiveEditorState {
         val reloaded = loadFile(workspaceDir, state.file)
         return if (reloaded.loadedVersion.exists) {

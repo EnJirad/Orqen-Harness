@@ -306,4 +306,44 @@ class LocalWorkspaceFileWatcherTest {
         }
         Unit
     }
+
+    @Test
+    fun `polling fallback captures baseline signature before publishing POLLING_FALLBACK mode`(): Unit = runBlocking {
+        val workspace = tempFolder.newFolder("ws-poll-baseline-race")
+        val srcDir = File(workspace, "src").apply { mkdirs() }
+        repeat(300) { idx ->
+            File(srcDir, "Seed_${idx.toString().padStart(3, '0')}.kt").writeText("val seed$idx = $idx")
+        }
+
+        // Repeat multiple times to ensure immediate post-mode-transition writes never race baseline computation.
+        repeat(5) { iteration ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val watcher = LocalWorkspaceFileWatcher(
+                workspaceDir = workspace,
+                fallbackPollIntervalMs = 80L,
+                forcePollingFallback = true,
+            )
+            val events = Channel<WorkspaceWatchEvent>(Channel.UNLIMITED)
+            val collector = scope.launch { watcher.events.collect { events.send(it) } }
+            try {
+                watcher.start(scope)
+                withTimeout(5_000L) {
+                    watcher.mode.first { it == WatcherTransportMode.POLLING_FALLBACK }
+                }
+
+                // Write immediately on the very next instruction after POLLING_FALLBACK is observed
+                File(srcDir, "RaceCheck_$iteration.kt").writeText("val iter = $iteration // ${System.nanoTime()}")
+                val ev = awaitEventMatching(events, timeoutMs = 4_000L) {
+                    it.transportMode == WatcherTransportMode.POLLING_FALLBACK &&
+                        WatchChangeKind.POLL_SYNC in it.kinds
+                }
+                assertEquals(WatcherTransportMode.POLLING_FALLBACK, ev.transportMode)
+            } finally {
+                collector.cancel()
+                watcher.close()
+                scope.cancel()
+            }
+        }
+        Unit
+    }
 }

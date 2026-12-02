@@ -148,6 +148,75 @@ class WorkspaceFileTreeAndEditorSyncTest {
     }
 
     @Test
+    fun `async reconcile merge never overwrites active user keystrokes or stale file switches`() {
+        val workspace = tempFolder.newFolder("ws-async-reconcile-race")
+        val fileA = File(workspace, "Active.kt").apply { writeText("val v = 1\n") }
+        val fileB = File(workspace, "Other.kt").apply { writeText("val other = true\n") }
+
+        // 1. User starts typing while IO reconcile is in flight and disk has NOT changed
+        val snapshotClean = LiveFileEditorSyncEngine.loadFile(workspace, fileA)
+        val reconciledUnchanged = LiveFileEditorSyncEngine.reconcileWithDisk(snapshotClean, autoReloadWhenClean = true)
+        val userTyped = LiveFileEditorSyncEngine.onUserEdit(snapshotClean, "val v = 1\nval keystroke = true\n")
+
+        val mergedUnchanged = LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+            latestState = userTyped,
+            snapshotBeforeIo = snapshotClean,
+            reconciled = reconciledUnchanged,
+        )
+        assertNotNull(mergedUnchanged)
+        assertEquals("val v = 1\nval keystroke = true\n", mergedUnchanged!!.editorContent)
+        assertEquals(EditorSyncStatus.MODIFIED_LOCALLY, mergedUnchanged.status)
+        assertTrue(mergedUnchanged.isDirty)
+
+        // 2. Disk changes externally AND user starts typing while IO reconcile was computing AUTO_RELOADED
+        fileA.writeText("val v = 2\nval externalAgent = true\n")
+        val reconciledAutoReload = LiveFileEditorSyncEngine.reconcileWithDisk(snapshotClean, autoReloadWhenClean = true)
+        assertEquals(EditorSyncStatus.AUTO_RELOADED, reconciledAutoReload.status)
+
+        val mergedConflict = LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+            latestState = userTyped,
+            snapshotBeforeIo = snapshotClean,
+            reconciled = reconciledAutoReload,
+        )
+        assertNotNull(mergedConflict)
+        assertEquals("val v = 1\nval keystroke = true\n", mergedConflict!!.editorContent)
+        assertEquals("val v = 2\nval externalAgent = true\n", mergedConflict.externalDiskContent)
+        assertEquals(EditorSyncStatus.CONFLICT, mergedConflict.status)
+        assertTrue(mergedConflict.isDirty)
+
+        // 3. File deleted on disk while user was typing -> preserve keystrokes and flag DELETED_EXTERNALLY
+        assertTrue(fileA.delete())
+        val reconciledDeleted = LiveFileEditorSyncEngine.reconcileWithDisk(snapshotClean, autoReloadWhenClean = true)
+        val mergedDeleted = LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+            latestState = userTyped,
+            snapshotBeforeIo = snapshotClean,
+            reconciled = reconciledDeleted,
+        )
+        assertNotNull(mergedDeleted)
+        assertEquals("val v = 1\nval keystroke = true\n", mergedDeleted!!.editorContent)
+        assertEquals(EditorSyncStatus.DELETED_EXTERNALLY, mergedDeleted.status)
+
+        // 4. User closed file or switched to fileB while reconcile was in flight -> do not clobber
+        assertEquals(
+            null,
+            LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+                latestState = null,
+                snapshotBeforeIo = snapshotClean,
+                reconciled = reconciledAutoReload,
+            ),
+        )
+        val openFileB = LiveFileEditorSyncEngine.loadFile(workspace, fileB)
+        assertEquals(
+            openFileB,
+            LiveFileEditorSyncEngine.mergeAsyncReconcileResult(
+                latestState = openFileB,
+                snapshotBeforeIo = snapshotClean,
+                reconciled = reconciledAutoReload,
+            ),
+        )
+    }
+
+    @Test
     fun `ui helper labels never contain emojis`() {
         val labels = WatcherTransportMode.entries.map { formatWatcherModeLabel(it) } +
             LocalGitChangeType.entries.map { formatGitChangeLabel(it) }

@@ -138,12 +138,14 @@ class LocalWorkspaceFileWatcher(
                 if (forcePollingFallback) {
                     runPollingFallbackLoop()
                 } else {
-                    val initialized = runCatching { initWatchService() }.getOrElse { false }
-                    if (initialized) {
-                        runWatchServiceLoop()
+                    val initialSignature = runCatching { initWatchService() }.getOrNull()
+                    if (initialSignature != null) {
+                        runWatchServiceLoop(initialSignature)
                     } else {
                         closeWatchServiceOnly()
-                        runPollingFallbackLoop()
+                        if (!closed.get() && isActive) {
+                            runPollingFallbackLoop()
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -168,13 +170,19 @@ class LocalWorkspaceFileWatcher(
         immediateResyncRequested.set(true)
     }
 
-    private fun initWatchService(): Boolean {
+    private fun initWatchService(): Long? {
         val service = FileSystems.getDefault().newWatchService()
         watchService = service
         val ok = registerTree(rootPath, service, collectDescendants = null)
-        if (!ok) return false
+        if (!ok || closed.get()) return null
+        val initialSignature = WorkspaceFileTreeLoader.computeFullWorkspaceSignature(
+            workspaceDir = rootDir,
+            ignoredDirs = ignoredDirs,
+            ignoredFiles = ignoredFiles,
+        )
+        if (closed.get()) return null
         _mode.value = WatcherTransportMode.WATCH_SERVICE_ACTIVE
-        return true
+        return initialSignature
     }
 
     private fun registerTree(
@@ -260,16 +268,12 @@ class LocalWorkspaceFileWatcher(
         }
     }
 
-    private suspend fun kotlinx.coroutines.CoroutineScope.runWatchServiceLoop() {
+    private suspend fun kotlinx.coroutines.CoroutineScope.runWatchServiceLoop(initialSignature: Long) {
         val pendingPaths = LinkedHashSet<String>()
         val pendingKinds = LinkedHashSet<WatchChangeKind>()
         var firstPendingAtMs = 0L
         var lastEventAtMs = 0L
-        var lastSignature = WorkspaceFileTreeLoader.computeFullWorkspaceSignature(
-            workspaceDir = rootDir,
-            ignoredDirs = ignoredDirs,
-            ignoredFiles = ignoredFiles,
-        )
+        var lastSignature = initialSignature
         var lastReconcileAtMs = System.currentTimeMillis()
 
         while (isActive && !closed.get()) {
@@ -387,12 +391,13 @@ class LocalWorkspaceFileWatcher(
     }
 
     private suspend fun kotlinx.coroutines.CoroutineScope.runPollingFallbackLoop() {
-        _mode.value = WatcherTransportMode.POLLING_FALLBACK
         var lastSignature = WorkspaceFileTreeLoader.computeFullWorkspaceSignature(
             workspaceDir = rootDir,
             ignoredDirs = ignoredDirs,
             ignoredFiles = ignoredFiles,
         )
+        if (!isActive || closed.get()) return
+        _mode.value = WatcherTransportMode.POLLING_FALLBACK
         while (isActive && !closed.get()) {
             val sliceMs = 150L
             var waited = 0L
