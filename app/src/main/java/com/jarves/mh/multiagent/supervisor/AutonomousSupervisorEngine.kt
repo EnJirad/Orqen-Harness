@@ -136,6 +136,7 @@ class AutonomousSupervisorEngine(
     val watchdog = TaskWatchdog(healthMonitor, timeoutPolicy)
     val assignmentLedger = AssignmentResultLedger()
     val memoryManager = com.jarves.mh.multiagent.session.HierarchicalMemoryManager(taskStore)
+    val intelligenceCoordinator = com.jarves.mh.multiagent.intelligence.DeveloperIntelligenceCoordinator(taskStore)
     val recoveryEngine = AutonomousRecoveryEngine(
         taskStore = taskStore,
         healthMonitor = healthMonitor,
@@ -888,6 +889,7 @@ class AutonomousSupervisorEngine(
                                         communicationManager = communicationManager,
                                         reviewFeedback = collabStore.listReviewsForTask(taskId),
                                         memoryManager = memoryManager,
+                                        intelligenceCoordinator = intelligenceCoordinator,
                                     )
                                     val pAdapter = RuntimeStepExecutionAdapter(
                                         runtime = runtime,
@@ -1637,6 +1639,7 @@ class AutonomousSupervisorEngine(
                     communicationManager = communicationManager,
                     reviewFeedback = collabStore.listReviewsForTask(taskId),
                     memoryManager = memoryManager,
+                    intelligenceCoordinator = intelligenceCoordinator,
                 )
 
                 val adapter = RuntimeStepExecutionAdapter(
