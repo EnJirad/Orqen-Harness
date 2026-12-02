@@ -1,13 +1,15 @@
-# 06 — Git Local-First Workflow
+# 06 — Git Local-First UI Workflow
 
-## Implementation
-- `app/src/main/java/com/jarves/mh/multiagent/git/LocalFirstGitEngine.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/git/GitHubSyncCoordinator.kt`
+- **Implementation:**
+  - `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/LocalGitStatusReader.kt`
+  - `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/WorkspaceSyncUiComponents.kt` (`WorkspaceSyncStatusBar`, `LocalGitStatusDialog`)
+  - `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt`
 
-## Guarantees
-- Local workspace status (`inspectLocalState`) reports `ADDED`, `MODIFIED`, `DELETED`, `RENAMED`, `UNTRACKED`, `CONFLICTED`, `uncommittedCount`, `aheadCount`, `behindCount`, `remoteDiverged`, and `hasMergeConflicts`.
-- `getLocalDiff(relativePath?)` exposes staged + unstaged unified diffs for Reviewer and User inspection.
-- `createLocalCheckpointCommit()` stages and commits locally WITHOUT pushing to GitHub.
-- `pushLocalCommits(policy: GitPushAuthorizationPolicy)` enforces explicit user approval OR verified Auto Push (`autoPushEnabled && testsPassed && reviewApproved`), returning structured visible/recoverable `GitOperationResult`.
-- `safePullFromRemote()` blocks with `GitPullOutcome.BLOCKED_LOCAL_CHANGES` whenever local uncommitted modifications exist, and uses `--ff-only` when clean to prevent silent overwrites.
-- Existing GitHub authentication and `IGitHubSyncCoordinator` interface remain intact.
+## Local-First Guarantees in UI
+- **Strictly Read-Only Inspection:** `LocalGitStatusReader.inspect` and `LocalGitStatusReader.readDiff` never run `commit`, `push`, `pull`, `checkout`, or `reset`.
+- **Separation of Local vs Remote State:**
+  - `LocalGitStatusDialog` displays **Remote Synchronization** (remote connection, commits ahead/behind, merge conflict warning, Auto Push policy status) separately from **Uncommitted Local Changes** (`ADDED`, `MODIFIED`, `DELETED`, `RENAMED`, `UNTRACKED`, `CONFLICTED`).
+- **Diff Inspection & Explicit Approval:**
+  - Tapping any changed file or "View All Diff" inspects the real local `git diff` via `LocalGitStatusReader.readDiff` on `Dispatchers.IO`.
+  - **Approve Commit & Push** delegates to the existing `onPushToGit` workflow and is disabled when merge conflicts exist or a push is already running.
+  - Note: Core `GitCoordinator`, `GitHubSyncCoordinator`, and `MainViewModel.pushTeamProjectToGit` belong to Part 1/Part 3 (disjoint from Part 2).

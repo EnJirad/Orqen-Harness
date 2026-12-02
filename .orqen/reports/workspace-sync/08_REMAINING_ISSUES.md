@@ -1,12 +1,9 @@
-# 08 — Remaining Issues & Next-Part Handoff
+# 08 — Remaining Issues & Scope Boundaries
 
-## Scope Boundary (Part 1 Core Logic Complete; Part 2 UI Wiring Next)
-1. **UI Integration (`TeamWorkspaceScreen.kt` & `MainViewModel.kt`) — Deferred to Part 2 (UI Components & Screens)**
-   - Wire `LocalWorkspaceWatcher`, `WorkspaceFileTreeEngine`, `LiveEditorSyncEngine`, and `LocalFirstGitEngine` into `TeamWorkspaceScreen.kt` so:
-     - File monitoring continues when `selectedFile != null`.
-     - Open editor displays conflict/outdated banners with "Reload Latest Version" and "Overwrite" actions.
-     - Files tab uses paginated `WorkspaceFileTreeEngine` instead of the 400-entry loop and includes a Manual Refresh action.
-     - Dashboard displays canonical workspace path and `MainViewModel.kt:550` uses per-project canonical workspace for `GitCoordinator`.
-2. **Android Device Verification (`DEVICE-VERIFICATION-REQUIRED`)**
-   - Verify `LocalWorkspaceWatcher` inotify behavior across Android OEM process recovery / Doze mode on physical device.
-   - Verify PRoot host-to-guest bind mount live visibility with real `libproot.so` binary on ARM64 device.
+## Disjoint Core-Engine & Integration Items (Outside Part 2 Scope)
+- **Part 1 / Part 3 Scope:** Core engine files (`WorkspaceToolExecutor.kt`, `TeamAgentRunner.kt`, `GitCoordinator.kt`, `GitHubSyncCoordinator.kt`, `HttpRemoteExecutionTransport.kt`, `MainViewModel.kt`, `RuntimeInstaller.kt`) are intentionally unmodified by Part 2 (`asgn-b9d38e62-d`) to remain strictly disjoint.
+  - Specifically, end-to-end PRoot command execution, agent `WorkspaceToolExecutor` turn tests, remote-artifact download into local `workspaceDir`, and non-destructive pull/push policy in `GitHubSyncCoordinator` / `MainViewModel` must be verified in Part 1 / Part 3.
+
+## Android Runtime Behavior (`DEVICE-VERIFICATION-REQUIRED`)
+- `DEVICE-VERIFICATION-REQUIRED`: `java.nio.file.WatchService` (`inotify`) behavior inside Android app sandbox (`filesDir/team_workspaces/<projectId>`) when PRoot processes modify files concurrently on physical hardware (Android kernel inotify limits and background/doze lifecycle transitions `ON_PAUSE` -> `ON_RESUME`).
+- `DEVICE-VERIFICATION-REQUIRED`: Compose UI interactive verification on device (WebView preview hot-reload rendering, APK install chip flow, and `LocalGitStatusDialog` diff scrolling on screen).

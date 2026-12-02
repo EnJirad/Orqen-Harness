@@ -1,35 +1,43 @@
-# 01 — Execution Path Audit
+# 01 — Execution Path Audit (Part 2 UI & Local Workspace Sync)
 
-## Canonical Local Workspace Architecture
+- **Assignment:** `asgn-b9d38e62-d` (`part-2` / `step-part-2-impl-8b0928`)
+- **Scope:** UI Components & Screens (`TeamWorkspaceScreen.kt`, `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/*`)
 
+## Canonical Local-First Execution Path Diagram
+
+```text
+Host Canonical Workspace:
+  <context.filesDir>/team_workspaces/<project.id>   (canonicalFile)
+        │
+        ├──► TeamWorkspaceScreen.kt (UI)
+        │      ├── TeamFilesTab
+        │      │     ├── LocalWorkspaceFileWatcher (java.nio.file.WatchService + Polling Fallback)
+        │      │     ├── WorkspaceFileTreeLoader (lazy expansion + pagination, no 400 cap)
+        │      │     ├── LiveFileEditorSyncEngine (SHA-256 + mtime + atomic save + conflict guard)
+        │      │     └── LocalGitStatusReader (read-only `git status --porcelain=v1 -b` & `git diff`)
+        │      └── TeamDualPreviewTab
+        │            ├── LocalWorkspaceFileWatcher + WorkspaceFileTreeLoader.computeFullWorkspaceSignature
+        │            └── LocalWorkspaceWebServer (serves index.html parent dir)
+        │
+        ├──► MainViewModel.kt / TeamAgentRunner.kt / WorkspaceToolExecutor.kt (Core Engine — disjoint)
+        │      ├── read_file / write_file / edit_file / delete_file / list_dir / search_files
+        │      ├── WorkspacePathValidator.isPathInsideRoot(...)
+        │      └── ProotWorkspaceCommandRunner -> RuntimeInstaller.process(...)
+        │            binds: -b <host>/team_workspaces/<project.id>:/workspace/<project.slug>
+        │
+        ├──► Team Terminal (MainViewModel.runTeamTerminalCommand)
+        │      binds: -b <host>/team_workspaces/<project.id>:/workspace/<project.slug>
+        │
+        └──► Git / GitHub Sync (user-approved or Auto-Push policy only)
+               └── MainViewModel.pushTeamProjectToGit / GitHubSyncCoordinator(workspaceDir)
 ```
-User / UI / Agents / Terminal / Git
-        │
-        ▼
-CanonicalWorkspaceResolver.resolveForProject(filesDir, project.id, project.slug)
-        │
-        ├── Host Canonical Dir: <appFilesDir>/team_workspaces/<project.id>
-        │       ├── WorkspaceToolExecutor (read/write/edit/delete/rename via WorkspaceAtomicIo)
-        │       ├── LocalWorkspaceWatcher (recursive WatchService + bounded poll fallback)
-        │       ├── WorkspaceFileTreeEngine (unbounded snapshot + paginated tree)
-        │       ├── LiveEditorSyncEngine (FileVersionStamp + conflict protection)
-        │       ├── LocalFirstGitEngine / GitHubSyncCoordinator (local status/diff/commit, gated push)
-        │       └── TeamWorkspaceScreen Files Tab & Preview (UI wiring in Part 2)
-        │
-        └── PRoot Guest Mount: -b <hostDir>:/workspace/<safeSlug>
-                ├── RuntimeInstaller.process()
-                ├── ProotWorkspaceCommandRunner (Bash/CLI commands)
-                └── Team Terminal
-```
 
-## Inspected Paths & Findings
-
-| Component | File | Observed Path / Behavior | Status |
-|---|---|---|---|
-| Files Tab & Preview | `TeamWorkspaceScreen.kt:222` | `File(context.filesDir, "team_workspaces/${project.id}")` | Canonical host path, but UI passes `workspacePath = "/team_workspaces/${project.slug}"` at line 560 |
-| Agent Runner | `TeamAgentRunner.kt:110-139` | Self-heal fallback previously used `team_workspaces/$safeSlug` instead of `project.id` | **FIXED** via `CanonicalWorkspaceResolver.resolveSafeHostWorkspace` |
-| Workspace Tools | `WorkspaceToolExecutor.kt` | Operated on passed `workspaceDir` using non-atomic `writeText`; lacked `rename_file` | **FIXED** to use `WorkspaceAtomicIo` + added `rename_file`/`move_file` |
-| PRoot Mount | `RuntimeInstaller.kt:2023-2080` | Binds `effectiveHostWorkspace:/workspace/<slug>` | Canonical when caller passes `CanonicalWorkspace.hostDir` |
-| Git Coordinator | `MainViewModel.kt:550` | Instantiates `GitCoordinator(File(filesDir, "workspaces"))` (non-team root) | Flagged for Part 2 UI/ViewModel wiring |
-| GitHub Sync | `GitHubSyncCoordinator.kt` | Previously combined `add`, `commit`, and `push` in `pushCheckpoint` with no local-only staging/diff or pull guard | **FIXED** via `LocalFirstGitEngine` |
-| Remote Execution | `ExecutionHost.kt` | Control-plane abstraction had no local artifact application helper | **FIXED** via `CanonicalWorkspaceResolver.applyRemoteArtifacts` |
+## Path Consistency Findings (Audited from Source)
+1. **UI vs Agents vs Terminal Host Directory:**
+   - `TeamWorkspaceScreen.kt` uses `File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() }.canonicalFile`.
+   - `MainViewModel.kt` (`teamWorkspaceRoot`, `runTeamTerminalCommand`, `pushTeamProjectToGit`) uses `File(filesDir, "team_workspaces/${project.id}")`.
+   - `RuntimeInstaller.process(...)` bind-mounts the host `team_workspaces/${project.id}` directory into PRoot guest path `/workspace/${project.slug}`.
+2. **Project ID vs Slug Display Mismatch (Fixed in UI):**
+   - `TeamWorkspaceScreen.kt` previously passed `workspacePath = "/team_workspaces/${project.slug}"` to `TeamDashboardScreen`, which did not match the actual host directory `team_workspaces/${project.id}`. Updated to display `"/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})"`.
+3. **No GitHub Primary Filesystem Bypass in UI:**
+   - File browser, editor, and preview operate exclusively on the local canonical `workspaceDir`. `LocalGitStatusReader` is strictly read-only; remote push requires explicit user action (`Approve Commit & Push`) or previously enabled `autoPushGitEnabled` policy.

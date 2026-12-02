@@ -1,18 +1,18 @@
-# 02 — Root Cause Analysis
+# 02 — Root Cause Analysis (`TeamWorkspaceScreen.kt`)
 
-## Confirmed Root Causes
+Inspected `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt` prior to modification and confirmed 7 UI/synchronization root causes:
 
-1. **File Monitoring Halts While Editor Is Open (`TeamWorkspaceScreen.kt:833-834`)**
-   - `LaunchedEffect(workspaceDir, selectedFile)` immediately returns when `selectedFile != null`. Any external AI or terminal file changes are completely ignored while a file is open in the editor.
-2. **Hardcoded 400-File & Depth-7/8 Truncation (`TeamWorkspaceScreen.kt:870, 878, 2344, 2355`)**
-   - `computeWorkspaceFingerprint` stops at `maxDepth(7)` and `count >= 400`.
-   - `visibleNodes` stops collecting at `depth > 8` or `result.size >= 400`.
-   - Projects with >400 files or >7 directory levels silently fail to trigger refresh or display files.
-3. **No Real-Time Filesystem Observer**
-   - File refresh relied solely on a 3-second polling loop of the truncated fingerprint. Newly created nested directories and external modifications had no real-time event stream.
-4. **Unsafe Editor Synchronization (`TeamWorkspaceScreen.kt:815-831, 939-942`)**
-   - No `FileVersionStamp` tracking, no external modification detection while open, no unsaved-change conflict guard, and non-atomic `currentFile.writeText(fileContent)`.
-5. **Project ID vs Slug Fallback Split-Brain (`TeamAgentRunner.kt:123, 131`)**
-   - When self-healing invalid/guest paths, `TeamAgentRunner` fell back to `team_workspaces/$safeSlug` while `TeamWorkspaceScreen` and `MainViewModel` used `team_workspaces/${project.id}`, risking duplicate workspaces.
-6. **Coupled Local Commit & Remote Push (`GitHubSyncCoordinator.kt:50-66`)**
-   - `pushCheckpoint` executed `git add`, `git commit`, and `git push` unconditionally in one call without policy gating, structured error reporting, detailed Added/Modified/Deleted/Renamed status, or safe pull protection against destroying local changes.
+1. **Monitoring stopped when a file was open (`selectedFile != null`):**
+   - `LaunchedEffect(workspaceDir, selectedFile)` exited immediately with `if (selectedFile != null) return@LaunchedEffect`. Any AI agent or terminal edit made while viewing or editing a file was invisible until closing and reopening the file.
+2. **Open editor did not detect external modifications or protect unsaved edits:**
+   - `selectedFile` loaded raw text once into a plain `fileContent` string with no disk version metadata (`lastModifiedMs`, `sizeBytes`, SHA-256), no external change detection, no conflict guard, and saved via `currentFile.writeText(fileContent)` directly on the Main UI thread.
+3. **Workspace fingerprint capped at 400 files (`computeWorkspaceFingerprint`):**
+   - `computeWorkspaceFingerprint` broke out of traversal at `if (count >= 400) break` and skipped directory entries, so workspaces with >400 files missed change detection in both Files and Preview tabs.
+4. **File tree listing capped at 400 entries and depth 8:**
+   - `collectChildren` stopped at `if (depth > 8 || result.size >= 400) return`, hiding files in larger or deeply nested projects without pagination.
+5. **Relied solely on 3000ms polling:**
+   - No `WatchService` or recursive directory registration existed; newly created nested directories/files relied on slow, 400-capped polling.
+6. **Stale expanded directory state and main-thread `file.length()`:**
+   - Deleted directories remained in `expandedDirs`; `node.file.length()` was invoked directly during Compose item rendering.
+7. **Displayed workspace path mismatch & missing local Git status/diff visibility:**
+   - `TeamDashboardScreen` displayed `/team_workspaces/${project.slug}` instead of `/team_workspaces/${project.id}`, and Files tab lacked a read-only local-first Git status & diff view before Push.

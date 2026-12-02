@@ -1,13 +1,18 @@
-# 04 — Real-Time File Watcher
+# 04 — Real-Time Local File Watcher
 
-## Implementation
-- `app/src/main/java/com/jarves/mh/multiagent/workspace/LocalWorkspaceWatcher.kt`
+- **Implementation:** `app/src/main/java/com/jarves/mh/multiagent/ui/workspace/LocalWorkspaceFileWatcher.kt`
 
-## Capabilities
-- Native `java.nio.file.WatchService` (supported on Android API 28+ and JVM) with recursive directory registration.
-- Automatically registers newly created nested directories upon `ENTRY_CREATE` and snapshots their contents so rapid nested creations are never missed.
-- Excludes `.git`, `node_modules`, `build`, `.gradle`, `.orqen_chat.json`, and internal `.orqen.tmp.*` atomic write temp files.
-- Debounces bursts (`debounceMs = 120L`) and deduplicates paths before computing and emitting `WorkspaceWatchEvent` via `SharedFlow`.
-- Bounded polling fallback (`fallbackPollIntervalMs = 3_000L`) ensures resilience if OS notifications overflow or are unavailable.
-- Full lifecycle support: `start()`, `stop()`, `restart()`, `switchWorkspace()`, and `triggerManualRefresh()`.
-- **Note:** On-device Android OEM background/doze WatchService longevity is marked `DEVICE-VERIFICATION-REQUIRED`.
+## Architecture & Guarantees
+- **Mechanism:** `java.nio.file.WatchService` (supported natively on Android API 28+ and JVM), registering `ENTRY_CREATE`, `ENTRY_MODIFY`, `ENTRY_DELETE`, and `OVERFLOW`.
+- **Recursive Registration & Dynamic Subdirectories:**
+  - Walks the canonical workspace tree up to depth 32 on startup via `Files.walkFileTree` (with `WorkspacePathValidator.isPathInsideRoot` symlink/boundary check).
+  - Automatically registers newly created directories (`ENTRY_CREATE`) and collects any descendants created during fast `mkdir -p && touch` bursts.
+  - Unregisters watch keys recursively on `ENTRY_DELETE`.
+- **Ignored Directories & Temp Files:**
+  - Never watches `.git`, `node_modules`, `build`, `.gradle`, `.cxx`, `intermediates`, `.idea`, `.orqen_chat.json`, or `.orqen-tmp-` atomic save staging files.
+- **Burst Debouncing & Deduplication:**
+  - Coalesces concurrent agent write bursts via `pendingPaths` / `pendingKinds` with `debounceMs = 120L` and `maxCoalesceMs = 400L`.
+- **Lifecycle & Process Recovery:**
+  - `TeamFilesTab` keeps the watcher active even while `selectedFile != null`, closes it deterministically in `DisposableEffect.onDispose`, recreates it cleanly when `workspaceDir.canonicalPath` changes (project switching), and calls `requestImmediateResync()` on `Lifecycle.Event.ON_RESUME`.
+- **Bounded Polling Fallback:**
+  - Falls back automatically to `WatcherTransportMode.POLLING_FALLBACK` (using `computeFullWorkspaceSignature`) if `WatchService` fails, is unavailable, or exceeds `MAX_WATCHED_DIRS = 2048`.

@@ -67,6 +67,19 @@ import com.jarves.mh.multiagent.model.*
 import com.jarves.mh.multiagent.supervisor.ContinuousExecutionConfig
 import com.jarves.mh.multiagent.tasks.ProjectPart
 import com.jarves.mh.multiagent.tasks.TeamTask
+import com.jarves.mh.multiagent.ui.workspace.EditorSyncBanner
+import com.jarves.mh.multiagent.ui.workspace.EditorSyncStatus
+import com.jarves.mh.multiagent.ui.workspace.LiveEditorState
+import com.jarves.mh.multiagent.ui.workspace.LiveFileEditorSyncEngine
+import com.jarves.mh.multiagent.ui.workspace.LocalGitStatusDialog
+import com.jarves.mh.multiagent.ui.workspace.LocalGitStatusReader
+import com.jarves.mh.multiagent.ui.workspace.LocalGitStatusSnapshot
+import com.jarves.mh.multiagent.ui.workspace.LocalWorkspaceFileWatcher
+import com.jarves.mh.multiagent.ui.workspace.UnsavedChangesDialog
+import com.jarves.mh.multiagent.ui.workspace.WorkspaceFileNode
+import com.jarves.mh.multiagent.ui.workspace.WorkspaceFileTreeLoader
+import com.jarves.mh.multiagent.ui.workspace.WorkspaceSyncStatusBar
+import com.jarves.mh.multiagent.ui.workspace.WatcherTransportMode
 import com.jarves.mh.network.GitHubRepository
 import com.jarves.mh.provider.core.EstimatedUsage
 import com.jarves.mh.provider.core.LocalUsage
@@ -84,6 +97,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class TeamWorkspaceTab(val icon: ImageVector) {
@@ -219,7 +233,7 @@ fun TeamWorkspaceScreen(
     var chatInitialScrollDone by rememberSaveable(project.id) { mutableStateOf(false) }
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
-    val workspaceDir = remember(project.id) { File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() } }
+    val workspaceDir = remember(project.id) { File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() }.canonicalFile }
 
     BackHandler {
         if (showLiveLogsOverlay) {
@@ -479,6 +493,10 @@ fun TeamWorkspaceScreen(
                     workspaceDir = workspaceDir,
                     initialFilePathToOpen = pendingFileToOpen,
                     onConsumedInitialFile = { pendingFileToOpen = null },
+                    hasGitRemote = hasGitRemote,
+                    gitPushRunning = gitPushRunning,
+                    autoPushGitEnabled = autoPushGitEnabled,
+                    onPushToGit = onPushToGit,
                     onInstallApk = onInstallApk,
                     onUploadFiles = onUploadTeamFiles,
                     onCreateFolder = onCreateTeamFolder,
@@ -557,7 +575,7 @@ fun TeamWorkspaceScreen(
                     )
                 } else TeamDashboardScreen(
                     teamName = project.name,
-                    workspacePath = "/team_workspaces/${project.slug}",
+                    workspacePath = "/team_workspaces/${project.id} (PRoot: /workspace/${project.slug})",
                     projects = projects,
                     soloProjects = soloProjects,
                     activeProject = project,
@@ -641,6 +659,10 @@ private fun TeamFilesTab(
     workspaceDir: File,
     initialFilePathToOpen: String? = null,
     onConsumedInitialFile: () -> Unit = {},
+    hasGitRemote: Boolean = false,
+    gitPushRunning: Boolean = false,
+    autoPushGitEnabled: Boolean = false,
+    onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
     onInstallApk: (String) -> Unit = {},
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
     onUploadFiles: (parentRelPath: String, uris: List<Uri>, onDone: () -> Unit) -> Unit = { _, _, _ -> },
@@ -652,7 +674,10 @@ private fun TeamFilesTab(
     onDownloadZip: (relPaths: List<String>, destUri: Uri) -> Unit = { _, _ -> },
     onBack: () -> Unit,
 ) {
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var refreshTick by remember { mutableIntStateOf(0) }
+    var lastSyncTimestampMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -660,10 +685,12 @@ private fun TeamFilesTab(
             nowMs = System.currentTimeMillis()
         }
     }
-    var selectedFile by remember { mutableStateOf<File?>(null) }
-    var fileContent by remember { mutableStateOf("") }
-    var savedBanner by remember { mutableStateOf(false) }
-    var expandedDirs by rememberSaveable(workspaceDir.absolutePath) { mutableStateOf(emptyList<String>()) }
+
+    var selectedFile by remember(workspaceDir.canonicalPath) { mutableStateOf<File?>(null) }
+    var editorState by remember(workspaceDir.canonicalPath) { mutableStateOf<LiveEditorState?>(null) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var expandedDirs by rememberSaveable(workspaceDir.canonicalPath) { mutableStateOf(emptyList<String>()) }
+    var visibleLimit by remember(workspaceDir.canonicalPath) { mutableIntStateOf(WorkspaceFileTreeLoader.DEFAULT_PAGE_SIZE) }
     var highlightedFilePath by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var selectionMode by remember { mutableStateOf(false) }
@@ -675,12 +702,66 @@ private fun TeamFilesTab(
     var pendingDeleteRelPath by remember { mutableStateOf<String?>(null) }
     var pendingDownloadSingleRelPath by remember { mutableStateOf<String?>(null) }
     var pendingZipPaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showGitStatusDialog by remember { mutableStateOf(false) }
+    var gitStatusSnapshot by remember(workspaceDir.canonicalPath) {
+        mutableStateOf(
+            LocalGitStatusSnapshot(
+                isGitRepository = false,
+                branch = "main",
+                upstreamBranch = null,
+                hasRemote = hasGitRemote,
+                commitsAhead = 0,
+                commitsBehind = 0,
+                changes = emptyList(),
+                hasMergeConflicts = false,
+                gitBinaryAvailable = true,
+            ),
+        )
+    }
+    var selectedDiffRelPath by remember { mutableStateOf<String?>(null) }
+    var selectedDiffText by remember { mutableStateOf("") }
+    var diffLoading by remember { mutableStateOf(false) }
+
     val filesListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
 
+    val watcher = remember(workspaceDir.canonicalPath) { LocalWorkspaceFileWatcher(workspaceDir) }
+    val watcherMode by watcher.mode.collectAsState()
+
+    DisposableEffect(watcher, lifecycleOwner) {
+        watcher.start(coroutineScope)
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                watcher.requestImmediateResync()
+                refreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            watcher.close()
+        }
+    }
+
+    LaunchedEffect(watcher) {
+        watcher.events.collect { event ->
+            lastSyncTimestampMs = event.timestampMs
+            refreshTick++
+        }
+    }
+
+    LaunchedEffect(workspaceDir.canonicalPath, refreshTick) {
+        gitStatusSnapshot = withContext(Dispatchers.IO) {
+            LocalGitStatusReader.inspect(workspaceDir)
+        }
+    }
+
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            onUploadFiles("", uris) { refreshTick++ }
+            onUploadFiles("", uris) {
+                watcher.requestImmediateResync()
+                refreshTick++
+            }
         }
     }
     val saveSingleFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
@@ -700,6 +781,99 @@ private fun TeamFilesTab(
         }
     }
 
+    fun closeSelectedFileSafely() {
+        val current = editorState
+        if (current != null && current.isDirty) {
+            showUnsavedExitDialog = true
+        } else {
+            selectedFile = null
+            editorState = null
+            showUnsavedExitDialog = false
+        }
+    }
+
+    fun saveEditorStateAsync(forceOverwrite: Boolean = false, closeOnSuccess: Boolean = false) {
+        val snapshot = editorState ?: return
+        editorState = snapshot.copy(status = EditorSyncStatus.SAVING, errorMessage = null)
+        coroutineScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                LiveFileEditorSyncEngine.saveAtomic(
+                    workspaceDir = workspaceDir,
+                    state = snapshot,
+                    forceOverwriteOnConflict = forceOverwrite,
+                )
+            }
+            editorState = saved
+            if (saved.status == EditorSyncStatus.SYNCED) {
+                lastSyncTimestampMs = System.currentTimeMillis()
+                watcher.requestImmediateResync()
+                refreshTick++
+                if (closeOnSuccess) {
+                    selectedFile = null
+                    editorState = null
+                    showUnsavedExitDialog = false
+                }
+            }
+        }
+    }
+
+    if (showUnsavedExitDialog) {
+        val activeState = editorState
+        if (activeState != null) {
+            UnsavedChangesDialog(
+                fileName = activeState.file.name,
+                hasConflict = activeState.status == EditorSyncStatus.CONFLICT,
+                onSaveAndClose = {
+                    saveEditorStateAsync(
+                        forceOverwrite = activeState.status == EditorSyncStatus.CONFLICT,
+                        closeOnSuccess = true,
+                    )
+                },
+                onDiscardAndClose = {
+                    selectedFile = null
+                    editorState = null
+                    showUnsavedExitDialog = false
+                },
+                onKeepEditing = { showUnsavedExitDialog = false },
+            )
+        }
+    }
+
+    if (showGitStatusDialog) {
+        LocalGitStatusDialog(
+            status = gitStatusSnapshot,
+            autoPushGitEnabled = autoPushGitEnabled,
+            hasGitRemote = hasGitRemote,
+            gitPushRunning = gitPushRunning,
+            diffLoading = diffLoading,
+            selectedDiffRelPath = selectedDiffRelPath,
+            selectedDiffText = selectedDiffText,
+            onRefreshGitStatus = {
+                coroutineScope.launch {
+                    gitStatusSnapshot = withContext(Dispatchers.IO) {
+                        LocalGitStatusReader.inspect(workspaceDir)
+                    }
+                }
+            },
+            onInspectDiff = { relPath ->
+                selectedDiffRelPath = relPath
+                diffLoading = true
+                coroutineScope.launch {
+                    val diff = withContext(Dispatchers.IO) {
+                        LocalGitStatusReader.readDiff(workspaceDir, relPath)
+                    }
+                    selectedDiffText = diff.ifBlank { "(No diff available for selection)" }
+                    diffLoading = false
+                }
+            },
+            onRequestCommitAndPush = {
+                showGitStatusDialog = false
+                onPushToGit(null, null)
+            },
+            onDismiss = { showGitStatusDialog = false },
+        )
+    }
+
     if (showNewFolderDialog) {
         AlertDialog(
             onDismissRequest = { showNewFolderDialog = false },
@@ -717,7 +891,10 @@ private fun TeamFilesTab(
                 Button(onClick = {
                     val clean = newFolderName.trim()
                     if (clean.isNotBlank()) {
-                        onCreateFolder("", clean) { refreshTick++ }
+                        onCreateFolder("", clean) {
+                            watcher.requestImmediateResync()
+                            refreshTick++
+                        }
                         newFolderName = ""
                         showNewFolderDialog = false
                     }
@@ -746,7 +923,10 @@ private fun TeamFilesTab(
                 Button(
                     enabled = renameEntryInput.isNotBlank(),
                     onClick = {
-                        onRenameEntry(relToRename, renameEntryInput.trim()) { refreshTick++ }
+                        onRenameEntry(relToRename, renameEntryInput.trim()) {
+                            watcher.requestImmediateResync()
+                            refreshTick++
+                        }
                         pendingRenameRelPath = null
                     },
                 ) { Text("Rename") }
@@ -766,8 +946,15 @@ private fun TeamFilesTab(
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                     onClick = {
-                        onDeleteEntry(relToDelete) { refreshTick++ }
-                        if (selectedFile?.relativeTo(workspaceDir)?.path == relToDelete) selectedFile = null
+                        onDeleteEntry(relToDelete) {
+                            watcher.requestImmediateResync()
+                            refreshTick++
+                        }
+                        val openRel = selectedFile?.let { WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, it) }
+                        if (openRel == relToDelete) {
+                            selectedFile = null
+                            editorState = null
+                        }
                         pendingDeleteRelPath = null
                     },
                 ) { Text("Delete") }
@@ -787,11 +974,11 @@ private fun TeamFilesTab(
             when {
                 direct.isFile -> direct
                 else -> workspaceDir.walkTopDown()
-                    .onEnter { dir -> dir.name !in setOf(".git", "node_modules", ".gradle", ".cxx", "intermediates", "tmp") }
-                    .maxDepth(6)
+                    .onEnter { dir -> dir.name !in LocalWorkspaceFileWatcher.DEFAULT_IGNORED_DIRS }
+                    .maxDepth(WorkspaceFileTreeLoader.MAX_TREE_DEPTH)
                     .filter { it.isFile }
                     .firstOrNull { f ->
-                        val rel = f.relativeTo(workspaceDir).path
+                        val rel = WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, f)
                         rel.equals(requested, ignoreCase = true) ||
                             rel.endsWith("/$requested", ignoreCase = true) ||
                             f.name.equals(requested.substringAfterLast('/'), ignoreCase = true)
@@ -799,130 +986,137 @@ private fun TeamFilesTab(
             }
         }
         if (target != null && target.isFile) {
-            val relPath = target.relativeTo(workspaceDir).path
+            val relPath = WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, target)
             val segments = relPath.split('/')
             val parentFolders = (1 until segments.size).map { depth -> segments.take(depth).joinToString("/") }
-            // Expand ONLY the ancestor folders along the path to this file
             expandedDirs = parentFolders
             highlightedFilePath = relPath
             selectedFile = null
+            editorState = null
             refreshTick++
         }
         onConsumedInitialFile()
     }
 
-    // Load selected text file asynchronously off the Main Thread (strictly bounded, skips binaries/APKs)
-    LaunchedEffect(selectedFile) {
-        val file = selectedFile ?: return@LaunchedEffect
-        val ext = file.extension.lowercase()
-        val isBinary = ext in setOf("apk", "png", "jpg", "jpeg", "webp", "gif", "bmp", "so", "dex", "jar", "aar", "zip", "zst", "gz", "tar", "pdf", "mp4", "mp3", "o", "a", "bin", "class")
-        fileContent = if (isBinary) {
-            ""
-        } else {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val maxBytes = 180_000
-                    val buf = ByteArray(maxBytes)
-                    val read = file.inputStream().use { it.read(buf) }.coerceAtLeast(0)
-                    String(buf, 0, read, Charsets.UTF_8)
-                }.getOrDefault("")
-            }
+    // Load selected file initially on Dispatchers.IO.
+    LaunchedEffect(selectedFile?.canonicalPath) {
+        val file = selectedFile ?: run {
+            editorState = null
+            return@LaunchedEffect
+        }
+        editorState = withContext(Dispatchers.IO) {
+            runCatching { LiveFileEditorSyncEngine.loadFile(workspaceDir, file) }.getOrNull()
         }
     }
 
-    LaunchedEffect(workspaceDir, selectedFile) {
-        if (selectedFile != null) return@LaunchedEffect
-        var lastFp = withContext(Dispatchers.IO) { computeWorkspaceFingerprint(workspaceDir) }
-        while (true) {
-            delay(3000L)
-            val nextFp = withContext(Dispatchers.IO) { computeWorkspaceFingerprint(workspaceDir) }
-            if (nextFp != lastFp) {
-                lastFp = nextFp
-                refreshTick++
-            }
+    // Keep disk synchronization active EVEN WHILE a file is open in the editor/viewer.
+    LaunchedEffect(refreshTick, selectedFile?.canonicalPath) {
+        val current = editorState ?: return@LaunchedEffect
+        val openTarget = selectedFile ?: return@LaunchedEffect
+        if (current.file.canonicalPath != openTarget.canonicalPath) return@LaunchedEffect
+        if (current.status == EditorSyncStatus.SAVING) return@LaunchedEffect
+        val reconciled = withContext(Dispatchers.IO) {
+            LiveFileEditorSyncEngine.reconcileWithDisk(current, autoReloadWhenClean = true)
+        }
+        if (reconciled != editorState) {
+            editorState = reconciled
         }
     }
 
     val expandedSet = remember(expandedDirs) { expandedDirs.toSet() }
 
-    data class TeamFileNode(
-        val file: File,
-        val relPath: String,
-        val name: String,
-        val isDirectory: Boolean,
-        val depth: Int,
-        val childCount: Int,
-        val lastModifiedMs: Long,
-    )
+    var treeNodes by remember(workspaceDir.canonicalPath) { mutableStateOf<List<WorkspaceFileNode>>(emptyList()) }
+    var totalEntryCount by remember(workspaceDir.canonicalPath) { mutableIntStateOf(0) }
+    var hasMoreNodes by remember(workspaceDir.canonicalPath) { mutableStateOf(false) }
 
-    var visibleNodes by remember { mutableStateOf<List<TeamFileNode>>(emptyList()) }
-    LaunchedEffect(workspaceDir, refreshTick, expandedDirs) {
-        visibleNodes = withContext(Dispatchers.IO) {
-            val ignored = setOf(".git", "node_modules", "build", ".gradle", ".orqen_chat.json")
-            val result = mutableListOf<TeamFileNode>()
-            fun latestModifiedInDir(dir: File): Long {
-                var latest = dir.lastModified()
-                var scanned = 0
-                dir.walkTopDown()
-                    .maxDepth(6)
-                    .onEnter { it.name !in ignored }
-                    .forEach { f ->
-                        if (scanned++ < 400) {
-                            val m = f.lastModified()
-                            if (m > latest) latest = m
-                        }
-                    }
-                return latest
+    LaunchedEffect(workspaceDir.canonicalPath, refreshTick, expandedDirs, visibleLimit, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isBlank()) {
+            val snapshot = withContext(Dispatchers.IO) {
+                WorkspaceFileTreeLoader.loadVisibleTree(
+                    workspaceDir = workspaceDir,
+                    expandedDirs = expandedDirs,
+                    visibleLimit = visibleLimit,
+                )
             }
-            fun collectChildren(dir: File, depth: Int) {
-                if (depth > 8 || result.size >= 400) return
-                val children = dir.listFiles()
-                    ?.filter { it.name !in ignored }
-                    ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
-                    .orEmpty()
-                for (child in children) {
-                    val rel = child.relativeTo(workspaceDir).path
-                    val isDir = child.isDirectory
-                    val count = if (isDir) child.listFiles()?.count { it.name !in ignored } ?: 0 else 0
-                    val latestMod = if (isDir) latestModifiedInDir(child) else child.lastModified()
-                    result += TeamFileNode(
-                        file = child,
-                        relPath = rel,
-                        name = child.name,
-                        isDirectory = isDir,
-                        depth = depth,
-                        childCount = count,
-                        lastModifiedMs = latestMod,
-                    )
-                    if (isDir && rel in expandedSet) {
-                        collectChildren(child, depth + 1)
-                    }
-                }
+            treeNodes = snapshot.nodes
+            totalEntryCount = snapshot.totalEntryCount
+            hasMoreNodes = snapshot.hasMore
+            if (snapshot.prunedExpandedDirs != expandedDirs) {
+                expandedDirs = snapshot.prunedExpandedDirs
             }
-            collectChildren(workspaceDir, 0)
-            result.toList()
+        } else {
+            val matches = withContext(Dispatchers.IO) {
+                WorkspaceFileTreeLoader.searchWorkspaceFiles(
+                    workspaceDir = workspaceDir,
+                    query = q,
+                    maxResults = maxOf(500, visibleLimit),
+                )
+            }
+            treeNodes = matches
+            totalEntryCount = matches.size
+            hasMoreNodes = false
         }
+        lastSyncTimestampMs = System.currentTimeMillis()
     }
-    val totalVisibleCount = visibleNodes.size
 
     if (selectedFile != null) {
         val currentFile = selectedFile!!
-        val isImageFile = currentFile.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+        val activeEditor = editorState
+        val rel = remember(currentFile.absolutePath, workspaceDir.canonicalPath) {
+            WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, currentFile)
+        }
+        val isImageFile = activeEditor?.isImage
+            ?: (currentFile.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp"))
+        val isApkFile = activeEditor?.isApk ?: currentFile.extension.equals("apk", ignoreCase = true)
+        val isBinaryFile = activeEditor?.isBinary ?: (!isImageFile && !isApkFile &&
+            currentFile.extension.lowercase() in setOf("so", "dex", "jar", "aar", "zip", "zst", "gz", "tar", "pdf", "mp4", "mp3", "o", "a", "bin", "class"))
+
+        BackHandler(enabled = true) {
+            closeSelectedFileSafely()
+        }
+
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
                     windowInsets = WindowInsets(0, 0, 0, 0),
                     navigationIcon = {
-                        IconButton(onClick = { selectedFile = null; savedBanner = false }) {
+                        IconButton(onClick = { closeSelectedFileSafely() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
                     },
                     title = {
-                        Text(currentFile.relativeTo(workspaceDir).path, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Column {
+                            Text(rel, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (activeEditor != null) {
+                                val syncSubtitle = when (activeEditor.status) {
+                                    EditorSyncStatus.SYNCED -> "Synced with local disk"
+                                    EditorSyncStatus.AUTO_RELOADED -> "Auto-reloaded from disk"
+                                    EditorSyncStatus.MODIFIED_LOCALLY -> "Unsaved local edits"
+                                    EditorSyncStatus.OUTDATED_EXTERNAL_UPDATE -> "Disk update available"
+                                    EditorSyncStatus.CONFLICT -> "Conflict: external + local edits"
+                                    EditorSyncStatus.DELETED_EXTERNALLY -> "Deleted on disk"
+                                    EditorSyncStatus.SAVING -> "Saving..."
+                                    EditorSyncStatus.SAVE_ERROR -> "Save error"
+                                }
+                                Text(
+                                    text = syncSubtitle,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     },
                     actions = {
-                        val rel = remember(currentFile) { currentFile.relativeTo(workspaceDir).path }
+                        IconButton(onClick = {
+                            watcher.requestImmediateResync()
+                            refreshTick++
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Reload Status")
+                        }
                         IconButton(onClick = {
                             pendingDownloadSingleRelPath = rel
                             saveSingleFileLauncher.launch(currentFile.name)
@@ -932,14 +1126,16 @@ private fun TeamFilesTab(
                         IconButton(onClick = { onShareFile(rel) }) {
                             Icon(Icons.Default.Share, contentDescription = "Share")
                         }
-                        val isApkFile = currentFile.extension.equals("apk", ignoreCase = true)
-                        val isBinaryFile = !isImageFile && !isApkFile &&
-                            currentFile.extension.lowercase() in setOf("so", "dex", "jar", "aar", "zip", "zst", "gz", "tar", "pdf", "mp4", "mp3", "o", "a", "bin", "class")
-                        if (!isImageFile && !isApkFile && !isBinaryFile) {
-                            TextButton(onClick = {
-                                runCatching { currentFile.writeText(fileContent) }
-                                savedBanner = true
-                            }) {
+                        if (!isImageFile && !isApkFile && !isBinaryFile && activeEditor != null && !activeEditor.isTruncated) {
+                            TextButton(
+                                enabled = activeEditor.status != EditorSyncStatus.SAVING,
+                                onClick = {
+                                    saveEditorStateAsync(
+                                        forceOverwrite = activeEditor.status == EditorSyncStatus.CONFLICT,
+                                        closeOnSuccess = false,
+                                    )
+                                },
+                            ) {
                                 Text(stringResource(R.string.action_save), fontWeight = FontWeight.Bold)
                             }
                         }
@@ -947,15 +1143,30 @@ private fun TeamFilesTab(
                 )
             },
         ) { pad ->
-            val rel = remember(currentFile.absolutePath, workspaceDir) {
-                runCatching { currentFile.relativeTo(workspaceDir).path }.getOrDefault(currentFile.name)
-            }
-            val isApkFile = currentFile.extension.equals("apk", ignoreCase = true)
-            val isBinaryFile = !isImageFile && !isApkFile &&
-                currentFile.extension.lowercase() in setOf("so", "dex", "jar", "aar", "zip", "zst", "gz", "tar", "pdf", "mp4", "mp3", "o", "a", "bin", "class")
             Column(Modifier.fillMaxSize().padding(pad).padding(12.dp)) {
+                if (activeEditor != null) {
+                    EditorSyncBanner(
+                        state = activeEditor,
+                        onReloadLatest = {
+                            coroutineScope.launch {
+                                editorState = withContext(Dispatchers.IO) {
+                                    LiveFileEditorSyncEngine.reloadLatestFromDisk(workspaceDir, activeEditor)
+                                }
+                            }
+                        },
+                        onSaveLocal = { force ->
+                            saveEditorStateAsync(forceOverwrite = force, closeOnSuccess = false)
+                        },
+                        onCloseDeletedFile = {
+                            selectedFile = null
+                            editorState = null
+                        },
+                    )
+                }
+
                 if (isApkFile) {
-                    val sizeMb = String.format(java.util.Locale.US, "%.1f MB", currentFile.length() / (1024.0 * 1024.0))
+                    val apkBytes = activeEditor?.latestDiskVersion?.sizeBytes ?: 0L
+                    val sizeMb = String.format(java.util.Locale.US, "%.1f MB", apkBytes / (1024.0 * 1024.0))
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -998,7 +1209,8 @@ private fun TeamFilesTab(
                         }
                     }
                 } else if (isBinaryFile) {
-                    val sizeKb = String.format(java.util.Locale.US, "%.1f KB", currentFile.length() / 1024.0)
+                    val binBytes = activeEditor?.latestDiskVersion?.sizeBytes ?: 0L
+                    val sizeKb = String.format(java.util.Locale.US, "%.1f KB", binBytes / 1024.0)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1022,9 +1234,11 @@ private fun TeamFilesTab(
                         }
                     }
                 } else if (isImageFile) {
+                    val imageVersionKey = activeEditor?.latestDiskVersion?.contentSha256 ?: ""
                     val bmp by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
                         initialValue = null,
                         key1 = currentFile.absolutePath,
+                        key2 = imageVersionKey,
                     ) {
                         value = withContext(Dispatchers.IO) {
                             runCatching {
@@ -1049,6 +1263,10 @@ private fun TeamFilesTab(
                         } else {
                             CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                         }
+                    }
+                } else if (activeEditor == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                     }
                 } else {
                     var isEditMode by remember(rel) { mutableStateOf(false) }
@@ -1078,61 +1296,65 @@ private fun TeamFilesTab(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
                             }
-                            if (savedBanner) {
-                                Text("บันทึกแล้ว", color = OrqenSemanticColors.Success, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            if (activeEditor.lastSavedAtMs != null && !activeEditor.isDirty) {
+                                Text("Saved", color = OrqenSemanticColors.Success, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Row(Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (!isEditMode) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                    modifier = Modifier.clickable { isEditMode = false },
-                                ) {
-                                    Text(
-                                        text = "อ่านสวยๆ",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (!isEditMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (isEditMode) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                    modifier = Modifier.clickable { isEditMode = true },
-                                ) {
-                                    Text(
-                                        text = "แก้ไข",
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isEditMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
+                        if (!activeEditor.isTruncated) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Row(Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (!isEditMode) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        modifier = Modifier.clickable { isEditMode = false },
+                                    ) {
+                                        Text(
+                                            text = "Preview",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (!isEditMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isEditMode) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        modifier = Modifier.clickable { isEditMode = true },
+                                    ) {
+                                        Text(
+                                            text = "Edit",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isEditMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (isEditMode) {
+                    if (isEditMode && !activeEditor.isTruncated) {
                         OutlinedTextField(
-                            value = fileContent,
-                            onValueChange = { fileContent = it; savedBanner = false },
+                            value = activeEditor.editorContent,
+                            onValueChange = { updated ->
+                                editorState = LiveFileEditorSyncEngine.onUserEdit(activeEditor, updated)
+                            },
                             textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else if (isMd) {
                         FormattedMarkdownDocumentView(
-                            markdown = fileContent,
+                            markdown = activeEditor.editorContent,
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
                         SyntaxHighlightedCodeView(
-                            code = fileContent,
+                            code = activeEditor.editorContent,
                             fileName = currentFile.name,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -1151,7 +1373,12 @@ private fun TeamFilesTab(
                 title = {
                     Column {
                         Text("$projectName · ${stringResource(R.string.tab_files)}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text("$totalVisibleCount items", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val countLabel = if (hasMoreNodes) {
+                            "${treeNodes.size} of $totalEntryCount items"
+                        } else {
+                            "$totalEntryCount items"
+                        }
+                        Text(countLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 actions = {
@@ -1184,7 +1411,10 @@ private fun TeamFilesTab(
                         }) {
                             Icon(Icons.Default.Archive, contentDescription = "Download Project ZIP")
                         }
-                        IconButton(onClick = { refreshTick++ }) {
+                        IconButton(onClick = {
+                            watcher.requestImmediateResync()
+                            refreshTick++
+                        }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                         }
                     }
@@ -1192,13 +1422,9 @@ private fun TeamFilesTab(
             )
         },
     ) { pad ->
-        val filteredNodes = remember(visibleNodes, searchQuery) {
-            val q = searchQuery.trim()
-            if (q.isBlank()) visibleNodes
-            else visibleNodes.filter { it.name.contains(q, ignoreCase = true) || it.relPath.contains(q, ignoreCase = true) }
-        }
-        var deliverables by remember(workspaceDir) { mutableStateOf<List<File>>(emptyList()) }
-        LaunchedEffect(workspaceDir, refreshTick) {
+        val filteredNodes = treeNodes
+        var deliverables by remember(workspaceDir.canonicalPath) { mutableStateOf<List<File>>(emptyList()) }
+        LaunchedEffect(workspaceDir.canonicalPath, refreshTick) {
             deliverables = withContext(Dispatchers.IO) {
                 val found = mutableListOf<File>()
                 val overviewPlan = File(workspaceDir, ".orqen/plan/overview.md")
@@ -1221,6 +1447,26 @@ private fun TeamFilesTab(
             }
         }
         Column(Modifier.fillMaxSize().padding(pad)) {
+            WorkspaceSyncStatusBar(
+                watcherMode = watcherMode,
+                lastSyncTimestampMs = lastSyncTimestampMs,
+                gitStatus = gitStatusSnapshot,
+                gitPushRunning = gitPushRunning,
+                onManualRefresh = {
+                    watcher.requestImmediateResync()
+                    refreshTick++
+                },
+                onOpenGitStatus = {
+                    selectedDiffRelPath = null
+                    selectedDiffText = ""
+                    showGitStatusDialog = true
+                    coroutineScope.launch {
+                        gitStatusSnapshot = withContext(Dispatchers.IO) {
+                            LocalGitStatusReader.inspect(workspaceDir)
+                        }
+                    }
+                },
+            )
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
@@ -1245,7 +1491,7 @@ private fun TeamFilesTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     deliverables.forEach { del ->
-                        val rel = del.relativeTo(workspaceDir).path
+                        val rel = WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, del)
                         val isApk = del.extension.equals("apk", ignoreCase = true)
                         AssistChip(
                             onClick = {
@@ -1339,9 +1585,8 @@ private fun TeamFilesTab(
                                         }
                                     } else {
                                         highlightedFilePath = node.relPath
-                                        fileContent = ""
+                                        editorState = null
                                         selectedFile = node.file
-                                        savedBanner = false
                                     }
                                 },
                         ) {
@@ -1389,7 +1634,7 @@ private fun TeamFilesTab(
                                     val relTime = formatRelativeUpdatedTime(node.lastModifiedMs, nowMs)
                                     val freshnessColor = fileFreshnessColor(node.lastModifiedMs, nowMs)
                                     val isFresh = (nowMs - node.lastModifiedMs) in 0L..(15 * 60_000L)
-                                    val sizePrefix = if (node.isDirectory) "${node.childCount} items" else "${node.file.length()} bytes"
+                                    val sizePrefix = if (node.isDirectory) "${node.childCount} items" else "${node.sizeBytes} bytes"
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1445,9 +1690,8 @@ private fun TeamFilesTab(
                                                         if (!isExpanded) expandedDirs = expandedDirs + node.relPath
                                                     } else {
                                                         highlightedFilePath = node.relPath
-                                                        fileContent = ""
+                                                        editorState = null
                                                         selectedFile = node.file
-                                                        savedBanner = false
                                                     }
                                                 },
                                             )
@@ -1468,9 +1712,8 @@ private fun TeamFilesTab(
                                                     onClick = {
                                                         rowMenuExpanded = false
                                                         highlightedFilePath = node.relPath
-                                                        fileContent = ""
+                                                        editorState = null
                                                         selectedFile = node.file
-                                                        savedBanner = false
                                                     },
                                                 )
                                                 DropdownMenuItem(
@@ -1519,6 +1762,24 @@ private fun TeamFilesTab(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if (hasMoreNodes && searchQuery.isBlank()) {
+                        item(key = "__load_more_files__") {
+                            OutlinedButton(
+                                onClick = { visibleLimit += WorkspaceFileTreeLoader.DEFAULT_PAGE_SIZE },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(Icons.Default.ExpandMore, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Load more (${totalEntryCount - filteredNodes.size} remaining)",
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                     }
@@ -1685,23 +1946,33 @@ private fun TeamDualPreviewTab(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var selectedScreenPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Real-time file watcher (2500ms — battery & CPU friendly while still auto-refreshing Preview)
-    LaunchedEffect(workspaceDir, liveReloadEnabled) {
-        if (!liveReloadEnabled) return@LaunchedEffect
-        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-        var lastFp = withContext(Dispatchers.IO) { computeWorkspaceFingerprint(workspaceDir) }
-        workspaceFingerprint = lastFp
-        while (true) {
-            delay(2500L)
-            val nextFp = withContext(Dispatchers.IO) { computeWorkspaceFingerprint(workspaceDir) }
-            if (nextFp != lastFp) {
-                lastFp = nextFp
-                workspaceFingerprint = nextFp
-                lastSyncedTime = timeFmt.format(Date())
-                reloadNonce++
-                val url = webUrlInput.trim()
-                if (url.startsWith("http://") || url.startsWith("https://")) {
-                    webViewRef?.reload()
+    // Real-time WatchService file watcher with full-workspace signature fallback
+    if (liveReloadEnabled) {
+        val previewScope = rememberCoroutineScope()
+        val previewWatcher = remember(workspaceDir.canonicalPath) { LocalWorkspaceFileWatcher(workspaceDir) }
+        DisposableEffect(previewWatcher) {
+            previewWatcher.start(previewScope)
+            onDispose {
+                previewWatcher.close()
+            }
+        }
+        LaunchedEffect(previewWatcher) {
+            val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            workspaceFingerprint = withContext(Dispatchers.IO) {
+                WorkspaceFileTreeLoader.computeFullWorkspaceSignature(workspaceDir)
+            }
+            previewWatcher.events.collect {
+                val nextFp = withContext(Dispatchers.IO) {
+                    WorkspaceFileTreeLoader.computeFullWorkspaceSignature(workspaceDir)
+                }
+                if (nextFp != workspaceFingerprint) {
+                    workspaceFingerprint = nextFp
+                    lastSyncedTime = timeFmt.format(Date())
+                    reloadNonce++
+                    val url = webUrlInput.trim()
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        webViewRef?.reload()
+                    }
                 }
             }
         }
@@ -2334,27 +2605,6 @@ private fun loadOrqenWebPreview(
             null,
         )
     }
-}
-
-private fun computeWorkspaceFingerprint(workspaceDir: File): Long {
-    if (!workspaceDir.exists()) return 0L
-    var hash = 1125899906842597L
-    var count = 0
-    val seq = workspaceDir.walkTopDown()
-        .maxDepth(7)
-        .onEnter { dir ->
-            val name = dir.name
-            name != ".git" && name != "node_modules" && name != "build" && name != ".gradle"
-        }
-    for (file in seq) {
-        if (!file.isFile) continue
-        hash = 31L * hash + file.relativeTo(workspaceDir).path.hashCode()
-        hash = 31L * hash + file.length()
-        hash = 31L * hash + file.lastModified()
-        count++
-        if (count >= 400) break
-    }
-    return hash xor count.toLong()
 }
 
 private enum class ParsedWidgetKind { TOP_BAR, TEXT, BUTTON, INPUT, CARD }
