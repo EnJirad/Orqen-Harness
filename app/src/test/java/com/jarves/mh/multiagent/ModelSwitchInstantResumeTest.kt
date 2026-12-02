@@ -159,12 +159,14 @@ class ModelSwitchInstantResumeTest {
                 request: RuntimeExecutionRequest,
                 onProgress: suspend (String) -> Unit,
             ): RuntimeExecutionResponse {
-                executedModels.add(request.providerId to request.modelId)
-                return if (request.modelId == "gemini-exhausted") {
+                val reqProvider = request.agent.config.providerId
+                val reqModel = request.agent.config.modelId
+                executedModels.add(reqProvider to reqModel)
+                return if (reqModel == "gemini-exhausted") {
                     RuntimeExecutionResponse(
                         requestId = request.requestId,
-                        providerId = request.providerId,
-                        modelId = request.modelId,
+                        providerId = reqProvider,
+                        modelId = reqModel,
                         startedAtMs = 0L,
                         completedAtMs = 5L,
                         success = false,
@@ -181,12 +183,12 @@ class ModelSwitchInstantResumeTest {
                 } else {
                     RuntimeExecutionResponse(
                         requestId = request.requestId,
-                        providerId = request.providerId,
-                        modelId = request.modelId,
+                        providerId = reqProvider,
+                        modelId = reqModel,
                         startedAtMs = 0L,
                         completedAtMs = 5L,
                         success = true,
-                        outputText = "Completed immediately on ${request.modelId}.\nREVIEW_APPROVED\nTESTS_PASSED",
+                        outputText = "Completed immediately on $reqModel.\nREVIEW_APPROVED\nTESTS_PASSED",
                     )
                 }
             }
@@ -259,10 +261,13 @@ class ModelSwitchInstantResumeTest {
             engine.superviseTask(task.taskId, team)
         }
 
-        // Wait until the supervisor actually enters the 1-hour WAIT_FOR_QUOTA_RESET loop.
-        withTimeout(5_000L) { enteredQuotaWait.await() }
-        // Give interruptibleWait a brief moment to register its wake handle.
-        delay(50L)
+        // Wait until the supervisor actually enters the 1-hour WAIT_FOR_QUOTA_RESET sleep handle.
+        withTimeout(5_000L) {
+            enteredQuotaWait.await()
+            while (!engine.hasActiveInterruptibleWait("agent-01")) {
+                delay(10L)
+            }
+        }
 
         // Simulate the user switching SPV to a verified usable model and tapping Save.
         val woke = engine.notifyAgentModelVerifiedAndReady(
@@ -282,7 +287,7 @@ class ModelSwitchInstantResumeTest {
             listOf("prov-old" to "gemini-exhausted", "prov-new" to "deepseek-v4.1-flash"),
             executedModels.toList(),
         )
-        assertEquals("deepseek-v4.1-flash", engine.registry.getById("agent-01")?.modelId)
+        assertEquals("deepseek-v4.1-flash", engine.registry.get("agent-01")?.modelId)
         assertTrue(
             engine.recoveryEngine.auditTrail(task.taskId).any {
                 it.decisionType == SupervisorDecisionType.TASK_RESUMED && it.result == "RESUMED_IMMEDIATELY"
@@ -310,12 +315,14 @@ class ModelSwitchInstantResumeTest {
                 request: RuntimeExecutionRequest,
                 onProgress: suspend (String) -> Unit,
             ): RuntimeExecutionResponse {
-                executedModels.add(request.modelId)
-                return if (request.modelId == "slow-flaky-model") {
+                val reqProvider = request.agent.config.providerId
+                val reqModel = request.agent.config.modelId
+                executedModels.add(reqModel)
+                return if (reqModel == "slow-flaky-model") {
                     RuntimeExecutionResponse(
                         requestId = request.requestId,
-                        providerId = request.providerId,
-                        modelId = request.modelId,
+                        providerId = reqProvider,
+                        modelId = reqModel,
                         startedAtMs = 0L,
                         completedAtMs = 5L,
                         success = false,
@@ -332,12 +339,12 @@ class ModelSwitchInstantResumeTest {
                 } else {
                     RuntimeExecutionResponse(
                         requestId = request.requestId,
-                        providerId = request.providerId,
-                        modelId = request.modelId,
+                        providerId = reqProvider,
+                        modelId = reqModel,
                         startedAtMs = 0L,
                         completedAtMs = 5L,
                         success = true,
-                        outputText = "Done on ${request.modelId}",
+                        outputText = "Done on $reqModel",
                     )
                 }
             }
@@ -409,8 +416,12 @@ class ModelSwitchInstantResumeTest {
             engine.superviseTask(task.taskId, team)
         }
 
-        withTimeout(5_000L) { enteredRetryBackoff.await() }
-        delay(50L)
+        withTimeout(5_000L) {
+            enteredRetryBackoff.await()
+            while (!engine.hasActiveInterruptibleWait("agent-02")) {
+                delay(10L)
+            }
+        }
 
         val woke = engine.notifyAgentModelVerifiedAndReady(
             agentId = "agent-02",

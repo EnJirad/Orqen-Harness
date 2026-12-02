@@ -318,7 +318,7 @@ class AutonomousSupervisorEngine(
         val cleanProvider = providerId.trim()
         val cleanModel = modelId.trim()
         if (cleanProvider.isNotEmpty() || cleanModel.isNotEmpty()) {
-            registry.getById(agentId)?.let { existing ->
+            registry.get(agentId)?.let { existing ->
                 registry.register(
                     existing.copy(
                         providerId = cleanProvider.ifBlank { existing.providerId },
@@ -351,6 +351,9 @@ class AutonomousSupervisorEngine(
     private fun modelSwitchVersionFor(agentId: String?): Long =
         if (agentId == null) globalModelSwitchVersion.get()
         else modelSwitchVersionByAgent[agentId]?.get() ?: 0L
+
+    internal fun hasActiveInterruptibleWait(agentId: String? = null): Boolean =
+        activeWaitWakeups.any { (watched, _) -> agentId == null || watched == null || watched == agentId }
 
     /**
      * Sleeps up to [waitMs] in bounded slices, waking immediately (<1ms) whenever
@@ -2680,7 +2683,7 @@ class AutonomousSupervisorEngine(
                                 },
                             )
                             recoveryEngine.clearFailedModelsForStep(runningStep.stepId)
-                            val latestProfile = registry.getById(agentProfile.agentId)
+                            val latestProfile = registry.get(agentProfile.agentId)
                             val userSwitchedModel = wokenByModelSwitch || (
                                 latestProfile != null && (
                                     latestProfile.providerId != agentProfile.providerId ||
