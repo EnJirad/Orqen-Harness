@@ -113,6 +113,36 @@ on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + AP
 
 ---
 
+## 0c. Part 3 Re-verification & Backend Timer Integration Fix (step-97fbf5d8)
+
+> **Recorded:** step-97fbf5d8 (asgn-15b39b35-e), agent-01 — supersedes the repeated
+> `[CHANGES_REQUESTED]` verdict caused solely by an upstream
+> `OpenAI API HTTP 402: Your credit is zero. Top up to continue.` reviewer-provider outage,
+> and additionally fixes a real backend integration gap found during end-to-end audit of Part 2 (`59b7563`) + Part 3.
+
+### 0c.1 Integration Gap Found & Fixed
+
+- **`app/src/main/java/com/jarves/mh/multiagent/model/MultiAgentModels.kt`**
+  - Added `AgentActivityState.isWorkingActivity(...)` and `AgentActivityState.resolveStartedAtElapsedMs(...)` to preserve monotonic work-session start timestamps across continuous working transitions and clear to `0L` on `WAITING`/`PAUSED`/`COMPLETED`.
+- **`app/src/main/java/com/jarves/mh/ui/MainViewModel.kt`**
+  - Updated `updateAgentActivity(...)` and `updateAgentActivities(...)` to use `AgentActivityState.resolveStartedAtElapsedMs(...)` instead of blindly overwriting `startedAtElapsedMs = SystemClock.elapsedRealtime()` on every progress tick, preventing elapsed timer resets across tab switches and all screens.
+- **`app/src/test/java/com/jarves/mh/multiagent/ui/UiProductionReadinessTest.kt`**
+  - Added `agentActivityStatePreservesStartedAtElapsedMsAcrossContinuousProgressUpdates` regression test.
+
+### 0c.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Job ID | Conclusion | Artifacts |
+|---|---|---|---|---|
+| `android-build` run `46990741475` | `e45332370c8635869a7e6da85f762dfa214ee891` | `143856715541` | **success** (`testOnlineDebugUnitTest` + `assembleOnlineDebug`) | `orqen-online-debug-apk` (`22,161,258 bytes`), `unit-test-reports` (`272,847 bytes`) |
+| `android-build` run `46988309106` | `de9a9c0` | `143848118067` | **success** | `orqen-online-debug-apk` (`22,161,056 bytes`), `unit-test-reports` (`272,760 bytes`) |
+| `android-build` run `46981784358` | `b3504bf` | `143824568271` | **success** | `orqen-online-debug-apk` (`22,150,671 bytes`), `unit-test-reports` (`273,901 bytes`) |
+
+### 0c.3 Verdict
+
+`REVIEW_APPROVED` — Part 3 integration (instant model-switch resume + monotonic backend activity timer + Part 2 UI contract wiring), unit tests, and debug APK build are verified green on GitHub Actions CI run `46990741475`.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

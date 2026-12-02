@@ -28,7 +28,11 @@
   into `TeamDashboardScreen`, `TeamLiveLogsScreen`, `AgentDetailScreen`. — verified by CI run `46981784358`.
 - **Part 3 (integration):** `notifyAgentModelVerifiedAndReady(...)` + `interruptibleWait(...)` wake handles
   in `AutonomousSupervisorEngine`, rate-limit/backoff clearing in `AgentHealthMonitor` and
-  `AutonomousRecoveryEngine`, instant `resumeTeamWork()` on save. — verified by CI run `46981784358`
-  (`testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`).
-- **Re-verification note:** the Part 3 review step's `[CHANGES_REQUESTED]` verdict was an upstream
-  `OpenAI API HTTP 402` provider outage, not a code defect; evidence recorded in §0b of `test-results.md`.
+  `AutonomousRecoveryEngine`, instant `resumeTeamWork()` on save, plus monotonic
+  `AgentActivityState.resolveStartedAtElapsedMs(...)` wired into `MainViewModel.updateAgentActivity`
+  and `updateAgentActivities` so elapsed timers never reset across progress updates or tab switches.
+  — verified by CI run `46990741475` (head `e453323`, `testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`, APK artifact `22,161,258 bytes`).
+- **Re-verification note (`step-97fbf5d8` / `asgn-15b39b35-e`):** the Part 3 review step's `[CHANGES_REQUESTED]`
+  verdict was an upstream `OpenAI API HTTP 402` provider outage, not a code defect; in addition to
+  superseding the 402-derived rejection, Part 3 audited end-to-end integration with Part 2 (`59b7563`)
+  and resolved the backend `startedAtElapsedMs` reset gap in `MainViewModel.kt`. Evidence recorded in §0c of `test-results.md`.

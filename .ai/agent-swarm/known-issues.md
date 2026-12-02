@@ -35,6 +35,11 @@
         recent runs (`46987134005` head `916c8bb`, `46985889711` head `59b7563`,
         `46981784358` head `b3504bf`) concluded `success` and contain the Part 1 core-logic
         commit set — see §0a of `.ai/agent-swarm/test-results.md`.
+      - Applied again for step-97fbf5d8 / asgn-15b39b35-e (Part 3 re-verification + backend
+        monotonic timer integration fix): CI run `46990741475` (head `e453323`, job
+        `143856715541`) concluded `success` for both `testOnlineDebugUnitTest` and
+        `assembleOnlineDebug` (`orqen-online-debug-apk`, `22,161,258 bytes`) — see §0c of
+        `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 

@@ -69,6 +69,7 @@
   handles) + `notifyAgentModelVerifiedAndReady(agentId, providerId, modelId)`; probe executed on
   `Dispatchers.IO` via `TeamAgentRunner.verifyAndResume(...)` with per-slot job cancellation;
   exact-model probing via `ProviderManager.testConnection(configId, modelIdOverride)`.
-- **Verification:** CI `android-build` run `46981784358` (head `b3504bf`) — `testOnlineDebugUnitTest`
-  and `assembleOnlineDebug` both `success`; wake-up latency asserted `< 5 s` in
-  `ModelSwitchInstantResumeTest`.
+- **Verification:** CI `android-build` run `46990741475` (head `e453323`, following `46988309106` / `46981784358`) —
+  `testOnlineDebugUnitTest` and `assembleOnlineDebug` both `success` (APK `22,161,258 bytes`);
+  wake-up latency asserted `< 5 s` in `ModelSwitchInstantResumeTest`, and monotonic backend
+  `AgentActivityState.resolveStartedAtElapsedMs` asserted in `UiProductionReadinessTest`.
