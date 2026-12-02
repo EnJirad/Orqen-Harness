@@ -29,12 +29,15 @@
 
 ## Remote GitHub Actions Verification
 - **Local Gradle Policy:** Local `./gradlew` / `gradle` intentionally NOT executed on device.
-- **Verified Commit SHA:** `5f6f243690da5d75548cdf23442857f22507a746` (built on `26f120d94dde8a249cc3fc716f50c194ef1ee17d` + `fcdf53d`)
-- **GitHub Actions Run:** `46934782582` (`android-build` — `https://github.com/EnJirad/Orqen-Harness/actions/runs/46934782582`)
-- **Conclusion:** `completed / success`
-  - `./gradlew testOnlineDebugUnitTest --stacktrace --console=plain`: `BUILD SUCCESSFUL in 2m 8s` (step 8: `success`)
-  - `./gradlew assembleOnlineDebug --stacktrace --console=plain`: `BUILD SUCCESSFUL in 44s` (step 9: `success`)
-  - `Upload APK` (`orqen-online-debug-apk`) & `Upload test reports` (`unit-test-reports`): `success`
+- **Initial Part 2 Verified Commit SHA:** `5f6f243690da5d75548cdf23442857f22507a746` (GitHub Actions Run `46934782582` — `completed / success`)
+- **Review Feedback Fix Commit SHA:** `35bc6ef07d239b2678a2176dde7165a4f4c2a565` (eliminated `LocalWorkspaceFileWatcher.runPollingFallbackLoop()` baseline-signature startup race and async `LiveFileEditorSyncController` / `TeamWorkspaceScreen` reconcile race, plus regression tests in `LocalWorkspaceFileWatcherTest` and `WorkspaceFileTreeAndEditorSyncTest`)
+  - **GitHub Actions Run:** `46939457339` (`android-build` — `https://github.com/EnJirad/Orqen-Harness/actions/runs/46939457339`) — `completed / success`
+- **Latest Verified Code Commit SHA (`origin/main`):** `d3078ba189dfd3d22c5c60687c5d540cfaf1a101`
+  - **GitHub Actions Run:** `46943404117` (`android-build` — `https://github.com/EnJirad/Orqen-Harness/actions/runs/46943404117`) — `completed / success`
+  - `./gradlew testOnlineDebugUnitTest --stacktrace --console=plain`: `BUILD SUCCESSFUL in 2m 13s` (`success`)
+  - `./gradlew assembleOnlineDebug --stacktrace --console=plain`: `BUILD SUCCESSFUL in 46s` (`success`)
+  - `Upload APK` (`orqen-online-debug-apk`, `22,091,000` bytes) & `Upload test reports` (`unit-test-reports`, `260,883` bytes): `success`
+- **Step #8 Re-verify Note (`step-ae608dec` -> `step-a029f418`):** Zero code defects remain; step #8 was rejected solely because the reviewer did not emit `REVIEW_APPROVED` as a standalone verdict line. Ready for final re-verification (`step #10`).
 - **Device-Only Verification (`DEVICE-VERIFICATION-REQUIRED`):**
   - Android sandbox `WatchService` (`inotify`) longevity across OEM Doze / `ON_PAUSE` -> `ON_RESUME` and concurrent PRoot `libproot.so` writes on physical hardware.
   - Interactive Jetpack Compose UI checks on device (WebView hot-reload, editor conflict banner, `LocalGitStatusDialog` diff scroll, APK install chip).
