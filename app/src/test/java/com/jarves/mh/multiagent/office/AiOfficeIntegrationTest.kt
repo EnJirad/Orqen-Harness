@@ -166,10 +166,10 @@ class AiOfficeIntegrationTest {
 
         val helpEvent = PrioritizedCollaborationEvent(
             event = TeamCollaborationEvent(
-                id = "evt_help_1",
-                type = TeamEventType.AGENT_MESSAGE,
-                actor = AgentSlot.AGENT_2,
-                target = AgentSlot.AGENT_1,
+                type = TeamEventType.REVIEW_REQUESTED,
+                senderSlot = AgentSlot.AGENT_2,
+                targetSlot = AgentSlot.AGENT_1,
+                taskId = "task-nav-1",
                 message = "Need architecture review on navigation grid",
                 timestamp = 2000L,
             ),
@@ -177,9 +177,10 @@ class AiOfficeIntegrationTest {
         )
         val reportEvent = PrioritizedCollaborationEvent(
             event = TeamCollaborationEvent(
-                id = "evt_report_1",
                 type = TeamEventType.TASK_COMPLETED,
-                actor = AgentSlot.AGENT_1,
+                senderSlot = AgentSlot.AGENT_1,
+                targetSlot = null,
+                taskId = "task-office-3",
                 message = "AI Office integration verified",
                 timestamp = 2100L,
             ),
