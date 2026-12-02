@@ -93,7 +93,7 @@ class WorkspaceSyncEndToEndIntegrationTest {
         File(workspaceDir, ".Main.kt${LocalWorkspaceFileWatcher.TEMP_FILE_MARKER}999").writeText("tmp-part2")
         File(workspaceDir, "Main.kt").writeText("fun main() {}")
 
-        val coreTree = WorkspaceFileTreeEngine.listVisibleTreeNodes(workspaceDir)
+        val coreTree = WorkspaceFileTreeEngine.listVisibleTreeNodes(workspaceDir, expandedDirs = emptySet())
         assertEquals(listOf("Main.kt"), coreTree.nodes.map { it.relativePath })
 
         val uiTree = WorkspaceFileTreeLoader.loadVisibleTree(workspaceDir, emptyList())
