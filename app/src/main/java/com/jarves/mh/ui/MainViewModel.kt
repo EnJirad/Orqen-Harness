@@ -767,6 +767,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val orqenTaskStore by lazy {
         com.jarves.mh.multiagent.persistence.SqliteOrqenTaskStore(orqenDbHelper)
     }
+    val developerIntelligenceCoordinator by lazy {
+        com.jarves.mh.multiagent.intelligence.DeveloperIntelligenceCoordinator(orqenTaskStore)
+    }
     private val checkpointManager by lazy {
         com.jarves.mh.multiagent.engine.CheckpointManager(orqenTaskStore)
     }

@@ -13,7 +13,8 @@ enum class AppLanguage(
     HINDI("hi", "Hindi", "हिन्दी"),
     RUSSIAN("ru", "Russian", "Русский"),
     GREEK("el", "Greek", "Ελληνικά"),
-    THAI("th", "Thai", "ไทย");
+    THAI("th", "Thai", "ไทย"),
+    BURMESE("my", "Burmese", "မြန်မာ");
 
     companion object {
         fun fromCode(code: String?): AppLanguage =

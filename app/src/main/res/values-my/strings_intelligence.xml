@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navigation & Entry -->
+    <string name="di_title">Developer Intelligence</string>
+    <string name="di_subtitle">ပရိုဖိုင်၊ အတွေ့အကြုံမှတ်ဉာဏ်နှင့် AI အကြံပေးစနစ်</string>
+    <string name="di_settings_entry_title">Developer Intelligence &amp; Memory</string>
+    <string name="di_settings_entry_desc">ပရိုဖိုင်အကြိုက်များ၊ အတွေ့အကြုံရှာဖွေမှု၊ ပရောဂျက်ဖြတ်ကျော်အတည်ပြုချက်၊ AI အကြံပေးနှင့် ကိုယ်ရေးလုံခြုံမှု</string>
+    <string name="di_settings_entry_stats">အကြိုက် %1$d · အတွေ့အကြုံ %2$d · စစ်ဆေးရန် %3$d</string>
+
+    <!-- Tabs -->
+    <string name="di_tab_dashboard">ပရိုဖိုင်</string>
+    <string name="di_tab_experiences">မှတ်ဉာဏ်</string>
+    <string name="di_tab_cross_project">အတည်ပြုစာရင်း</string>
+    <string name="di_tab_advisor">AI အကြံပေး</string>
+    <string name="di_tab_controls">လုံခြုံမှု</string>
+
+    <!-- Dashboard & Developer Profile -->
+    <string name="di_profile_status_title">Developer ပရိုဖိုင်အခြေအနေ</string>
+    <string name="di_profile_active">သင်ယူမှုဖွင့်ထားသည် (%1$s)</string>
+    <string name="di_profile_paused">သင်ယူမှုခေတ္တရပ်ထားသည်</string>
+    <string name="di_stat_confirmed">အတည်ပြုပြီး</string>
+    <string name="di_stat_candidates">စောင့်ဆိုင်းဆဲ</string>
+    <string name="di_stat_experiences">အတွေ့အကြုံ</string>
+    <string name="di_stat_storage">သိုလှောင်မှု</string>
+    <string name="di_last_updated">နောက်ဆုံးပြင်ဆင်ချိန်: %1$s</string>
+    <string name="di_never_updated">လေ့လာမှုမှတ်တမ်းမရှိသေးပါ</string>
+    <string name="di_confirmed_preferences">အတည်ပြုပြီးအကြိုက်များ</string>
+    <string name="di_pending_candidates">အတည်ပြုရန်စောင့်ဆိုင်းနေသောအကြိုက်များ</string>
+    <string name="di_add_preference">အကြိုက်ထည့်ရန်</string>
+    <string name="di_edit_preference">အကြိုက်ပြင်ရန်</string>
+    <string name="di_pref_category">အမျိုးအစား</string>
+    <string name="di_pref_key">အကြိုက်ကီး</string>
+    <string name="di_pref_key_hint">ဥပမာ implementation_first</string>
+    <string name="di_pref_value">အကြိုက်တန်ဖိုး</string>
+    <string name="di_pref_value_hint">ဥပမာ ရှည်လျားသောဆွေးနွေးမှုထက် လက်တွေ့ကုဒ်ရေးသားမှုကိုဦးစားပေးသည်</string>
+    <string name="di_pref_notes">မှတ်ချက် (မထည့်လည်းရသည်)</string>
+    <string name="di_pref_empty">သင်ယူထားသောအကြိုက်မရှိသေးပါ။ ORQEN သည် လက်တွေ့အသုံးပြုမှုမှ တဖြည်းဖြည်းသင်ယူပါမည်။</string>
+    <string name="di_pref_confidence">ယုံကြည်မှု %1$d%% · %2$d ကြိမ်</string>
+    <string name="di_pref_confirm">အတည်ပြု</string>
+    <string name="di_pref_edit">ပြင်ဆင်</string>
+    <string name="di_pref_delete">ဖျက်</string>
+    <string name="di_learning_activity_title">သင်ယူမှုလှုပ်ရှားမှုမှတ်တမ်း</string>
+    <string name="di_learning_activity_empty">သင်ယူမှုမှတ်တမ်းမရှိသေးပါ။</string>
+
+    <!-- Experience Memory Browser -->
+    <string name="di_search_experiences_hint">အမှားများ၊ အရင်းခံအကြောင်းရင်း၊ ဖြေရှင်းချက်များ ရှာဖွေရန်…</string>
+    <string name="di_filter_all">အားလုံး</string>
+    <string name="di_exp_empty">ရွေးချယ်ထားသောစစ်ထုတ်မှုနှင့်ကိုက်ညီသော အတွေ့အကြုံမရှိပါ။</string>
+    <string name="di_exp_source_project">ပရောဂျက်: %1$s</string>
+    <string name="di_exp_reuse_stats">ပြန်လည်အသုံးပြုမှု %1$d ကြိမ် (အောင်မြင် %2$d / မအောင်မြင် %3$d)</string>
+    <string name="di_exp_detail_title">အတွေ့အကြုံအသေးစိတ်</string>
+    <string name="di_exp_problem">ပြဿနာ</string>
+    <string name="di_exp_symptoms">အမှားလက္ခဏာများ</string>
+    <string name="di_exp_root_cause">အတည်ပြုပြီးအရင်းခံအကြောင်းရင်း</string>
+    <string name="di_exp_solution">ဖြေရှင်းချက်</string>
+    <string name="di_exp_failed_attempt">မအောင်မြင်ခဲ့သောနည်းလမ်းအချက်အလက်</string>
+    <string name="di_exp_evidence">စစ်ဆေးအတည်ပြုချက်အထောက်အထား (%1$d)</string>
+    <string name="di_exp_incompatible_envs">မကိုက်ညီသောပတ်ဝန်းကျင်များ</string>
+    <string name="di_exp_revoke">ရုပ်သိမ်း</string>
+    <string name="di_exp_export_json">JSON ထုတ်ယူ</string>
+
+    <!-- Cross-Project Knowledge Review Queue -->
+    <string name="di_queue_title">ပရောဂျက်ဖြတ်ကျော်အတည်ပြုစာရင်း</string>
+    <string name="di_queue_subtitle">အခြားပရောဂျက်များတွင်ပြန်လည်အသုံးမပြုမီ အတည်ပြုပြီးအတွေ့အကြုံများကို စစ်ဆေးပါ။</string>
+    <string name="di_queue_empty">ပရောဂျက်ဖြတ်ကျော်အတည်ပြုရန်စောင့်ဆိုင်းနေသော အတွေ့အကြုံမရှိပါ။</string>
+    <string name="di_action_approve">အတည်ပြု</string>
+    <string name="di_action_reject">ငြင်းပယ်</string>
+    <string name="di_review_history_title">ပရောဂျက်ဖြတ်ကျော်စစ်ဆေးမှုမှတ်တမ်း</string>
+    <string name="di_review_history_empty">စစ်ဆေးမှုမှတ်တမ်းမရှိသေးပါ။</string>
+    <string name="di_compatibility_score">ကိုက်ညီမှု %1$d%%</string>
+
+    <!-- AI Performance Advisor -->
+    <string name="di_advisor_title">AI Performance Advisor</string>
+    <string name="di_advisor_subtitle">အတည်ပြုပြီးရလဒ်များအပေါ်အခြေခံ၍ အပူချိန်၊ တိုကင်ကန့်သတ်ချက်နှင့် စစ်ဆေးမှုအဆင့်ကို အကြံပြုပေးသည်။</string>
+    <string name="di_advisor_mode">ချိန်ညှိမှုမုဒ်</string>
+    <string name="di_advisor_mode_auto">အလိုအလျောက်</string>
+    <string name="di_advisor_mode_manual">ကိုယ်တိုင် (အကြိုကြည့်ရှုရန်သာ)</string>
+    <string name="di_advisor_preset">လုပ်ငန်းအမျိုးအစား</string>
+    <string name="di_advisor_cost_ceiling">အမြင့်ဆုံးကုန်ကျစရိတ်ကန့်သတ်ချက် (USD)</string>
+    <string name="di_advisor_preview">အကြံပြုချက်ကြည့်ရှုရန်</string>
+    <string name="di_advisor_apply">သိမ်းဆည်း၍အသုံးပြုရန်</string>
+    <string name="di_advisor_save_preview">အကြိုကြည့်ရှုမှုသိမ်းရန်</string>
+    <string name="di_advisor_rec_title">အကြံပြုထားသောဆက်တင်</string>
+    <string name="di_advisor_metric_temp">Temperature</string>
+    <string name="di_advisor_metric_tokens">Max Output</string>
+    <string name="di_advisor_metric_agents">အေးဂျင့် / ပြိုင်တူ</string>
+    <string name="di_advisor_metric_verification">စစ်ဆေးမှုအဆင့်</string>
+    <string name="di_advisor_metric_context">Context ဘတ်ဂျက်</string>
+    <string name="di_advisor_metric_memory">မှတ်ဉာဏ်ကန့်သတ်ချက်</string>
+    <string name="di_advisor_history_title">ဆက်တင်မှတ်တမ်းနှင့် နောက်ပြန်ဆုတ်ခြင်း</string>
+    <string name="di_advisor_history_empty">ဆက်တင်မှတ်တမ်းမရှိသေးပါ။</string>
+    <string name="di_advisor_rollback">နောက်ပြန်ဆုတ်</string>
+    <string name="di_advisor_applied_badge">အသုံးပြုပြီး</string>
+    <string name="di_advisor_preview_badge">အကြိုကြည့်ရှု</string>
+    <string name="di_advisor_rolled_back_badge">နောက်ပြန်ဆုတ်ပြီး</string>
+
+    <!-- Privacy & Data Controls -->
+    <string name="di_controls_learning_title">သင်ယူမှုနှင့် မျှဝေမှုမူဝါဒ</string>
+    <string name="di_controls_enable_learning">Developer သင်ယူမှုဖွင့်ရန်</string>
+    <string name="di_controls_enable_learning_desc">ပြီးစီးသောလုပ်ငန်းများမှ အကြိုက်များနှင့် အတည်ပြုပြီးအတွေ့အကြုံများကို သင်ယူပါ။</string>
+    <string name="di_controls_learning_mode">သင်ယူမှုမုဒ်</string>
+    <string name="di_controls_approval_mode">ပရောဂျက်ဖြတ်ကျော်အတည်ပြုမှုမုဒ်</string>
+    <string name="di_controls_global_export">ပရောဂျက်ဖြတ်ကျော်ထုတ်ယူခွင့်</string>
+    <string name="di_controls_global_import">ပရောဂျက်ဖြတ်ကျော်တင်သွင်းခွင့်</string>
+    <string name="di_controls_project_policies">ပရောဂျက်အလိုက် မျှဝေမှုမူဝါဒ</string>
+    <string name="di_controls_no_projects">ပရောဂျက်အလိုက်သတ်မှတ်ရန် ပရောဂျက်မရှိသေးပါ။</string>
+    <string name="di_controls_retention_title">မှတ်ဉာဏ်ထိန်းသိမ်းမှု</string>
+    <string name="di_controls_max_experiences">အများဆုံးထိန်းသိမ်းမည့်အတွေ့အကြုံ</string>
+    <string name="di_controls_retention_days">ထိန်းသိမ်းမည့်ရက်အရေအတွက်</string>
+    <string name="di_controls_save_policy">မူဝါဒသိမ်းရန်</string>
+    <string name="di_controls_data_title">ဒေတာပိုင်ဆိုင်မှုနှင့် ရှင်းလင်းရေး</string>
+    <string name="di_controls_export_all">Developer အသိပညာထုတ်ယူရန် (JSON)</string>
+    <string name="di_controls_clear_project">ပရောဂျက်အတွေ့အကြုံရှင်းရန်</string>
+    <string name="di_controls_delete_all">Developer မှတ်ဉာဏ်အားလုံးဖျက်ရန်</string>
+    <string name="di_controls_delete_all_title">Developer မှတ်ဉာဏ်အားလုံးဖျက်မလား?</string>
+    <string name="di_controls_delete_all_desc">ဤလုပ်ဆောင်ချက်သည် သိမ်းဆည်းထားသော အကြိုက်များနှင့် အတွေ့အကြုံမှတ်ဉာဏ်အားလုံးကို အပြီးတိုင်ဖျက်ပစ်ပါမည်။ ပရောဂျက်ကုဒ်ဖိုင်များကို မထိခိုက်ပါ။</string>
+    <string name="di_controls_clear_project_title">ပရောဂျက်အတွေ့အကြုံများရှင်းမလား?</string>
+    <string name="di_controls_clear_project_desc">ပရောဂျက် %1$s မှရရှိသော အတွေ့အကြုံမှတ်တမ်းအားလုံးကို ဖျက်ပစ်ပါမည်။</string>
+    <string name="di_export_dialog_title">ထုတ်ယူထားသော Developer အသိပညာ</string>
+    <string name="di_copy_json">JSON ကူးယူ</string>
+    <string name="di_copied_toast">ကလစ်ဘုတ်သို့ကူးယူပြီးပါပြီ</string>
+    <string name="di_close">ပိတ်</string>
+    <string name="di_refresh">ပြန်လည်စတင်</string>
+    <string name="di_back">နောက်သို့</string>
+</resources>

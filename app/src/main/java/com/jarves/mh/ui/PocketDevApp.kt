@@ -2637,10 +2637,12 @@ private fun RootScreenHost(
     var openBackup by rememberSaveable { mutableStateOf(false) }
     var showMcpManager by rememberSaveable { mutableStateOf(false) }
     var showSkillManager by rememberSaveable { mutableStateOf(false) }
+    var showDeveloperIntelligence by rememberSaveable { mutableStateOf(false) }
 
     // System Back Button handling across all root tabs & unified workspace sub-screens
-    BackHandler(enabled = showSkillManager || showMcpManager || showQuickTerminal || (screen == RootScreen.TEAM && state.teamScreenMode != TeamScreenMode.PROJECT_LIST) || screen != RootScreen.TEAM) {
+    BackHandler(enabled = showDeveloperIntelligence || showSkillManager || showMcpManager || showQuickTerminal || (screen == RootScreen.TEAM && state.teamScreenMode != TeamScreenMode.PROJECT_LIST) || screen != RootScreen.TEAM) {
         when {
+            showDeveloperIntelligence -> showDeveloperIntelligence = false
             showSkillManager -> showSkillManager = false
             showMcpManager -> showMcpManager = false
             showQuickTerminal -> showQuickTerminal = false
@@ -2676,7 +2678,7 @@ private fun RootScreenHost(
         state.teamScreenMode == TeamScreenMode.DASHBOARD &&
         state.activeTeamProject != null
 
-    val showBottomNav = !insideTeamWorkspace && !showMcpManager && !showSkillManager
+    val showBottomNav = !insideTeamWorkspace && !showMcpManager && !showSkillManager && !showDeveloperIntelligence
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -3153,7 +3155,15 @@ private fun RootScreenHost(
                     val allSkills by viewModel.skillManager.skills.collectAsStateWithLifecycle()
                     val autoSkillsEnabled by viewModel.skillManager.autoSelectEnabled.collectAsStateWithLifecycle()
                     val skillContext = androidx.compose.ui.platform.LocalContext.current
-                    if (showSkillManager) {
+                    if (showDeveloperIntelligence) {
+                        val knownProjectIds = (state.teamProjects.map { it.id } + state.projects.map { it.id }).distinct()
+                        com.jarves.mh.ui.intelligence.DeveloperIntelligenceScreen(
+                            coordinator = viewModel.developerIntelligenceCoordinator,
+                            activeProjectId = state.activeTeamProject?.id ?: state.activeProject?.id,
+                            knownProjectIds = knownProjectIds,
+                            onBack = { showDeveloperIntelligence = false },
+                        )
+                    } else if (showSkillManager) {
                         val activeSkillProj = state.activeTeamProject ?: state.activeProject
                         val activeSkillWsDir = activeSkillProj?.let { proj ->
                             val teamWs = java.io.File(skillContext.filesDir, "team_workspaces/${proj.id}")
@@ -3187,6 +3197,7 @@ private fun RootScreenHost(
                             skillCount = allSkills.size,
                             autoSkillsEnabled = autoSkillsEnabled,
                             onOpenSkillManager = { showSkillManager = true },
+                            onOpenDeveloperIntelligence = { showDeveloperIntelligence = true },
                             onSaveProvider = { profile, key ->
                                 viewModel.updateProvider(profile, key)
                             },

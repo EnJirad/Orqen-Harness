@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navigation & Entry -->
+    <string name="di_title">Developer Intelligence</string>
+    <string name="di_subtitle">Persistent profile, experience memory &amp; adaptive AI</string>
+    <string name="di_settings_entry_title">Developer Intelligence &amp; Memory</string>
+    <string name="di_settings_entry_desc">Profile preferences, experience browser, cross-project review, AI advisor &amp; privacy</string>
+    <string name="di_settings_entry_stats">%1$d preferences · %2$d experiences · %3$d pending review</string>
+
+    <!-- Tabs -->
+    <string name="di_tab_dashboard">Profile</string>
+    <string name="di_tab_experiences">Memory</string>
+    <string name="di_tab_cross_project">Review Queue</string>
+    <string name="di_tab_advisor">AI Advisor</string>
+    <string name="di_tab_controls">Privacy</string>
+
+    <!-- Dashboard & Developer Profile -->
+    <string name="di_profile_status_title">Developer Profile Status</string>
+    <string name="di_profile_active">Learning Active (%1$s)</string>
+    <string name="di_profile_paused">Learning Paused</string>
+    <string name="di_stat_confirmed">Confirmed</string>
+    <string name="di_stat_candidates">Candidates</string>
+    <string name="di_stat_experiences">Experiences</string>
+    <string name="di_stat_storage">Storage</string>
+    <string name="di_last_updated">Last updated: %1$s</string>
+    <string name="di_never_updated">No observations yet</string>
+    <string name="di_confirmed_preferences">Confirmed Preferences</string>
+    <string name="di_pending_candidates">Pending Preference Candidates</string>
+    <string name="di_add_preference">Add Preference</string>
+    <string name="di_edit_preference">Edit Preference</string>
+    <string name="di_pref_category">Category</string>
+    <string name="di_pref_key">Preference key</string>
+    <string name="di_pref_key_hint">e.g. implementation_first</string>
+    <string name="di_pref_value">Preference value</string>
+    <string name="di_pref_value_hint">e.g. Prefer concise implementation over long planning</string>
+    <string name="di_pref_notes">Notes (optional)</string>
+    <string name="di_pref_empty">No learned preferences yet. ORQEN learns gradually from repeated feedback or manual entries.</string>
+    <string name="di_pref_confidence">Confidence %1$d%% · %2$d obs</string>
+    <string name="di_pref_confirm">Confirm</string>
+    <string name="di_pref_edit">Edit</string>
+    <string name="di_pref_delete">Delete</string>
+    <string name="di_learning_activity_title">Learning Activity Timeline</string>
+    <string name="di_learning_activity_empty">No learning events recorded yet.</string>
+
+    <!-- Experience Memory Browser -->
+    <string name="di_search_experiences_hint">Search bugs, root causes, solutions, tags…</string>
+    <string name="di_filter_all">All</string>
+    <string name="di_exp_empty">No experience memories match the current filter.</string>
+    <string name="di_exp_source_project">Project: %1$s</string>
+    <string name="di_exp_reuse_stats">Reused %1$d× (%2$d ok / %3$d failed)</string>
+    <string name="di_exp_detail_title">Experience Details</string>
+    <string name="di_exp_problem">Problem</string>
+    <string name="di_exp_symptoms">Error Symptoms</string>
+    <string name="di_exp_root_cause">Verified Root Cause</string>
+    <string name="di_exp_solution">Solution</string>
+    <string name="di_exp_failed_attempt">Failed Approach Context</string>
+    <string name="di_exp_evidence">Verification Evidence (%1$d)</string>
+    <string name="di_exp_incompatible_envs">Incompatible Environments</string>
+    <string name="di_exp_revoke">Revoke</string>
+    <string name="di_exp_export_json">Export JSON</string>
+
+    <!-- Cross-Project Knowledge Review Queue -->
+    <string name="di_queue_title">Cross-Project Approval Queue</string>
+    <string name="di_queue_subtitle">Review verified experiences before allowing reuse across your other projects.</string>
+    <string name="di_queue_empty">No experiences waiting for cross-project approval.</string>
+    <string name="di_action_approve">Approve</string>
+    <string name="di_action_reject">Reject</string>
+    <string name="di_review_history_title">Cross-Project Review History</string>
+    <string name="di_review_history_empty">No cross-project reviews recorded yet.</string>
+    <string name="di_compatibility_score">Compatibility %1$d%%</string>
+
+    <!-- AI Performance Advisor -->
+    <string name="di_advisor_title">AI Performance Advisor</string>
+    <string name="di_advisor_subtitle">Adapts temperature, token limits, parallelism, and review depth from verified outcomes while preserving manual overrides.</string>
+    <string name="di_advisor_mode">Adaptation Mode</string>
+    <string name="di_advisor_mode_auto">Auto</string>
+    <string name="di_advisor_mode_manual">Manual (Preview Only)</string>
+    <string name="di_advisor_preset">Task Preset</string>
+    <string name="di_advisor_cost_ceiling">Max Cost Ceiling (USD)</string>
+    <string name="di_advisor_preview">Preview Recommendation</string>
+    <string name="di_advisor_apply">Save &amp; Apply Snapshot</string>
+    <string name="di_advisor_save_preview">Save Preview</string>
+    <string name="di_advisor_rec_title">Recommended Configuration</string>
+    <string name="di_advisor_metric_temp">Temperature</string>
+    <string name="di_advisor_metric_tokens">Max Output</string>
+    <string name="di_advisor_metric_agents">Agents / Parallel</string>
+    <string name="di_advisor_metric_verification">Verification</string>
+    <string name="di_advisor_metric_context">Context Budget</string>
+    <string name="di_advisor_metric_memory">Memory Limit</string>
+    <string name="di_advisor_history_title">Configuration History &amp; Rollback</string>
+    <string name="di_advisor_history_empty">No configuration snapshots recorded yet.</string>
+    <string name="di_advisor_rollback">Rollback</string>
+    <string name="di_advisor_applied_badge">Applied</string>
+    <string name="di_advisor_preview_badge">Preview</string>
+    <string name="di_advisor_rolled_back_badge">Rolled Back</string>
+
+    <!-- Privacy & Data Controls -->
+    <string name="di_controls_learning_title">Learning &amp; Sharing Policy</string>
+    <string name="di_controls_enable_learning">Enable Developer Learning</string>
+    <string name="di_controls_enable_learning_desc">Learn preferences and verified engineering lessons from completed tasks.</string>
+    <string name="di_controls_learning_mode">Learning Mode</string>
+    <string name="di_controls_approval_mode">Cross-Project Knowledge Approval</string>
+    <string name="di_controls_global_export">Allow Cross-Project Export</string>
+    <string name="di_controls_global_import">Allow Cross-Project Import</string>
+    <string name="di_controls_project_policies">Project Sharing Policies</string>
+    <string name="di_controls_no_projects">No projects found for per-project sharing overrides.</string>
+    <string name="di_controls_retention_title">Memory Retention</string>
+    <string name="di_controls_max_experiences">Max retained experiences</string>
+    <string name="di_controls_retention_days">Retention window (days)</string>
+    <string name="di_controls_save_policy">Save Policy</string>
+    <string name="di_controls_data_title">Data Ownership &amp; Cleanup</string>
+    <string name="di_controls_export_all">Export Developer Knowledge (JSON)</string>
+    <string name="di_controls_clear_project">Clear Project Experiences</string>
+    <string name="di_controls_delete_all">Delete All Developer Memories</string>
+    <string name="di_controls_delete_all_title">Delete all developer memories?</string>
+    <string name="di_controls_delete_all_desc">This permanently removes all stored developer preferences and experience memories for this owner. Project source files are unaffected.</string>
+    <string name="di_controls_clear_project_title">Clear project experiences?</string>
+    <string name="di_controls_clear_project_desc">Remove all learned experience records originating from project %1$s.</string>
+    <string name="di_export_dialog_title">Exported Developer Knowledge</string>
+    <string name="di_copy_json">Copy JSON</string>
+    <string name="di_copied_toast">Copied to clipboard</string>
+    <string name="di_close">Close</string>
+    <string name="di_refresh">Refresh</string>
+    <string name="di_back">Back</string>
+</resources>

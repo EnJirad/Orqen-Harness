@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navigation & Entry -->
+    <string name="di_title">ปัญญาประดิษฐ์นักพัฒนา</string>
+    <string name="di_subtitle">โปรไฟล์ถาวร คลังประสบการณ์ และการปรับแต่ง AI อัตโนมัติ</string>
+    <string name="di_settings_entry_title">Developer Intelligence &amp; Memory</string>
+    <string name="di_settings_entry_desc">โปรไฟล์ความชอบ คลังประสบการณ์ คิวอนุมัติข้ามโปรเจกต์ ที่ปรึกษา AI และความเป็นส่วนตัว</string>
+    <string name="di_settings_entry_stats">%1$d ความชอบ · %2$d ประสบการณ์ · %3$d รอตรวจสอบ</string>
+
+    <!-- Tabs -->
+    <string name="di_tab_dashboard">โปรไฟล์</string>
+    <string name="di_tab_experiences">ความจำ</string>
+    <string name="di_tab_cross_project">คิวอนุมัติ</string>
+    <string name="di_tab_advisor">ที่ปรึกษา AI</string>
+    <string name="di_tab_controls">ความเป็นส่วนตัว</string>
+
+    <!-- Dashboard & Developer Profile -->
+    <string name="di_profile_status_title">สถานะโปรไฟล์นักพัฒนา</string>
+    <string name="di_profile_active">เปิดการเรียนรู้ (%1$s)</string>
+    <string name="di_profile_paused">หยุดการเรียนรู้ชั่วคราว</string>
+    <string name="di_stat_confirmed">ยืนยันแล้ว</string>
+    <string name="di_stat_candidates">รอยืนยัน</string>
+    <string name="di_stat_experiences">ประสบการณ์</string>
+    <string name="di_stat_storage">พื้นที่ใช้งาน</string>
+    <string name="di_last_updated">อัปเดตล่าสุด: %1$s</string>
+    <string name="di_never_updated">ยังไม่มีข้อมูลที่เรียนรู้</string>
+    <string name="di_confirmed_preferences">ความชอบที่ยืนยันแล้ว</string>
+    <string name="di_pending_candidates">ความชอบที่รอการยืนยัน</string>
+    <string name="di_add_preference">เพิ่มความชอบ</string>
+    <string name="di_edit_preference">แก้ไขความชอบ</string>
+    <string name="di_pref_category">หมวดหมู่</string>
+    <string name="di_pref_key">คีย์ความชอบ</string>
+    <string name="di_pref_key_hint">เช่น implementation_first</string>
+    <string name="di_pref_value">ค่าความชอบ</string>
+    <string name="di_pref_value_hint">เช่น ชอบลงมือเขียนโค้ดจริงมากกว่าอธิบายยาว</string>
+    <string name="di_pref_notes">หมายเหตุ (ไม่บังคับ)</string>
+    <string name="di_pref_empty">ยังไม่มีความชอบที่เรียนรู้ ระบบจะค่อยๆ เรียนรู้จากการใช้งานจริงหรือการเพิ่มด้วยตนเอง</string>
+    <string name="di_pref_confidence">ความมั่นใจ %1$d%% · %2$d ครั้ง</string>
+    <string name="di_pref_confirm">ยืนยัน</string>
+    <string name="di_pref_edit">แก้ไข</string>
+    <string name="di_pref_delete">ลบ</string>
+    <string name="di_learning_activity_title">ไทม์ไลน์กิจกรรมการเรียนรู้</string>
+    <string name="di_learning_activity_empty">ยังไม่มีประวัติกิจกรรมการเรียนรู้</string>
+
+    <!-- Experience Memory Browser -->
+    <string name="di_search_experiences_hint">ค้นหาบั๊ก สาเหตุ วิธีแก้ หรือแท็ก…</string>
+    <string name="di_filter_all">ทั้งหมด</string>
+    <string name="di_exp_empty">ไม่พบข้อมูลประสบการณ์ตามตัวกรองที่เลือก</string>
+    <string name="di_exp_source_project">โปรเจกต์: %1$s</string>
+    <string name="di_exp_reuse_stats">นำกลับมาใช้ %1$d ครั้ง (สำเร็จ %2$d / ไม่สำเร็จ %3$d)</string>
+    <string name="di_exp_detail_title">รายละเอียดประสบการณ์</string>
+    <string name="di_exp_problem">ปัญหา</string>
+    <string name="di_exp_symptoms">อาการหรือข้อความผิดพลาด</string>
+    <string name="di_exp_root_cause">สาเหตุที่ยืนยันแล้ว</string>
+    <string name="di_exp_solution">วิธีแก้ไข</string>
+    <string name="di_exp_failed_attempt">บริบทของแนวทางที่ไม่สำเร็จ</string>
+    <string name="di_exp_evidence">หลักฐานการตรวจสอบ (%1$d)</string>
+    <string name="di_exp_incompatible_envs">สภาพแวดล้อมที่ไม่รองรับ</string>
+    <string name="di_exp_revoke">เพิกถอน</string>
+    <string name="di_exp_export_json">ส่งออก JSON</string>
+
+    <!-- Cross-Project Knowledge Review Queue -->
+    <string name="di_queue_title">คิวอนุมัติความรู้ข้ามโปรเจกต์</string>
+    <string name="di_queue_subtitle">ตรวจสอบประสบการณ์ที่ผ่านการยืนยันก่อนอนุญาตให้นำไปใช้กับโปรเจกต์อื่นของคุณ</string>
+    <string name="di_queue_empty">ไม่มีประสบการณ์ที่รอการอนุมัติข้ามโปรเจกต์</string>
+    <string name="di_action_approve">อนุมัติ</string>
+    <string name="di_action_reject">ปฏิเสธ</string>
+    <string name="di_review_history_title">ประวัติการตรวจสอบข้ามโปรเจกต์</string>
+    <string name="di_review_history_empty">ยังไม่มีประวัติการตรวจสอบข้ามโปรเจกต์</string>
+    <string name="di_compatibility_score">ความเข้ากันได้ %1$d%%</string>
+
+    <!-- AI Performance Advisor -->
+    <string name="di_advisor_title">AI Performance Advisor</string>
+    <string name="di_advisor_subtitle">ปรับอุณหภูมิ โควต้าโทเค็น การทำงานขนาน และระดับการตรวจสอบจากผลลัพธ์จริงโดยคงค่าที่ตั้งเองไว้</string>
+    <string name="di_advisor_mode">โหมดการปรับแต่ง</string>
+    <string name="di_advisor_mode_auto">อัตโนมัติ</string>
+    <string name="di_advisor_mode_manual">กำหนดเอง (ดูตัวอย่างเท่านั้น)</string>
+    <string name="di_advisor_preset">รูปแบบงาน</string>
+    <string name="di_advisor_cost_ceiling">เพดานค่าใช้จ่ายสูงสุด (USD)</string>
+    <string name="di_advisor_preview">ดูตัวอย่างคำแนะนำ</string>
+    <string name="di_advisor_apply">บันทึกและใช้งาน</string>
+    <string name="di_advisor_save_preview">บันทึกตัวอย่าง</string>
+    <string name="di_advisor_rec_title">การตั้งค่าที่แนะนำ</string>
+    <string name="di_advisor_metric_temp">Temperature</string>
+    <string name="di_advisor_metric_tokens">Max Output</string>
+    <string name="di_advisor_metric_agents">เอเจนต์ / ขนาน</string>
+    <string name="di_advisor_metric_verification">ระดับการตรวจสอบ</string>
+    <string name="di_advisor_metric_context">งบบริบท</string>
+    <string name="di_advisor_metric_memory">จำนวนความจำ</string>
+    <string name="di_advisor_history_title">ประวัติการตั้งค่าและการย้อนกลับ</string>
+    <string name="di_advisor_history_empty">ยังไม่มีประวัติการบันทึกการตั้งค่า</string>
+    <string name="di_advisor_rollback">ย้อนกลับ</string>
+    <string name="di_advisor_applied_badge">ใช้งานแล้ว</string>
+    <string name="di_advisor_preview_badge">ตัวอย่าง</string>
+    <string name="di_advisor_rolled_back_badge">ย้อนกลับแล้ว</string>
+
+    <!-- Privacy & Data Controls -->
+    <string name="di_controls_learning_title">นโยบายการเรียนรู้และการแชร์</string>
+    <string name="di_controls_enable_learning">เปิดใช้งานการเรียนรู้ของนักพัฒนา</string>
+    <string name="di_controls_enable_learning_desc">เรียนรู้ความชอบและประสบการณ์ทางวิศวกรรมที่ผ่านการตรวจสอบแล้วจากงานที่เสร็จสมบูรณ์</string>
+    <string name="di_controls_learning_mode">โหมดการเรียนรู้</string>
+    <string name="di_controls_approval_mode">การอนุมัติความรู้ข้ามโปรเจกต์</string>
+    <string name="di_controls_global_export">อนุญาตส่งออกความรู้ข้ามโปรเจกต์</string>
+    <string name="di_controls_global_import">อนุญาตนำเข้าความรู้ข้ามโปรเจกต์</string>
+    <string name="di_controls_project_policies">นโยบายการแชร์รายโปรเจกต์</string>
+    <string name="di_controls_no_projects">ยังไม่มีโปรเจกต์สำหรับกำหนดนโยบายรายโปรเจกต์</string>
+    <string name="di_controls_retention_title">การเก็บรักษาความจำ</string>
+    <string name="di_controls_max_experiences">จำนวนประสบการณ์สูงสุด</string>
+    <string name="di_controls_retention_days">ระยะเวลาเก็บรักษา (วัน)</string>
+    <string name="di_controls_save_policy">บันทึกนโยบาย</string>
+    <string name="di_controls_data_title">ความเป็นเจ้าของข้อมูลและการล้างข้อมูล</string>
+    <string name="di_controls_export_all">ส่งออกความรู้นักพัฒนา (JSON)</string>
+    <string name="di_controls_clear_project">ล้างประสบการณ์เฉพาะโปรเจกต์</string>
+    <string name="di_controls_delete_all">ลบความจำนักพัฒนาทั้งหมด</string>
+    <string name="di_controls_delete_all_title">ลบความจำนักพัฒนาทั้งหมดหรือไม่?</string>
+    <string name="di_controls_delete_all_desc">การดำเนินการนี้จะลบความชอบและประสบการณ์ทั้งหมดของเจ้าของบัญชีนี้อย่างถาวร โดยไม่กระทบไฟล์โค้ดของโปรเจกต์</string>
+    <string name="di_controls_clear_project_title">ล้างประสบการณ์ของโปรเจกต์หรือไม่?</string>
+    <string name="di_controls_clear_project_desc">ลบข้อมูลประสบการณ์ทั้งหมดที่มาจากโปรเจกต์ %1$s</string>
+    <string name="di_export_dialog_title">ข้อมูลความรู้นักพัฒนาที่ส่งออก</string>
+    <string name="di_copy_json">คัดลอก JSON</string>
+    <string name="di_copied_toast">คัดลอกไปยังคลิปบอร์ดแล้ว</string>
+    <string name="di_close">ปิด</string>
+    <string name="di_refresh">รีเฟรช</string>
+    <string name="di_back">ย้อนกลับ</string>
+</resources>
