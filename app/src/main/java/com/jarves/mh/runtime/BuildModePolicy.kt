@@ -1,18 +1,63 @@
 package com.jarves.mh.runtime
 
 /**
- * "Build APK on GitHub" is exclusive. While it is enabled, no agent may assemble or test the
- * Android project through the on-device toolchain — the build happens in GitHub Actions and the
- * APK is downloaded back. Without this guard an agent could simply run `./gradlew assembleDebug`
- * and bypass the Owner's choice entirely.
+ * "Build APK on GitHub" is exclusive. While it is enabled, no agent may compile, assemble,
+ * bundle, lint, or test the Android project through the on-device Gradle toolchain — all Android
+ * builds and verification happen on GitHub Actions (`.github/workflows/gradle-build.yml` or the
+ * repository's Android workflow), where logs and errors are inspected and the resulting APK is
+ * downloaded back.
+ *
+ * Even for older projects that previously ran local Gradle builds, enabling this switch takes
+ * immediate precedence and blocks local Gradle execution on the device to protect phone CPU/RAM.
  */
 object BuildModePolicy {
     @Volatile
     var githubOnly: Boolean = false
 
-    private val LOCAL_ANDROID_BUILD = Regex(
-        """(?i)(^|[\s;&|])(\./)?gradlew?\b.*\b(assemble\w*|bundle\w*|install\w*debug|test\w*|check|lint\w*)\b""",
+    /**
+     * Matches any invocation of `gradle` or `./gradlew` (including `bash gradlew`, `sh ./gradlew`,
+     * `/usr/bin/gradle`, `timeout 15m gradle ...`, etc.) while never blocking `git`, `gh`, or file
+     * inspection commands that merely mention `build.gradle.kts` as a filename.
+     */
+    private val LOCAL_GRADLE_INVOCATION = Regex(
+        """(?i)(^|[\s;&|()'"`])((/[\w./-]+/)?(\./)?gradlew?)(?=\s|$|['"`])""",
     )
 
-    fun blocksLocalAndroidBuild(command: String): Boolean = githubOnly && LOCAL_ANDROID_BUILD.containsMatchIn(command)
+    fun blocksLocalAndroidBuild(command: String): Boolean {
+        if (!githubOnly) return false
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return false
+        // Split chained shell commands (&&, ||, ;, |, newline) so `cat app/build.gradle.kts` or
+        // `git add gradle-build.yml` is never falsely blocked, while any actual `gradle` /
+        // `./gradlew` command segment (including `timeout 15m gradle ...` or `bash ./gradlew ...`)
+        // is strictly blocked.
+        val segments = trimmed.split(Regex("""\s*(?:&&|\|\||;|\||\n)\s*"""))
+        return segments.any { segment ->
+            val cleaned = segment
+                .replace(Regex("""^(?:timeout\s+\S+\s+|env\s+(?:\w+=\S+\s+)*|bash\s+-c\s+['"]?|sh\s+-c\s+['"]?|bash\s+|sh\s+)+""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            LOCAL_GRADLE_INVOCATION.containsMatchIn(cleaned) &&
+                !cleaned.startsWith("git ", ignoreCase = true) &&
+                !cleaned.startsWith("gh ", ignoreCase = true) &&
+                !cleaned.startsWith("cat ", ignoreCase = true) &&
+                !cleaned.startsWith("ls ", ignoreCase = true) &&
+                !cleaned.startsWith("grep ", ignoreCase = true) &&
+                !cleaned.startsWith("rg ", ignoreCase = true) &&
+                !cleaned.startsWith("echo ", ignoreCase = true) &&
+                !cleaned.startsWith("head ", ignoreCase = true) &&
+                !cleaned.startsWith("tail ", ignoreCase = true) &&
+                !cleaned.startsWith("sed ", ignoreCase = true)
+        }
+    }
+
+    fun githubOnlyPromptInstructions(): String = """
+        STRICT BUILD POLICY — "Build APK on GitHub" IS ENABLED:
+        - Check this setting FIRST before running any build or test command, including for existing/older projects that previously built locally.
+        - NEVER run `gradle` or `./gradlew` on this device (not for assembleDebug, build, compile, lint, or unit tests). Local Gradle execution is strictly forbidden to protect device CPU/RAM.
+        - Build and verify EXCLUSIVELY on GitHub Actions:
+          1. Ensure `.github/workflows/gradle-build.yml` (or the repository's existing Android Actions workflow) is present and valid.
+          2. Commit and push your changes to GitHub so GitHub Actions runs the build and tests remotely.
+          3. Inspect the GitHub Actions run status, logs, and any build/test errors directly from GitHub Actions (`gh run list`, `gh run view --log-failed`, or GitHub REST API) and fix errors based on those remote CI logs.
+          4. Once GitHub Actions succeeds, let ORQEN download the built APK artifact for installation.
+    """.trimIndent()
 }

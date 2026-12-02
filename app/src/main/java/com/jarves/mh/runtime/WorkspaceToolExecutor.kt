@@ -795,9 +795,10 @@ class WorkspaceToolExecutor(
                             startedAtMs = started,
                             completedAtMs = System.currentTimeMillis(),
                             exitCode = 1,
-                            stderr = "Blocked: 'Build APK on GitHub' is enabled, so Android builds and tests run in " +
-                                "GitHub Actions, not on this device. Do not run Gradle locally. Report the change as " +
-                                "ready and let ORQEN trigger the CI build (or ask the Owner to turn the setting off).",
+                            stderr = "Blocked: 'Build APK on GitHub' is enabled — local Gradle builds/tests on this device are " +
+                                "strictly forbidden (even for existing projects). Switch immediately to GitHub Actions: ensure " +
+                                ".github/workflows/gradle-build.yml exists, push to GitHub, inspect GitHub Actions run logs and " +
+                                "errors remotely, and let GitHub Actions build the APK.",
                             success = false,
                             isBuildCommand = true,
                         ),

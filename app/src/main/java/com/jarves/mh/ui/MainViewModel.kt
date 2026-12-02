@@ -581,6 +581,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var teamCycleJob: kotlinx.coroutines.Job? = null
     private var autoResumeJob: kotlinx.coroutines.Job? = null
     private var consecutiveAutoResumeCount: Int = 0
+    @Volatile private var hasEnteredProjectThisSession: Boolean = false
+    @Volatile private var sawNetworkLost: Boolean = false
     private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<AgentSlot, kotlinx.coroutines.Job>()
     private val pendingTeamDirectives = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val teamProjectChats = mutableMapOf<String, MutableList<GroupChatMessage>>()
@@ -3937,8 +3939,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             getApplication<Application>().getSystemService(ConnectivityManager::class.java)
         }.getOrNull() ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: android.net.Network) {
+                sawNetworkLost = true
+            }
+
             override fun onAvailable(network: android.net.Network) {
-                resumeAfterNetworkReturned()
+                // Ignore the initial onAvailable() fired immediately upon app launch; only auto-resume
+                // after a real network drop AND only for the project currently open on screen.
+                if (sawNetworkLost) {
+                    sawNetworkLost = false
+                    resumeAfterNetworkReturned()
+                }
             }
         }
         val registered = runCatching {
@@ -3981,25 +3992,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val label = interrupted.first().localizedLabel(getApplication())
                 _state.update { it.copy(toastMessage = str(R.string.vm_stack_resume_after_network, label)) }
             }
-            if (!state.teamIsRunning && !state.isRunning) {
+            val isInsideOpenProject = hasEnteredProjectThisSession &&
+                state.teamScreenMode == TeamScreenMode.DASHBOARD &&
+                state.activeTeamProject != null
+            if (isInsideOpenProject && !state.teamIsRunning && !state.isRunning) {
                 if (state.teamIsPaused) {
                     runCatching { resumeTeamWork() }
                 } else if (state.teamContinuousConfig.autoResume) {
                     val activeProj = state.activeTeamProject
                     if (activeProj != null) {
                         val recoverable = withContext(Dispatchers.IO) {
-                            orqenTaskStore.listTasksForProject(activeProj.id).firstOrNull { t ->
-                                !t.ownerStopRequested && !t.pauseRequested &&
-                                    t.status in setOf(
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
-                                    ) &&
-                                    !autonomousSupervisorEngine.isHardOwnerBlock(t) &&
-                                    orqenTaskStore.listStepsForTask(t.taskId).isNotEmpty()
-                            }
+                            findRecoverableTaskForProject(activeProj.id)
                         }
                         if (recoverable != null) {
                             activeSupervisedTaskId = recoverable.taskId
@@ -4630,8 +4633,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openTeamProject(project: Project) {
+        hasEnteredProjectThisSession = true
         selectTeamProject(project)
         _state.update { it.copy(teamScreenMode = TeamScreenMode.DASHBOARD) }
+        maybeAutoResumeOpenedProject(project)
+    }
+
+    private fun findRecoverableTaskForProject(projectId: String): com.jarves.mh.multiagent.persistence.TaskEntity? {
+        return orqenTaskStore.listTasksForProject(projectId).firstOrNull { t ->
+            !t.ownerStopRequested && !t.pauseRequested &&
+                t.status in setOf(
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+                ) &&
+                !autonomousSupervisorEngine.isHardOwnerBlock(t) &&
+                orqenTaskStore.listStepsForTask(t.taskId).isNotEmpty()
+        }
+    }
+
+    /**
+     * Resumes an unfinished/interrupted task ONLY for the specific project the user just opened.
+     * Opening the app itself never starts background projects; work resumes only after entering
+     * that project's dashboard.
+     */
+    private fun maybeAutoResumeOpenedProject(project: Project) {
+        val state = _state.value
+        if (!state.teamContinuousConfig.autoResume) return
+        if (state.teamIsRunning || state.teamIsPaused) return
+        if (state.teamAgents.none { it.config.isEnabled }) return
+
+        viewModelScope.launch {
+            val recoverable = withContext(Dispatchers.IO) {
+                findRecoverableTaskForProject(project.id)
+            } ?: return@launch
+            // Verify user is still inside this exact project and nothing else started in the meantime
+            val cur = _state.value
+            if (cur.teamScreenMode != TeamScreenMode.DASHBOARD ||
+                cur.activeTeamProject?.id != project.id ||
+                cur.teamIsRunning || cur.teamIsPaused
+            ) {
+                return@launch
+            }
+            activeSupervisedTaskId = recoverable.taskId
+            appendProjectTeamMessage(
+                projectId = project.id,
+                senderSlot = AgentSlot.AGENT_1,
+                senderName = agentNameFor(AgentSlot.AGENT_1),
+                text = if (isThaiUiLanguage()) {
+                    "พบงานที่ค้างไว้ในโปรเจกต์ '${project.name}' (${recoverable.taskId}) — กำลังกลับมาทำงานต่อจากจุดล่าสุดอัตโนมัติครับ"
+                } else {
+                    "Found unfinished work in '${project.name}' (${recoverable.taskId}) — resuming automatically from the latest checkpoint."
+                },
+                messageType = GroupMessageType.PROGRESS_UPDATE,
+                workStatus = "Working",
+            )
+            resumeTeamWork()
+        }
     }
 
     fun createTeamProject(name: String) {
@@ -8044,6 +8104,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun maybeScheduleAutoResumeForProject(project: Project, taskId: String?) {
         if (!_state.value.teamContinuousConfig.autoResume) return
         if (_state.value.teamIsPaused) return
+        if (!hasEnteredProjectThisSession || _state.value.teamScreenMode != TeamScreenMode.DASHBOARD) return
+        if (_state.value.activeTeamProject?.id != project.id) return
         if (taskId.isNullOrBlank()) return
         val maxAutoResumes = 8
         autoResumeJob?.cancel()
@@ -9647,9 +9709,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return@withContext publishCanonicalApk(existingApk)
         }
 
-        // GitHub Actions mode is exclusive. A CI failure is reported as a build failure; it never
-        // silently continues with the local PRoot toolchain.
-        if (_state.value.buildApkOnGitHub) {
+        // GitHub Actions mode is exclusive. Even for older projects that previously built locally,
+        // when 'Build APK on GitHub' is enabled we NEVER build on the device — only on GitHub Actions.
+        val githubOnlyMode = _state.value.buildApkOnGitHub || com.jarves.mh.runtime.BuildModePolicy.githubOnly
+        if (githubOnlyMode) {
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = true
             withContext(Dispatchers.Main.immediate) {
                 appendAgentLiveLog(
                     AgentSlot.AGENT_1,

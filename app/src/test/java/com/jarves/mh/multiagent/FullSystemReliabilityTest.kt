@@ -179,4 +179,30 @@ class FullSystemReliabilityTest {
         assertFalse(WorkspacePathValidator.isPathInsideRoot(ws, "../../etc/passwd"))
         assertFalse(WorkspacePathValidator.isPathInsideRoot(ws, "/etc/passwd"))
     }
+
+    // G. Exclusive GitHub Actions build policy blocks ALL local Gradle invocations when enabled
+    @Test
+    fun githubOnlyBuildPolicyBlocksAllLocalGradleAndUpdatesWorkspacePrompt() {
+        val prev = com.jarves.mh.runtime.BuildModePolicy.githubOnly
+        try {
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = true
+            assertTrue(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("./gradlew assembleDebug"))
+            assertTrue(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("gradle build"))
+            assertTrue(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("timeout 15m gradle --no-daemon assembleOnlineDebug"))
+            assertTrue(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("bash ./gradlew testDebugUnitTest"))
+            assertTrue(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("git status && ./gradlew compileDebugKotlin"))
+
+            // Non-Gradle inspection / GitHub CLI commands MUST remain allowed
+            assertFalse(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("git add .github/workflows/gradle-build.yml"))
+            assertFalse(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("gh run view --log-failed 12345"))
+            assertFalse(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("cat app/build.gradle.kts"))
+            assertFalse(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("grep -n assembleDebug app/build.gradle.kts"))
+
+            // When githubOnly is false, local Gradle is permitted again
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = false
+            assertFalse(com.jarves.mh.runtime.BuildModePolicy.blocksLocalAndroidBuild("./gradlew assembleDebug"))
+        } finally {
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = prev
+        }
+    }
 }
