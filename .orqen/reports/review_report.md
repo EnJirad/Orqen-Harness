@@ -35,3 +35,18 @@ Inspected all Part 3 changes (commits `221b452` and `0178d9f`, currently live on
 - **Changed Files**: .orqen/last-build.tsv, .orqen/verification-ledger.tsv, .orqen_chat.json
 - **Notes**: Reviewer mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line.
 
+## Review #5 (Step `step-cf9b54c4`)
+- **Verdict**: `REVIEW_REJECTED`
+- **Changed Files**: .orqen/last-build.tsv, .orqen/verification-ledger.tsv
+- **Notes**: Reviewer mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line.
+
+## Review #6 (Step `step-e7b0d750`)
+- **Verdict**: `REVIEW_REJECTED`
+- **Changed Files**: .orqen/last-build.tsv, .orqen/verification-ledger.tsv
+- **Notes**: Completed 32 tool-assisted turn(s) (37 tool execution(s)). Build runs: 0/1 passed.
+
+## Review #7 (Step `step-e7b0d750`)
+- **Verdict**: `REVIEW_REJECTED`
+- **Changed Files**: .orqen/last-build.tsv, .orqen/verification-ledger.tsv
+- **Notes**: Reviewer output did not include an explicit approval.
+
