@@ -440,6 +440,7 @@ class SharedWorkspaceExecutionService(
         agentId = agentId,
         fileLockManager = fileLockManager,
         mcpToolInvoker = if (permissions.allowMcpTools) mcpToolInvoker else null,
+        permissions = permissions,
     )
 
     /**

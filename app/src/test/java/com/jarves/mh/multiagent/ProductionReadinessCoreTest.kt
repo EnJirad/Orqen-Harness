@@ -39,6 +39,7 @@ import com.jarves.mh.runtime.AgentExecutionPermissions
 import com.jarves.mh.runtime.AgentPermissionGuard
 import com.jarves.mh.runtime.CommandExecutionResult
 import com.jarves.mh.runtime.ExecutionAgentRole
+import com.jarves.mh.runtime.SharedWorkspaceExecutionService
 import com.jarves.mh.runtime.ToolPermissionDecision
 import com.jarves.mh.runtime.WorkspaceCommandRunner
 import com.jarves.mh.runtime.WorkspaceToolExecutor
@@ -480,7 +481,7 @@ class ProductionReadinessCoreTest {
             failedAgent = devAgent,
             executionId = "exec-500",
             error = ClassifiedError(
-                category = ExecutionErrorCategory.SERVER_ERROR,
+                category = ExecutionErrorCategory.NETWORK_ERROR,
                 retryable = true,
                 httpStatusCode = 500,
                 message = "HTTP 500 Internal Server Error",
@@ -656,6 +657,48 @@ class ProductionReadinessCoreTest {
             assertEquals(StepStatus.COMPLETED, restoredSteps[0].status)
             assertEquals("Done cleanly", restoredSteps[0].outputSummary)
             assertEquals(StepStatus.RUNNING, restoredSteps[1].status)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sharedWorkspaceExecutionServiceForwardsFullPermissionPolicyToToolExecutor(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("orqen-shared-svc-perms").toFile()
+        try {
+            val sampleFile = File(dir, "sample.txt").apply { writeText("hello") }
+            val service = SharedWorkspaceExecutionService(
+                workspaceDir = dir,
+                projectSlug = "test-proj",
+            )
+
+            // 1. Chat mode has allowWorkspaceTools = false -> read_file must be blocked
+            val chatExecutor = service.createToolExecutor(
+                permissions = AgentPermissionGuard.forChatMode(),
+                agentId = "chat-agent",
+            )
+            val (chatReadEvidence, _, _) = chatExecutor.executeTool(
+                toolName = "read_file",
+                argsJson = """{"path":"sample.txt"}""",
+            )
+            assertFalse("Chat mode must block read_file via forwarded permissions", chatReadEvidence.success)
+            assertTrue(chatReadEvidence.stderr.contains("disabled", ignoreCase = true) || chatReadEvidence.stderr.contains("denied", ignoreCase = true))
+
+            // 2. Developer with allowFileDeletion = false -> delete_file must be blocked even though readOnly = false
+            val noDeletePerms = AgentPermissionGuard.forTaskExecution(
+                role = ExecutionAgentRole.DEVELOPER,
+                allowDelete = false,
+            )
+            val devExecutor = service.createToolExecutor(
+                permissions = noDeletePerms,
+                agentId = "dev-agent",
+            )
+            val (deleteEvidence, _, _) = devExecutor.executeTool(
+                toolName = "delete_file",
+                argsJson = """{"path":"sample.txt"}""",
+            )
+            assertFalse("allowFileDeletion=false must block delete_file", deleteEvidence.success)
+            assertTrue("File must still exist on disk", sampleFile.exists())
         } finally {
             dir.deleteRecursively()
         }

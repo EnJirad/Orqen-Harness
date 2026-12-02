@@ -287,9 +287,10 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
     override suspend fun fetchOfficialQuota(config: ProviderConfig, apiKey: String): OfficialQuota = withContext(Dispatchers.IO) {
         val base = config.baseUrl.trim().trimEnd('/')
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+        var conn: HttpURLConnection? = null
         try {
             val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "OPTIONS"
                 connectTimeout = 8_000
                 readTimeout = 8_000
@@ -325,6 +326,8 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
                 isAvailable = false,
                 unavailableReason = "Could not check quota: ${e.message}",
             )
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
