@@ -64,6 +64,17 @@ object ReviewProtocol {
         RegexOption.IGNORE_CASE,
     )
     private val REJECTED_TOKEN = Regex("""\b(REVIEW_REJECTED|CHANGES_REQUESTED)\b""", RegexOption.IGNORE_CASE)
+    private val SENTENCE_SPLIT_IN_LINE = Regex("""[.!?]\s+""")
+    private val VERDICT_LABEL_PREFIX = Regex(
+        """^(?:(?:final|review)\s+)?(?:verdict|status|outcome|result)[*`_]*\s*[:—–-]\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val REJECTION_VERDICT_PREFIX = Regex(
+        """^(REVIEW_REJECTED|CHANGES_REQUESTED)(?![\p{L}\p{N}_])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CLOSING_INLINE_DECORATION = Regex("""^[*`_]+""")
+    private val REASON_SEPARATOR = Regex("""^[:—–-]\s*""")
     private val FENCED_BLOCK = Regex("```(?:json)?\\s*(.*?)```", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val JSON_STATUS = Regex(
         """["']?status["']?\s*:\s*["'](APPROVED|REJECTED|NEEDS_INFO|TIMEOUT|ERROR|CANCELLED)["']""",
@@ -75,7 +86,10 @@ object ReviewProtocol {
      *
      * Rules, in order:
      *  1. An explicit structured `{"status":"..."}` block always wins.
-     *  2. Any rejection token anywhere means NOT approved (rejection is safe to honour).
+     *  2. Any explicit standalone/verdict-position rejection token (`REVIEW_REJECTED` /
+     *     `CHANGES_REQUESTED` at the start of a line, sentence, or `Verdict:` field) means NOT
+     *     approved, even if `REVIEW_APPROVED` also appears. Mid-sentence or inline-code prose
+     *     mentions (e.g. "fixes false `CHANGES_REQUESTED` rework loops") do not trigger rejection.
      *  3. Approval requires a standalone `REVIEW_APPROVED` line, outside code fences, and outside
      *     any echoed prompt section.
      */
@@ -99,13 +113,7 @@ object ReviewProtocol {
 
         val visible = stripEchoAndCode(raw)
 
-        REJECTED_TOKEN.find(visible)?.let { match ->
-            val reason = visible.substring(match.range.last + 1)
-                .lineSequence()
-                .firstOrNull { it.isNotBlank() }
-                ?.trim()
-                ?.take(400)
-                .orEmpty()
+        extractStandaloneRejection(visible)?.let { reason ->
             return ParsedReview(
                 approved = false,
                 blocked = false,
@@ -129,6 +137,64 @@ object ReviewProtocol {
                 "Reviewer output did not include an explicit approval."
             },
         )
+    }
+
+    /**
+     * Extracts a rejection reason only when `REVIEW_REJECTED` or `CHANGES_REQUESTED` appears in
+     * explicit verdict position (start of a line/sentence or after a `Verdict:`/`Status:` label)
+     * and either stands alone or introduces a reason with `:`, `-`, `—`, `–`, or `(`.
+     *
+     * This prevents prose/inline-code mentions in a passing review summary (such as
+     * ``"fixed false `CHANGES_REQUESTED` rework loops"``) from fabricating a rejection verdict.
+     */
+    private fun extractStandaloneRejection(visible: String): String? {
+        val lines = visible.lines()
+        for (lineIdx in lines.indices) {
+            val line = lines[lineIdx]
+            if (!REJECTED_TOKEN.containsMatchIn(line)) continue
+
+            val candidateOffsets = buildList {
+                add(0)
+                for (split in SENTENCE_SPLIT_IN_LINE.findAll(line)) {
+                    add(split.range.last + 1)
+                }
+            }
+
+            for (offset in candidateOffsets) {
+                val candidate = line.substring(offset).trim()
+                if (candidate.isEmpty()) continue
+
+                var body = candidate.replace(LEADING_DECORATION, "")
+                val strippedLabel = body.replace(VERDICT_LABEL_PREFIX, "")
+                if (strippedLabel.length != body.length) {
+                    body = strippedLabel.replace(LEADING_DECORATION, "")
+                }
+
+                val tokenMatch = REJECTION_VERDICT_PREFIX.find(body) ?: continue
+                val afterToken = body.substring(tokenMatch.range.last + 1)
+                val rest = afterToken.replace(CLOSING_INLINE_DECORATION, "").trim()
+
+                if (rest.isEmpty() || rest.none { it.isLetterOrDigit() }) {
+                    return "Reviewer rejected the work."
+                }
+                if (REASON_SEPARATOR.containsMatchIn(rest)) {
+                    val inlineReason = rest.replace(REASON_SEPARATOR, "").trim()
+                    if (inlineReason.isNotBlank()) {
+                        return inlineReason.take(400)
+                    }
+                    val nextLineReason = lines.drop(lineIdx + 1)
+                        .firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        ?.take(400)
+                        .orEmpty()
+                    return nextLineReason.ifBlank { "Reviewer rejected the work." }
+                }
+                if (rest.startsWith("(")) {
+                    return rest.take(400)
+                }
+            }
+        }
+        return null
     }
 
     /**

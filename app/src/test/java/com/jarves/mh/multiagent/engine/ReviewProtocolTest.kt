@@ -60,6 +60,40 @@ class ReviewProtocolTest {
     }
 
     @Test
+    fun proseAndInlineCodeRejectionMentionsDoNotOverrideStandaloneApproval() {
+        val summary = """
+            Verified commit 071bf0c on GitHub Actions CI run 46996080004 (success):
+            - Failed parallel review calls now route to recovery instead of creating false `CHANGES_REQUESTED` rework loops.
+            - `persistStepVerificationEvidence` no longer records fake `REVIEW_REJECTED` entries on HTTP 402.
+            `CHANGES_REQUESTED` rework loops are eliminated by guarding `out.success &&`.
+
+            REVIEW_APPROVED
+        """.trimIndent()
+        val parsed = ReviewProtocol.parse(summary)
+        assertTrue("prose/inline-code mentions of rejection tokens must not falsify approval", parsed.approved)
+        assertFalse(parsed.blocked)
+    }
+
+    @Test
+    fun explicitVerdictPositionRejectionsStillRejectAcrossFormats() {
+        val labeled = ReviewProtocol.parse("- **Verdict**: `REVIEW_REJECTED`\nREVIEW_APPROVED")
+        assertFalse("labeled verdict rejection must still win", labeled.approved)
+        assertFalse(labeled.blocked)
+
+        val inlineSentence = ReviewProtocol.parse("Checked Foo.kt. REVIEW_REJECTED: missing null check in MainViewModel.kt. Please guard state.")
+        assertFalse(inlineSentence.approved)
+        assertEquals("missing null check in MainViewModel.kt. Please guard state.", inlineSentence.reason)
+
+        val multiline = ReviewProtocol.parse("CHANGES_REQUESTED:\n- Add regression test for null payload")
+        assertFalse(multiline.approved)
+        assertEquals("- Add regression test for null payload", multiline.reason)
+
+        val severityTagged = ReviewProtocol.parse("CHANGES_REQUESTED (HIGH): broken import in Bar.kt")
+        assertFalse(severityTagged.approved)
+        assertTrue(severityTagged.reason.orEmpty().contains("broken import"))
+    }
+
+    @Test
     fun emptyOutputIsBlocked() {
         val parsed = ReviewProtocol.parse("   ")
         assertFalse(parsed.approved)
