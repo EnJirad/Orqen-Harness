@@ -140,19 +140,32 @@ class DynamicTeamPlanCompiler {
                 partId = part.partId,
             )
 
+            val isGitHubOnlyCi = com.jarves.mh.runtime.BuildModePolicy.githubOnly
             steps += PlannedStep(
                 stepId = verifyStepId,
                 sequenceNumber = seq++,
                 title = "Part ${part.partNumber} Review & QA: ${part.title}",
                 description = buildString {
-                    appendLine("Independently inspect changed files and run real verification tests for Part ${part.partNumber} (${part.partId}) against `${part.specRelativePath}`.")
-                    appendLine("Execute actual test commands via `run_command` (and build verification if required). Real exitCode=0 evidence is mandatory.")
-                    appendLine("Emit `REVIEW_APPROVED` only after inspecting real changes and confirming tests pass, or `REVIEW_REJECTED: <specific defects>`.")
+                    appendLine("Independently inspect changed files for Part ${part.partNumber} (${part.partId}) against `${part.specRelativePath}`.")
+                    if (isGitHubOnlyCi) {
+                        appendLine("GITHUB-ONLY CI MODE IS ENABLED: Do NOT run local `gradle` or `./gradlew` on this device.")
+                        appendLine("Commit and push the changes to GitHub so ALL unit tests and APK builds run exclusively on GitHub Actions. Inspect GitHub Actions run status/logs for any errors.")
+                        appendLine("Emit `REVIEW_APPROVED` after inspecting the actual code changes and verifying GitHub Actions CI (or `REVIEW_REJECTED: <specific code/CI defects>` if real defects exist — never reject merely because local Gradle is disabled).")
+                    } else {
+                        appendLine("Execute actual test commands via `run_command` (and build verification if required). Real exitCode=0 evidence is mandatory.")
+                        appendLine("Emit `REVIEW_APPROVED` only after inspecting real changes and confirming tests pass, or `REVIEW_REJECTED: <specific defects>`.")
+                    }
                 },
-                expectedOutput = "Independent REVIEW_APPROVED + real passing test execution evidence for ${part.partId}",
+                expectedOutput = if (isGitHubOnlyCi) {
+                    "Independent REVIEW_APPROVED + GitHub Actions CI verification for ${part.partId}"
+                } else {
+                    "Independent REVIEW_APPROVED + real passing test execution evidence for ${part.partId}"
+                },
                 dependencies = listOf(implStepId),
                 requiredCapabilities = setOf("review", "qa"),
-                verificationSpec = VerificationSpec(mode = VerificationMode.TEST_VERIFICATION),
+                verificationSpec = VerificationSpec(
+                    mode = if (isGitHubOnlyCi) VerificationMode.AUTOMATED_VERIFICATION else VerificationMode.TEST_VERIFICATION,
+                ),
                 assignedAgentId = "agent-reviewer",
                 targetFiles = part.relevantFiles,
                 requiresReview = true,

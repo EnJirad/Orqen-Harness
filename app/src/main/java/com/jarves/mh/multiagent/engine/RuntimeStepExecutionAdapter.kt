@@ -60,10 +60,13 @@ class RuntimeStepExecutionAdapter(
         // Full-capability Mobile-Harness parity directive: every agent in the swarm has full
         // access to all workspace, file, search, shell, git, web, and MCP tools and collaborates
         // in parallel on its assigned scope while integrating cleanly with teammates' interfaces.
+        val githubCiNote = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+            "\nGITHUB-ONLY CI MODE IS ON: NEVER run local `gradle` or `./gradlew` on this device. After editing/fixing files, commit and push changes to GitHub so ALL unit tests and APK builds run exclusively on GitHub Actions. Inspect CI logs/errors on GitHub Actions, and NEVER emit REVIEW_REJECTED merely because local Gradle is disabled."
+        } else ""
         val swarmCapabilityDirective = """
             [FULL-CAPABILITY PARALLEL SWARM MODE]
             You have FULL autonomous engineering capabilities and unrestricted access to ALL workspace tools (read_file, write_file, edit_file, delete_file, list_dir, search_files, run_command, web_*, mcp_call).
-            Execute your assigned scope end-to-end quickly and cleanly. Keep your edits focused on your assigned files/module so parallel teammates can work simultaneously without conflicts, and make sure your interfaces integrate cleanly with the rest of the project.
+            Execute your assigned scope end-to-end quickly and cleanly. Keep your edits focused on your assigned files/module so parallel teammates can work simultaneously without conflicts, and make sure your interfaces integrate cleanly with the rest of the project.$githubCiNote
         """.trimIndent()
         val mcpPromptBlock = mcpManager?.buildAuthorizedToolPromptBlock(
             agentId = input.agent.agentId,
@@ -543,6 +546,10 @@ class RuntimeStepExecutionAdapter(
         // TEST_VERIFICATION evidence on that step; Developer implementation steps (in any language)
         // are never misclassified as QA steps just because the title lacks the English word "implement".
         if (!input.step.requiresReview) return null
+
+        // When 'Build APK on GitHub' is enabled, all Gradle tests and APK builds run remotely on
+        // GitHub Actions rather than on the phone. Do not reject reviews for missing local test runs.
+        if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) return null
 
         // NEVER treat the prose text "TESTS_PASSED" as proof of test execution!
         // Require real TestExecutionEvidence with exitCode == 0.

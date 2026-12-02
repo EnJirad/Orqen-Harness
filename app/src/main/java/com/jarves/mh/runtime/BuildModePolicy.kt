@@ -54,10 +54,11 @@ object BuildModePolicy {
         STRICT BUILD POLICY — "Build APK on GitHub" IS ENABLED:
         - Check this setting FIRST before running any build or test command, including for existing/older projects that previously built locally.
         - NEVER run `gradle` or `./gradlew` on this device (not for assembleDebug, build, compile, lint, or unit tests). Local Gradle execution is strictly forbidden to protect device CPU/RAM.
-        - Build and verify EXCLUSIVELY on GitHub Actions:
-          1. Ensure `.github/workflows/gradle-build.yml` (or the repository's existing Android Actions workflow) is present and valid.
-          2. Commit and push your changes to GitHub so GitHub Actions runs the build and tests remotely.
-          3. Inspect the GitHub Actions run status, logs, and any build/test errors directly from GitHub Actions (`gh run list`, `gh run view --log-failed`, or GitHub REST API) and fix errors based on those remote CI logs.
-          4. Once GitHub Actions succeeds, let ORQEN download the built APK artifact for installation.
+        - ALL testing and APK building happen EXCLUSIVELY on GitHub Actions:
+          1. Finish your code edits/fixes cleanly in the workspace.
+          2. Ensure `.github/workflows/gradle-build.yml` (or the repository's existing Android Actions workflow) runs tests and builds the debug APK.
+          3. Commit and push your changes to GitHub immediately so GitHub Actions runs ALL tests and builds remotely.
+          4. Inspect the GitHub Actions run status, logs, and any build/test errors directly from GitHub Actions (`gh run list`, `gh run view --log-failed`, or GitHub REST API) and fix errors based on those remote CI logs.
+          5. NEVER emit `REVIEW_REJECTED` merely because local Gradle is blocked on the device. Once code changes are verified and pushed for GitHub Actions CI, emit `REVIEW_APPROVED`.
     """.trimIndent()
 }

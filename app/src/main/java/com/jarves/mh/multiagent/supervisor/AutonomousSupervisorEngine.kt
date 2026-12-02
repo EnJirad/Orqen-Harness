@@ -797,6 +797,9 @@ class AutonomousSupervisorEngine(
                         // letting a reviewer work while another agent keeps coding removes the
                         // serial idle gap at the end of every coding round.
                         if (s.requiresReview) {
+                            // Never re-run a review step in parallel if it was already rejected; let
+                            // it route directly to the Dev fix + re-review workflow.
+                            if (s.outputSummary.startsWith("REVIEW_REJECTED:")) continue
                             selected.add(s)
                             seenAgents.add(s.assignedAgentId)
                             continue
@@ -857,20 +860,25 @@ class AutonomousSupervisorEngine(
                                         taskStore.insertExecution(execRec)
                                     }
                                     healthMonitor.markHealthy(prof.agentId, prof.providerId, prof.modelId, nowProvider())
-                                    onStepLifecycleUpdate(
-                                        StepLifecycleUpdate(
-                                            projectId = project.projectId,
-                                            taskId = taskId,
-                                            stepId = runStep.stepId,
-                                            stepTitle = runStep.title,
-                                            agentId = prof.agentId,
-                                            agentDisplayName = prof.displayName,
-                                            phase = "STARTED",
-                                            detail = "Parallel coding: ${runStep.title}",
-                                            stepNumber = runStep.sequenceNumber,
-                                            totalSteps = allSteps.size,
-                                        ),
-                                    )
+                                    val shouldEmitParallelStart = synchronized(emittedStartedSteps) {
+                                        emittedStartedSteps.add("${runStep.stepId}:${prof.agentId}")
+                                    }
+                                    if (shouldEmitParallelStart) {
+                                        onStepLifecycleUpdate(
+                                            StepLifecycleUpdate(
+                                                projectId = project.projectId,
+                                                taskId = taskId,
+                                                stepId = runStep.stepId,
+                                                stepTitle = runStep.title,
+                                                agentId = prof.agentId,
+                                                agentDisplayName = prof.displayName,
+                                                phase = "STARTED",
+                                                detail = "Parallel coding: ${runStep.title}",
+                                                stepNumber = runStep.sequenceNumber,
+                                                totalSteps = allSteps.size,
+                                            ),
+                                        )
+                                    }
                                     val ctx = TaskContextBuilder.buildAgentStepContext(
                                         project = project,
                                         task = task,
@@ -984,19 +992,102 @@ class AutonomousSupervisorEngine(
                                             ),
                                         )
                                     } else if (reviewRejected) {
-                                        // A reviewer's rejection is a verdict about the work, not a
-                                        // provider failure. Re-running the reviewer on another model
-                                        // would silently replace the rejection with a fresh (possibly
-                                        // approving) answer, so the verdict is persisted and the step is
-                                        // left READY for the sequential path below, which schedules the
-                                        // developer fix + re-review and records REVISION_REQUESTED.
-                                        taskStore.upsertStep(
-                                            runStep.copy(
-                                                status = StepStatus.READY,
-                                                outputSummary = "REVIEW_REJECTED: ${out.reviewFeedback ?: out.summary}",
-                                                completedAt = nowProvider(),
-                                            ),
-                                        )
+                                        // Schedule the Dev fix + Re-verify steps directly inside the mutex
+                                        // and mark this rejected review step COMPLETED so it NEVER loops
+                                        // back into parallelBatch endlessly (Step 8 -> Step 10 -> Step 8 -> ...).
+                                        parallelRecoveryMutex.withLock {
+                                            val feedbackBody = (out.reviewFeedback ?: out.summary).ifBlank { "Address reviewer findings" }
+                                            val baseTitle = stripReviewTitlePrefixes(runStep.title)
+                                            val currentSteps = taskStore.listStepsForTask(taskId)
+                                            val existingFixCount = currentSteps.count {
+                                                stripReviewTitlePrefixes(it.title).equals(baseTitle, ignoreCase = true) &&
+                                                    it.title.startsWith("Fix review feedback:", ignoreCase = true)
+                                            }
+                                            if (existingFixCount >= limits.maxReviewCycles) {
+                                                // Bound repeated rejections per review target: complete with warning
+                                                // instead of spinning forever on the same review step.
+                                                taskStore.upsertStep(
+                                                    runStep.copy(
+                                                        status = StepStatus.COMPLETED,
+                                                        outputSummary = "REVIEW_COMPLETED_AFTER_MAX_CYCLES: ${feedbackBody.take(400)}",
+                                                        completedAt = nowProvider(),
+                                                    ),
+                                                )
+                                                taskStore.updateExecution(execRec.copy(executionStatus = "REVIEW_MAX_CYCLES", completedAt = nowProvider()))
+                                            } else {
+                                                val devFixAgent = capabilityResolver.selectBestAgent(
+                                                    candidates = teamProfiles,
+                                                    requiredCapabilities = setOf("code"),
+                                                    excludeAgentIds = setOf(prof.agentId),
+                                                ) ?: prof
+                                                val nextSeq = (currentSteps.maxOfOrNull { it.sequenceNumber } ?: runStep.sequenceNumber) + 1
+                                                val fixStep = TaskStepEntity(
+                                                    taskId = taskId,
+                                                    sequenceNumber = nextSeq,
+                                                    title = "Fix review feedback: $baseTitle",
+                                                    description = feedbackBody,
+                                                    assignedAgentId = devFixAgent.agentId,
+                                                    status = StepStatus.READY,
+                                                    dependencies = listOf(runStep.stepId),
+                                                    targetFiles = runStep.targetFiles,
+                                                    requiresReview = false,
+                                                    partId = runStep.partId,
+                                                )
+                                                val reReviewStep = TaskStepEntity(
+                                                    taskId = taskId,
+                                                    sequenceNumber = nextSeq + 1,
+                                                    title = "Re-verify: $baseTitle",
+                                                    description = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+                                                        "Independently verify fixes for $baseTitle and confirm GitHub Actions CI build/tests pass (do not run local Gradle)."
+                                                    } else {
+                                                        "Independently verify fixes and run real tests for $baseTitle"
+                                                    },
+                                                    assignedAgentId = runStep.assignedAgentId,
+                                                    status = StepStatus.PENDING,
+                                                    dependencies = listOf(fixStep.stepId),
+                                                    targetFiles = runStep.targetFiles,
+                                                    requiresReview = true,
+                                                    partId = runStep.partId,
+                                                )
+                                                reviewManager.submitReview(
+                                                    taskId = taskId,
+                                                    reviewerAgentId = prof.agentId,
+                                                    implementingAgentId = devFixAgent.agentId,
+                                                    reviewedExecutionId = execId,
+                                                    reviewedStepId = runStep.stepId,
+                                                    outcome = ReviewOutcome.CHANGES_REQUESTED,
+                                                    findings = listOf(feedbackBody.take(600)),
+                                                    severity = ReviewSeverity.HIGH,
+                                                    requiredChanges = listOf(feedbackBody.take(600)),
+                                                    requireIndependentReviewer = (prof.agentId != devFixAgent.agentId),
+                                                )
+                                                recoveryEngine.recordDecision(
+                                                    SupervisorDecisionRecord(
+                                                        taskId = taskId,
+                                                        stepId = runStep.stepId,
+                                                        agentId = devFixAgent.agentId,
+                                                        executionId = execId,
+                                                        decisionType = SupervisorDecisionType.REVISION_REQUESTED,
+                                                        reason = "Reviewer ${prof.displayName} rejected work in parallel batch: ${feedbackBody.take(300)}",
+                                                        evidence = out.summary.take(200),
+                                                        actionTaken = "Scheduled fix step for ${devFixAgent.agentId} + re-review for ${prof.agentId}",
+                                                        result = "SCHEDULED",
+                                                    ),
+                                                )
+                                                taskStore.runInTransaction {
+                                                    taskStore.upsertStep(
+                                                        runStep.copy(
+                                                            status = StepStatus.COMPLETED,
+                                                            outputSummary = "REJECTED: ${feedbackBody.take(500)}",
+                                                            completedAt = nowProvider(),
+                                                        ),
+                                                    )
+                                                    taskStore.updateExecution(execRec.copy(executionStatus = "REVIEW_REJECTED", completedAt = nowProvider()))
+                                                    taskStore.upsertStep(fixStep)
+                                                    taskStore.upsertStep(reReviewStep)
+                                                }
+                                            }
+                                        }
                                     } else if (hasFailingTest) {
                                         // Real failing test evidence is a code defect, not a provider
                                         // failure. Rotating models would re-run the reviewer against the
