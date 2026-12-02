@@ -180,6 +180,7 @@ fun AiUniverseHubScreen(
                     activeChatTargetSlots = activeChatTargetSlots,
                     onOpenChat = onOpenChat,
                     onOpenAgentConfig = onOpenAgentConfig,
+                    currentViewModeProvider = { selectedViewMode },
                 )
             }
         }

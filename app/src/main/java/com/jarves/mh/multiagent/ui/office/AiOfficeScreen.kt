@@ -26,7 +26,6 @@ import com.jarves.mh.multiagent.office.OfficeCameraMode
 import com.jarves.mh.multiagent.office.OfficePersistenceManager
 import com.jarves.mh.multiagent.office.OfficeRuntimeInput
 import com.jarves.mh.multiagent.office.OfficeWorldEngine
-import com.jarves.mh.multiagent.office.RegisteredAgentDescriptor
 import com.jarves.mh.multiagent.office.UniverseViewMode
 import com.jarves.mh.multiagent.office.WorldPos
 import com.jarves.mh.multiagent.supervisor.AgentHealthState
@@ -57,6 +56,7 @@ fun AiOfficeScreen(
     activeChatTargetSlots: Set<AgentSlot>,
     onOpenChat: () -> Unit,
     onOpenAgentConfig: (AgentSlot) -> Unit,
+    currentViewModeProvider: () -> UniverseViewMode = { UniverseViewMode.OFFICE },
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -79,8 +79,9 @@ fun AiOfficeScreen(
                 Lifecycle.Event.ON_PAUSE,
                 Lifecycle.Event.ON_STOP -> {
                     engine.pause()
+                    val viewMode = currentViewModeProvider()
                     coroutineScope.launch(Dispatchers.IO) {
-                        engine.persistCurrentConfig(UniverseViewMode.OFFICE)
+                        engine.persistCurrentConfig(viewMode)
                     }
                 }
                 else -> Unit
@@ -89,8 +90,9 @@ fun AiOfficeScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            val viewMode = currentViewModeProvider()
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                engine.persistCurrentConfig(UniverseViewMode.OFFICE)
+                engine.persistCurrentConfig(viewMode)
             }
         }
     }
@@ -135,10 +137,11 @@ fun AiOfficeScreen(
         }
     }
 
-    val persistConfigAsync: () -> Unit = remember(engine, coroutineScope) {
+    val persistConfigAsync: () -> Unit = remember(engine, coroutineScope, currentViewModeProvider) {
         {
+            val viewMode = currentViewModeProvider()
             coroutineScope.launch(Dispatchers.IO) {
-                engine.persistCurrentConfig(UniverseViewMode.OFFICE)
+                engine.persistCurrentConfig(viewMode)
             }
         }
     }
@@ -299,15 +302,7 @@ fun AiOfficeScreen(
                             cameraRenderTick += 1
                         },
                         onAssignRoom = { targetRoomId ->
-                            val descriptor = RegisteredAgentDescriptor(
-                                agentId = char.agentId,
-                                agentSlot = char.agentSlot,
-                                displayName = char.displayName,
-                                roleType = char.roleType,
-                            )
-                            val updatedWs = engine.workspaceManager.reassignAgentToRoom(descriptor, targetRoomId)
-                            if (updatedWs != null) {
-                                engine.returnCharacterToDesk(char.agentId)
+                            if (engine.reassignAgentRoom(char.agentId, targetRoomId)) {
                                 engine.selectRoom(targetRoomId, focusCamera = true)
                                 cameraRenderTick += 1
                                 persistConfigAsync()

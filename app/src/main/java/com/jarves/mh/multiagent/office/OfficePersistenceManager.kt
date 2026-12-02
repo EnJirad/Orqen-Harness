@@ -3,6 +3,7 @@ package com.jarves.mh.multiagent.office
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Persistence manager for AI Office configuration and user preferences.
@@ -21,28 +22,34 @@ import java.io.File
 class OfficePersistenceManager(
     private val configFile: File,
 ) {
+    private val fileLock: Any = fileLocks.computeIfAbsent(configFile.absolutePath) { Any() }
+
     fun save(config: OfficePersistedConfig) {
-        val parent = configFile.parentFile
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs()
-        }
-        val json = serialize(config)
-        val tempFile = File(configFile.parentFile, "${configFile.name}.tmp")
-        tempFile.writeText(json.toString(2), Charsets.UTF_8)
-        if (!tempFile.renameTo(configFile)) {
-            configFile.writeText(json.toString(2), Charsets.UTF_8)
-            tempFile.delete()
+        synchronized(fileLock) {
+            val parent = configFile.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val json = serialize(config)
+            val tempFile = File(configFile.parentFile, "${configFile.name}.tmp")
+            tempFile.writeText(json.toString(2), Charsets.UTF_8)
+            if (!tempFile.renameTo(configFile)) {
+                configFile.writeText(json.toString(2), Charsets.UTF_8)
+                tempFile.delete()
+            }
         }
     }
 
     fun load(): OfficePersistedConfig {
-        if (!configFile.isFile) return OfficePersistedConfig()
-        return runCatching {
-            val raw = configFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) return OfficePersistedConfig()
-            deserialize(JSONObject(raw))
-        }.getOrElse {
-            OfficePersistedConfig()
+        synchronized(fileLock) {
+            if (!configFile.isFile) return OfficePersistedConfig()
+            return runCatching {
+                val raw = configFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) return OfficePersistedConfig()
+                deserialize(JSONObject(raw))
+            }.getOrElse {
+                OfficePersistedConfig()
+            }
         }
     }
 
@@ -184,5 +191,6 @@ class OfficePersistenceManager(
 
     companion object {
         const val SCHEMA_VERSION = 1
+        private val fileLocks = ConcurrentHashMap<String, Any>()
     }
 }

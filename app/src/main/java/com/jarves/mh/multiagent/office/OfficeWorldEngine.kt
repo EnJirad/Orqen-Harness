@@ -352,6 +352,37 @@ class OfficeWorldEngine(
     }
 
     /**
+     * Reassign an existing agent to a workspace in [targetRoomId], immediately updating
+     * the character's assigned desk in the emitted snapshot and routing them to the new seat.
+     */
+    fun reassignAgentRoom(agentId: String, targetRoomId: String): Boolean {
+        val char = charactersById[agentId] ?: return false
+        val descriptor = RegisteredAgentDescriptor(
+            agentId = char.agentId,
+            agentSlot = char.agentSlot,
+            displayName = char.displayName,
+            roleType = char.roleType,
+        )
+        val updatedWs = workspaceManager.reassignAgentToRoom(descriptor, targetRoomId) ?: return false
+        char.activeInteractionId?.let { ixId ->
+            interactionsById.remove(ixId)
+        }
+        charactersById[agentId] = char.copy(
+            assignedDeskId = updatedWs.deskId,
+            activeInteractionId = null,
+            interactionTargetId = null,
+        )
+        recordEvent(
+            type = OfficeEventType.WORKSPACE_ALLOCATED,
+            timestampMs = simulationTimeMs,
+            primaryAgentId = agentId,
+            roomId = updatedWs.roomId,
+            summary = "Reassigned ${char.displayName} to desk ${updatedWs.deskId} in ${updatedWs.roomId}",
+        )
+        return commandCharacterToTile(agentId, updatedWs.seatCoord)
+    }
+
+    /**
      * Send a character back to its assigned desk.
      */
     fun returnCharacterToDesk(agentId: String): Boolean {
@@ -361,6 +392,7 @@ class OfficeWorldEngine(
             interactionsById.remove(ixId)
         }
         charactersById[agentId] = char.copy(
+            assignedDeskId = ws.deskId,
             activeInteractionId = null,
             interactionTargetId = null,
         )
