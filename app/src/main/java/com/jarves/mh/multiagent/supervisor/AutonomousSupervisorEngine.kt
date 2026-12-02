@@ -3086,7 +3086,9 @@ class AutonomousSupervisorEngine(
         if (err.contains("owner approval", ignoreCase = true)) return true
         if (err.contains("budget limit", ignoreCase = true)) return true
         if (err.contains("invalid api key", ignoreCase = true)) return true
+        if (err.contains("invalid_api_key", ignoreCase = true)) return true
         if (err.contains("missing api key", ignoreCase = true)) return true
+        if (err.contains("http 401", ignoreCase = true)) return true
         if (err.contains("unauthorized", ignoreCase = true)) return true
         if (err.contains("authentication", ignoreCase = true)) return true
         if (err.contains("No enabled agents", ignoreCase = true)) return true

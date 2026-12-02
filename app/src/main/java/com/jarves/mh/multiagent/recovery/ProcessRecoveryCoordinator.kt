@@ -231,7 +231,9 @@ class ProcessRecoveryCoordinator(
         return err.contains("owner approval", ignoreCase = true) ||
             err.contains("budget limit", ignoreCase = true) ||
             err.contains("invalid api key", ignoreCase = true) ||
+            err.contains("invalid_api_key", ignoreCase = true) ||
             err.contains("missing api key", ignoreCase = true) ||
+            err.contains("http 401", ignoreCase = true) ||
             err.contains("unauthorized", ignoreCase = true) ||
             err.contains("authentication", ignoreCase = true) ||
             err.contains("No enabled agents", ignoreCase = true) ||
