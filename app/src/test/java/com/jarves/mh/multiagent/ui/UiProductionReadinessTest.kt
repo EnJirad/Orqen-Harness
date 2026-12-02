@@ -287,4 +287,67 @@ class UiProductionReadinessTest {
         assertTrue(CHAT_INPUT_MAX_LINES in 3..5)
         assertTrue(CHAT_INPUT_MAX_HEIGHT_DP in 72..120)
     }
+
+    @Test
+    fun agentActivityStatePreservesStartedAtElapsedMsAcrossContinuousProgressUpdates(): Unit {
+        val t0 = 500_000L
+        // Idle -> PLANNING starts a new work session at t0
+        val startMs = com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+            wasWorking = false,
+            previousStartedAtElapsedMs = 0L,
+            nextActivity = com.jarves.mh.multiagent.model.ActivityType.PLANNING,
+            nowElapsedMs = t0,
+        )
+        assertEquals(t0, startMs)
+
+        // 18s later, progress update transitions to WRITING_CODE -> must keep t0 (no reset!)
+        val after18s = com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+            wasWorking = true,
+            previousStartedAtElapsedMs = startMs,
+            nextActivity = com.jarves.mh.multiagent.model.ActivityType.WRITING_CODE,
+            nowElapsedMs = t0 + 18_000L,
+        )
+        assertEquals(t0, after18s)
+
+        // 72s later, transitions to REVIEWING -> still pinned to t0
+        val after72s = com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+            wasWorking = true,
+            previousStartedAtElapsedMs = after18s,
+            nextActivity = com.jarves.mh.multiagent.model.ActivityType.REVIEWING,
+            nowElapsedMs = t0 + 72_000L,
+        )
+        assertEquals(t0, after72s)
+
+        // Agent finishes (COMPLETED / WAITING / PAUSED) -> resets to 0L
+        assertEquals(
+            0L,
+            com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+                wasWorking = true,
+                previousStartedAtElapsedMs = after72s,
+                nextActivity = com.jarves.mh.multiagent.model.ActivityType.COMPLETED,
+                nowElapsedMs = t0 + 80_000L,
+            ),
+        )
+        assertEquals(
+            0L,
+            com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+                wasWorking = true,
+                previousStartedAtElapsedMs = after72s,
+                nextActivity = com.jarves.mh.multiagent.model.ActivityType.WAITING,
+                nowElapsedMs = t0 + 81_000L,
+            ),
+        )
+
+        // Brand-new work session starts cleanly at new timestamp
+        val nextStart = t0 + 120_000L
+        assertEquals(
+            nextStart,
+            com.jarves.mh.multiagent.model.AgentActivityState.resolveStartedAtElapsedMs(
+                wasWorking = false,
+                previousStartedAtElapsedMs = 0L,
+                nextActivity = com.jarves.mh.multiagent.model.ActivityType.ANALYZING,
+                nowElapsedMs = nextStart,
+            ),
+        )
+    }
 }

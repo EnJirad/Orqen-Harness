@@ -112,7 +112,33 @@ data class AgentActivityState(
     val lastAction: String = "Idle",
     val startedAtElapsedMs: Long = 0L,
     val errorDetail: String? = null,
-)
+) {
+    companion object {
+        fun isWorkingActivity(activity: ActivityType): Boolean =
+            activity != ActivityType.WAITING &&
+                activity != ActivityType.PAUSED &&
+                activity != ActivityType.COMPLETED
+
+        /**
+         * Preserves the monotonic work-session start timestamp while an agent stays continuously
+         * active across progress/tool transitions, stamps [nowElapsedMs] when work begins, and
+         * resets to 0L once the agent returns to WAITING, PAUSED, or COMPLETED.
+         */
+        fun resolveStartedAtElapsedMs(
+            wasWorking: Boolean,
+            previousStartedAtElapsedMs: Long,
+            nextActivity: ActivityType,
+            nowElapsedMs: Long,
+        ): Long {
+            val isNowWorking = isWorkingActivity(nextActivity)
+            return when {
+                !isNowWorking -> 0L
+                wasWorking && previousStartedAtElapsedMs > 0L -> previousStartedAtElapsedMs
+                else -> nowElapsedMs
+            }
+        }
+    }
+}
 
 data class AgentState(
     val config: AgentConfig,

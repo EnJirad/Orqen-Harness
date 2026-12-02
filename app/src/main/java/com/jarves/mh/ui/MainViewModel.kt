@@ -12033,14 +12033,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val index = current.indexOfFirst { it.config.slot == slot }
         if (index >= 0) {
             val old = current[index]
+            val isNowWorking = AgentActivityState.isWorkingActivity(activity)
+            val resolvedStartMs = AgentActivityState.resolveStartedAtElapsedMs(
+                wasWorking = old.isWorking,
+                previousStartedAtElapsedMs = old.activityState.startedAtElapsedMs,
+                nextActivity = activity,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+            )
             current[index] = old.copy(
-                isWorking = (activity != ActivityType.WAITING && activity != ActivityType.PAUSED && activity != ActivityType.COMPLETED),
+                isWorking = isNowWorking,
                 activityState = AgentActivityState(
                     activity = activity,
                     currentTask = task,
                     currentFile = file,
                     lastAction = lastAction,
-                    startedAtElapsedMs = SystemClock.elapsedRealtime(),
+                    startedAtElapsedMs = resolvedStartMs,
                 ),
             )
             _state.update { it.copy(teamAgents = current) }
@@ -12048,10 +12055,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun updateAgentActivities(activity: ActivityType) {
-        val current = _state.value.teamAgents.map {
-            it.copy(
-                isWorking = (activity != ActivityType.WAITING && activity != ActivityType.PAUSED && activity != ActivityType.COMPLETED),
-                activityState = it.activityState.copy(activity = activity),
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val isNowWorking = AgentActivityState.isWorkingActivity(activity)
+        val current = _state.value.teamAgents.map { old ->
+            val resolvedStartMs = AgentActivityState.resolveStartedAtElapsedMs(
+                wasWorking = old.isWorking,
+                previousStartedAtElapsedMs = old.activityState.startedAtElapsedMs,
+                nextActivity = activity,
+                nowElapsedMs = nowElapsedMs,
+            )
+            old.copy(
+                isWorking = isNowWorking,
+                activityState = old.activityState.copy(
+                    activity = activity,
+                    startedAtElapsedMs = resolvedStartMs,
+                ),
             )
         }
         _state.update { it.copy(teamAgents = current) }
