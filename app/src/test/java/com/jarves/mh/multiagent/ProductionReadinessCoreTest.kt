@@ -14,6 +14,7 @@ import com.jarves.mh.multiagent.locks.FileLockManager
 import com.jarves.mh.multiagent.persistence.FileBackedOrqenTaskStore
 import com.jarves.mh.multiagent.persistence.InMemoryOrqenTaskStore
 import com.jarves.mh.multiagent.persistence.PersistentTaskStatus
+import com.jarves.mh.multiagent.persistence.ProjectEntity
 import com.jarves.mh.multiagent.persistence.StepStatus
 import com.jarves.mh.multiagent.persistence.TaskEntity
 import com.jarves.mh.multiagent.persistence.TaskStepEntity
@@ -424,6 +425,13 @@ class ProductionReadinessCoreTest {
     @Test
     fun recoveryEngineHandlesFaultInjectionReleasesDynamicLocksAndBoundsMemory(): Unit = runBlocking {
         val store = InMemoryOrqenTaskStore()
+        store.upsertProject(
+            ProjectEntity(
+                projectId = "proj-1",
+                projectName = "Fault Injection Project",
+                workspacePath = "/tmp/proj-1",
+            ),
+        )
         val task = TaskEntity(projectId = "proj-1", title = "Fault Injection", description = "Test recovery")
         val step = TaskStepEntity(
             taskId = task.taskId,
@@ -620,6 +628,13 @@ class ProductionReadinessCoreTest {
         try {
             val stateFile = File(dir, "store.json")
             val store1 = FileBackedOrqenTaskStore(stateFile)
+            store1.upsertProject(
+                ProjectEntity(
+                    projectId = "proj-crash",
+                    projectName = "Crash Recovery Project",
+                    workspacePath = dir.absolutePath,
+                ),
+            )
             val task = TaskEntity(
                 projectId = "proj-crash",
                 title = "Crash Recovery Task",
