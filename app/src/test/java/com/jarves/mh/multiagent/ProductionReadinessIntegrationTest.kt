@@ -258,7 +258,7 @@ class ProductionReadinessIntegrationTest {
 
         // Case A: Malformed JSON tool call + fenced file escape attempt under read-only enforcement
         val malformedAndFencedReply = """
-            [TOOL_CALL name="read_file"]{not-valid-json[/TOOL_CALL]
+            [TOOL_CALL name="read_file" args={not-valid-json}]
             ```file:escaped.kt
             fun shouldNotBeWritten() = Unit
             ```
