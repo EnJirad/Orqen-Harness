@@ -39,7 +39,21 @@ data class AgentRole(
     val title: String = type.defaultTitle,
     val systemInstructions: String,
     val responsibilities: List<String>,
-    val allowedTools: Set<String> = setOf("read_file", "write_file", "run_command", "web_read_page", "web_search"),
+    val allowedTools: Set<String> = setOf(
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "list_dir",
+        "search_files",
+        "run_command",
+        "verify_apk",
+        "web_search",
+        "web_read_page",
+        "web_get_page_metadata",
+        "web_extract_links",
+        "mcp_call",
+    ),
     val allowedFilePatterns: List<String> = emptyList(),
 )
 

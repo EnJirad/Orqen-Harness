@@ -197,8 +197,8 @@ data class BudgetConfiguration(
     val maxTaskBudgetUsd: Double = 10.0,
     val dailyBudgetUsd: Double = 25.0,
     val autoPauseOnBudgetExceeded: Boolean = true,
-    val maxParallelAgents: Int = 2,
-    val maxParallelTasks: Int = 2,
+    val maxParallelAgents: Int = 4,
+    val maxParallelTasks: Int = 4,
 )
 
 data class TaskCompletionCriteria(

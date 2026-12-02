@@ -57,15 +57,27 @@ class RuntimeStepExecutionAdapter(
             .take(60)
             .ifBlank { "team-project" }
 
-        // Inject connected & authorized MCP tools into the agent's prompt context (Part 8)
+        // Full-capability Mobile-Harness parity directive: every agent in the swarm has full
+        // access to all workspace, file, search, shell, git, web, and MCP tools and collaborates
+        // in parallel on its assigned scope while integrating cleanly with teammates' interfaces.
+        val swarmCapabilityDirective = """
+            [FULL-CAPABILITY PARALLEL SWARM MODE]
+            You have FULL autonomous engineering capabilities and unrestricted access to ALL workspace tools (read_file, write_file, edit_file, delete_file, list_dir, search_files, run_command, web_*, mcp_call).
+            Execute your assigned scope end-to-end quickly and cleanly. Keep your edits focused on your assigned files/module so parallel teammates can work simultaneously without conflicts, and make sure your interfaces integrate cleanly with the rest of the project.
+        """.trimIndent()
         val mcpPromptBlock = mcpManager?.buildAuthorizedToolPromptBlock(
             agentId = input.agent.agentId,
             workspaceId = input.task.projectId,
         ).orEmpty()
-        val effectivePrompt = if (mcpPromptBlock.isNotBlank()) {
-            "${input.compactContext}\n\n$mcpPromptBlock"
-        } else {
-            input.compactContext
+        val effectivePrompt = buildString {
+            appendLine(swarmCapabilityDirective)
+            appendLine()
+            append(input.compactContext)
+            if (mcpPromptBlock.isNotBlank()) {
+                appendLine()
+                appendLine()
+                append(mcpPromptBlock)
+            }
         }
 
         // Owner policy: ALL AI Team agents in Task Mode receive unrestricted access to ALL workspace,

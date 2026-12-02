@@ -46,15 +46,35 @@ object TeamChatManagerBridge {
  * and dynamic [AgentProfileEntity]/[DynamicAgentProfile] multi-agent entities.
  */
 object AgentProfileMapper {
-    fun capabilitiesForRole(roleType: AgentRoleType): Set<String> = when (roleType) {
-        AgentRoleType.TEAM_LEADER -> setOf("lead", "plan", "architect", "coordinate", AgentCapability.ARCHITECTURE_DESIGN)
-        AgentRoleType.SOFTWARE_ENGINEER -> setOf("code", "fix", AgentCapability.KOTLIN_DEVELOPMENT, AgentCapability.ANDROID_DEVELOPMENT)
-        AgentRoleType.SPECIALIST, AgentRoleType.BACKEND_ENGINEER -> setOf("code", "fix", "backend", "api", AgentCapability.BACKEND_DEVELOPMENT, AgentCapability.API_INTEGRATION)
-        AgentRoleType.FRONTEND_ENGINEER -> setOf("code", "fix", "frontend", "ui", AgentCapability.WEB_DEVELOPMENT)
-        AgentRoleType.TESTER -> setOf("review", "qa", "test", AgentCapability.CODE_REVIEW, AgentCapability.TESTING)
-        AgentRoleType.SECURITY_ENGINEER -> setOf("code", "fix", "review", "security", AgentCapability.SECURITY_REVIEW, AgentCapability.CODE_REVIEW)
-        AgentRoleType.DEVOPS_ENGINEER -> setOf("code", "fix", "build", "deploy", AgentCapability.BUILD_VERIFICATION)
-        AgentRoleType.CUSTOM -> setOf("code", "fix")
+    /**
+     * Full-capability baseline (Mobile-Harness parity): EVERY AI agent in ORQEN can read/write/edit
+     * code, run shell/git/web/MCP tools, debug, review, and test independently so all enabled agents
+     * can swarm disjoint parts of a project in parallel for maximum speed.
+     */
+    val FULL_AGENT_CAPABILITIES: Set<String> = setOf(
+        "code",
+        "fix",
+        "review",
+        "qa",
+        "test",
+        "build",
+        "plan",
+        AgentCapability.KOTLIN_DEVELOPMENT,
+        AgentCapability.ANDROID_DEVELOPMENT,
+        AgentCapability.CODE_REVIEW,
+        AgentCapability.TESTING,
+        AgentCapability.BUILD_VERIFICATION,
+    )
+
+    fun capabilitiesForRole(roleType: AgentRoleType): Set<String> = FULL_AGENT_CAPABILITIES + when (roleType) {
+        AgentRoleType.TEAM_LEADER -> setOf("lead", "architect", "coordinate", AgentCapability.ARCHITECTURE_DESIGN)
+        AgentRoleType.SOFTWARE_ENGINEER -> setOf("dev", "engineer")
+        AgentRoleType.SPECIALIST, AgentRoleType.BACKEND_ENGINEER -> setOf("backend", "api", AgentCapability.BACKEND_DEVELOPMENT, AgentCapability.API_INTEGRATION)
+        AgentRoleType.FRONTEND_ENGINEER -> setOf("frontend", "ui", AgentCapability.WEB_DEVELOPMENT)
+        AgentRoleType.TESTER -> setOf("verifier")
+        AgentRoleType.SECURITY_ENGINEER -> setOf("security", AgentCapability.SECURITY_REVIEW)
+        AgentRoleType.DEVOPS_ENGINEER -> setOf("deploy")
+        AgentRoleType.CUSTOM -> emptySet()
     }
 
     fun fromAgentConfig(config: AgentConfig): AgentProfileEntity = AgentProfileEntity(

@@ -1388,7 +1388,7 @@ class AutonomousSupervisorEngine(
                 val teamProfiles = teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                 val leaderProfile = teamProfiles.firstOrNull { "lead" in it.capabilities || "architect" in it.capabilities }
                 var effectiveStep = nextStep
-                if (!effectiveStep.requiresReview && leaderProfile != null && effectiveStep.assignedAgentId == leaderProfile.agentId && teamProfiles.size > 1) {
+                if (!parallelSwarmEnabled && !effectiveStep.requiresReview && leaderProfile != null && effectiveStep.assignedAgentId == leaderProfile.agentId && teamProfiles.size > 1) {
                     val enforcedDev = capabilityResolver.selectBestAgent(
                         candidates = teamProfiles,
                         requiredCapabilities = setOf("code"),

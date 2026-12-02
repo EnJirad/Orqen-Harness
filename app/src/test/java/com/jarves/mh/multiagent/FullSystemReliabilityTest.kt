@@ -205,4 +205,21 @@ class FullSystemReliabilityTest {
             com.jarves.mh.runtime.BuildModePolicy.githubOnly = prev
         }
     }
+
+    // H. Full-Capability Mobile-Harness Parity: every AI role has equal full tools & 4-way parallelism
+    @Test
+    fun everyAgentRoleHasFullEqualCapabilitiesAndFourWayParallelism() {
+        val requiredCaps = setOf("code", "fix", "review", "qa", "test", "build", "plan")
+        com.jarves.mh.multiagent.model.AgentRoleType.entries.forEach { roleType ->
+            val caps = com.jarves.mh.multiagent.collab.AgentProfileMapper.capabilitiesForRole(roleType)
+            assertTrue("Role $roleType must have all full-stack capabilities", caps.containsAll(requiredCaps))
+        }
+        val defaultRole = com.jarves.mh.multiagent.model.AgentRole(
+            type = com.jarves.mh.multiagent.model.AgentRoleType.SOFTWARE_ENGINEER,
+            systemInstructions = "sys",
+            responsibilities = emptyList(),
+        )
+        assertTrue(defaultRole.allowedTools.containsAll(setOf("read_file", "write_file", "edit_file", "delete_file", "list_dir", "search_files", "run_command", "mcp_call")))
+        assertEquals(4, com.jarves.mh.multiagent.persistence.BudgetConfiguration().maxParallelAgents)
+    }
 }
