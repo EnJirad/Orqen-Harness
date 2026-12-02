@@ -31,3 +31,9 @@ All enhancements extend ORQEN's existing production subsystems:
   - Records a `STALLED_TASK_RECOVERED` audit event and `DECISION` memory entry.
 - Post-step and post-decision hooks automatically distill verified learnings into `HierarchicalMemoryManager`.
 - `superviseProjectQueue` honors deferred/scheduled readiness and drains queued tasks cleanly under one unified loop.
+
+---
+
+## Verification Note — Part 2 UI (step-15467c5e)
+
+Group Chat UI architecture constraints verified as preserved: timer monotonicity is hoisted outside `LazyColumn` via `AgentElapsedSessionTracker` (pure Kotlin, `SystemClock.elapsedRealtime()` based), chat input cap constants are `internal const` testable values, and all disclosure toggles use full-width ≥44.dp touch targets with vector Material icons (no emojis). CI evidence: run `46985889711` success on `59b7563`.

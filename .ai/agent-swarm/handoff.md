@@ -52,3 +52,9 @@
    - Expose `memoryManager.listEntries(projectId)` in a read-only section of the Manager `Decisions` or `Status` tab so users can inspect distilled `PROJECT` / `DECISION` memories.
 3. **Commit & Push When Ready:**
    - Review `git diff` across the 3 modified Kotlin files + `AgentSwarmBenchmarkTest.kt` + `.ai/agent-swarm/`, then commit and push to `origin/main` once approved by the user.
+
+---
+
+## Handoff Addendum — Part 2 Re-Verification (step-15467c5e)
+
+Part 2 UI remediation (`59b7563`) independently re-verified against GitHub Actions run `46985889711` (success: unit tests + debug APK). Part 2 is green and closed; remaining open step in the plan is #12 (Re-verify Part 3).

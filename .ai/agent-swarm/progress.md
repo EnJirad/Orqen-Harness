@@ -27,3 +27,10 @@
   - Executed `AgentSwarmBenchmarkTest` (`6/6` passed) and `SpvCenteredArchitectureRegressionTest` (`4/4` passed) via `testOnlineDebugUnitTest` (`BUILD SUCCESSFUL in 3m 34s`).
 - [x] **Phase 6 — Final Documentation & Handoff**
   - Completed `benchmark.md`, `progress.md`, `test-results.md`, `known-issues.md`, and `handoff.md`.
+
+## Re-Verification Record — Part 2 Review & QA (step-15467c5e, assignment asgn-1ba054ba-6)
+
+- **Scope:** Independent re-verification of Part 2 UI fixes (chat collapse toggles, monotonic agent timer, Grok-style input bar, top-bar mic/trash swap) introduced in commit `59b7563`.
+- **Method:** Static inspection of `app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt` (all required symbols confirmed: `AgentElapsedSessionTracker`, `computeElapsedSeconds`, `CHAT_INPUT_MAX_LINES=4`, `CHAT_INPUT_MAX_HEIGHT_DP=92`, `Icons.Default.Mic`, `AttachFile`, `ArrowUpward`, `ย่อรายละเอียด` / `ย่อข้อความ` collapse bars) and of regression tests in `app/src/test/java/com/jarves/mh/multiagent/ui/UiProductionReadinessTest.kt` (`agentElapsedSessionTrackerDoesNotResetOnActivityUpdatesUntilAgentStops`, `computeElapsedSecondsAndChatInputCapBoundsAreSafe`).
+- **Remote CI (GitHub Actions only, no local Gradle):** Workflow `android-build` run `46985889711` for HEAD `59b75633c40acd63ae079dbbbcee53c4fc12cc0d` (= `origin/main`, confirmed via `git ls-remote`) → `completed` / `success`. Job `Build + unit tests`: Unit tests ✅, Assemble debug APK ✅.
+- **Outcome:** REVIEW_APPROVED / TESTS_PASSED for Part 2 UI acceptance criteria.
