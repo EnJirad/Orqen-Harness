@@ -10283,10 +10283,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val replyBody = if (res.isError) {
+                    val liveBreakdown = enabledAgents.joinToString("\n") { ag ->
+                        val act = ag.activityState.activity.name
+                        val detail = ag.activityState.lastAction.ifBlank { ag.activityState.currentTask }.ifBlank { "รอรับงาน" }
+                        "- ${ag.config.name} (${ag.config.role.title}): [$act] $detail"
+                    }
+                    val errHint = res.responseText.trim().take(180)
                     if (isBusyWorker) {
-                        "รับทราบครับ $ownerName ตอนนี้ผมกำลังลุยงาน (${responder.activityState.lastAction}) ในโปรเจกต์ ${project.name} อยู่ครับ และยังทำงานต่อให้ไม่สะดุดครับ"
+                        "รับทราบครับ $ownerName ตอนนี้ ${responder.config.name} กำลังทำงาน (${responder.activityState.lastAction.ifBlank { responder.activityState.currentTask }}) อยู่ครับ (ตอบแชทไม่สำเร็จชั่วคราว: $errHint)\n\nสถานะทีมล่าสุด:\n$liveBreakdown\n\n(กดปุ่ม Live Logs ด้านบนเพื่อดูการทำงานแบบเรียลไทม์ของ AI ทุกตัวได้เลยครับ)"
                     } else {
-                        "ตอนนี้ทีมกำลังดูแลโปรเจกต์ ${project.name} อยู่ครับ $ownerName (สถานะทีม: ${enabledAgents.count { it.isWorking }}/${enabledAgents.size} กำลังทำงาน)"
+                        "${responder.config.name} ไม่สามารถตอบกลับได้ชั่วคราว ($errHint)\n\nสถานะทีมล่าสุด (${enabledAgents.count { it.isWorking }}/${enabledAgents.size} กำลังทำงาน):\n$liveBreakdown\n\n(กดปุ่ม Live Logs ด้านบนเพื่อดูรายละเอียดการทำงานของ AI ทุกตัวได้เลยครับ)"
                     }
                 } else {
                     autonomousSupervisorEngine.markAgentConnected(
@@ -10693,9 +10699,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun appendAgentLiveLog(slot: AgentSlot, line: String) {
-        if (line.isBlank()) return
+        val trimmed = line.trim()
+        if (trimmed.isBlank()) return
+        val timestamped = if (trimmed.startsWith("[") && trimmed.length >= 10 && trimmed[3] == ':' && trimmed[6] == ':') {
+            trimmed
+        } else {
+            val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            "[$ts] $trimmed"
+        }
         val currentMap = _state.value.teamAgentLiveLogs
-        val updatedList = ((currentMap[slot] ?: emptyList()) + line.trim()).takeLast(40)
+        val updatedList = ((currentMap[slot] ?: emptyList()) + timestamped).takeLast(100)
         _state.update { it.copy(teamAgentLiveLogs = currentMap + (slot to updatedList)) }
     }
 

@@ -922,7 +922,17 @@ class AutonomousSupervisorEngine(
                                     )
                                     val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
                                     val changed = (out.modifiedFiles + checkpointManager.diffSnapshots(beforeSnap, afterSnap)).distinct()
-                                    val verOutcome = out.verificationSpec?.let { ResultVerifier.verify(workspaceDir, out.summary, it) }
+                                    val hasFailingTest = out.testEvidence.any {
+                                        it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
+                                    }
+                                    val effectiveParallelSpec = out.verificationSpec?.let { spec ->
+                                        if (spec.mode == VerificationMode.TEST_VERIFICATION && spec.testEvidence.isEmpty() &&
+                                            com.jarves.mh.runtime.BuildModePolicy.githubOnly && out.reviewApproved && !hasFailingTest
+                                        ) {
+                                            null
+                                        } else spec
+                                    }
+                                    val verOutcome = effectiveParallelSpec?.let { ResultVerifier.verify(workspaceDir, out.summary, it) }
                                     // A review step that rejected the work must not be recorded as a
                                     // completed parallel step: doing so silently discards the rejection
                                     // (no dev fix, no re-review, no REVISION_REQUESTED audit entry) and
@@ -930,9 +940,6 @@ class AutonomousSupervisorEngine(
                                     // Test evidence takes precedence over the verdict: a reviewer that ran
                                     // the suite and recorded a failure has produced a test failure, which
                                     // must drive the fix-and-retest path rather than a "review again" loop.
-                                    val hasFailingTest = out.testEvidence.any {
-                                        it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
-                                    }
                                     val reviewRejected = runStep.requiresReview && !out.reviewApproved && !hasFailingTest
                                     val passed = out.success && !reviewRejected && (verOutcome == null || verOutcome.passed)
                                     persistStepVerificationEvidence(taskId, runStep, out, changed)
@@ -1481,7 +1488,7 @@ class AutonomousSupervisorEngine(
                     activeStepTitle = effectiveStep.title,
                     activePhase = stepPhase,
                 )
-                val startKey = "${effectiveStep.stepId}:${effectiveStep.retryCount}"
+                val startKey = "${effectiveStep.stepId}:${agentProfile.agentId}"
                 if (emittedStartedSteps.add(startKey)) {
                     onStepLifecycleUpdate(
                         StepLifecycleUpdate(
@@ -1683,7 +1690,15 @@ class AutonomousSupervisorEngine(
                                     failedCount = ev.failedCount,
                                 )
                             }
-                        if (persistedPassingTests.isNotEmpty()) spec.copy(testEvidence = persistedPassingTests) else spec
+                        when {
+                            persistedPassingTests.isNotEmpty() -> spec.copy(testEvidence = persistedPassingTests)
+                            // When 'Build APK on GitHub' is enabled, local Gradle test commands are
+                            // intentionally blocked on the device to protect phone CPU/RAM. Do NOT
+                            // loop forever demanding local TestExecutionEvidence when the reviewer
+                            // explicitly approved the changes with no failing test runs.
+                            com.jarves.mh.runtime.BuildModePolicy.githubOnly && output.reviewApproved -> null
+                            else -> spec
+                        }
                     } else spec
                 }
                 val verificationOutcome = effectiveVerificationSpec?.let { ResultVerifier.verify(workspaceDir, output.summary, it) }
@@ -1971,10 +1986,11 @@ class AutonomousSupervisorEngine(
                             content = "REVIEW_REJECTED on '${runningStep.title}': $feedbackBody",
                             relatedStepId = runningStep.stepId,
                         )
+                        val baseStepTitle = stripReviewTitlePrefixes(runningStep.title)
                         val fixStep = TaskStepEntity(
                             taskId = taskId,
                             sequenceNumber = nextSeq,
-                            title = "Fix review feedback: ${runningStep.title}",
+                            title = "Fix review feedback: $baseStepTitle",
                             description = feedbackBody,
                             assignedAgentId = devAgent.agentId,
                             status = StepStatus.READY,
@@ -1986,8 +2002,8 @@ class AutonomousSupervisorEngine(
                         val reReviewStep = TaskStepEntity(
                             taskId = taskId,
                             sequenceNumber = nextSeq + 1,
-                            title = "Re-verify: ${runningStep.title}",
-                            description = "Independently verify fixes and run real tests for ${runningStep.title}",
+                            title = "Re-verify: $baseStepTitle",
+                            description = "Independently verify fixes and run real tests for $baseStepTitle",
                             assignedAgentId = runningStep.assignedAgentId,
                             status = StepStatus.PENDING,
                             dependencies = listOf(fixStep.stepId),
@@ -3206,6 +3222,26 @@ class AutonomousSupervisorEngine(
             )
         }
         return true
+    }
+
+    private fun stripReviewTitlePrefixes(title: String): String {
+        var clean = title.trim()
+        val prefixes = listOf(
+            "Fix review feedback:",
+            "Re-verify:",
+            "Run real verification tests:",
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            for (prefix in prefixes) {
+                if (clean.startsWith(prefix, ignoreCase = true)) {
+                    clean = clean.substring(prefix.length).trim()
+                    changed = true
+                }
+            }
+        }
+        return clean.ifBlank { title.trim() }
     }
 
     private fun blockTask(task: TaskEntity, reason: String): TaskEntity {

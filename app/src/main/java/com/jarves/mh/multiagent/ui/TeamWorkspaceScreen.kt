@@ -214,6 +214,7 @@ fun TeamWorkspaceScreen(
 ) {
     var activeTab by rememberSaveable(project.id) { mutableStateOf(TeamWorkspaceTab.CHAT) }
     var showTeamMcpSettings by remember { mutableStateOf(false) }
+    var showLiveLogsOverlay by rememberSaveable(project.id) { mutableStateOf(false) }
     val chatListState = rememberSaveable(project.id, saver = LazyListState.Saver) { LazyListState() }
     var chatInitialScrollDone by rememberSaveable(project.id) { mutableStateOf(false) }
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
@@ -221,7 +222,9 @@ fun TeamWorkspaceScreen(
     val workspaceDir = remember(project.id) { File(context.filesDir, "team_workspaces/${project.id}").apply { mkdirs() } }
 
     BackHandler {
-        if (activeTab != TeamWorkspaceTab.CHAT) {
+        if (showLiveLogsOverlay) {
+            showLiveLogsOverlay = false
+        } else if (activeTab != TeamWorkspaceTab.CHAT) {
             activeTab = TeamWorkspaceTab.CHAT
         } else {
             onBackToFolders()
@@ -288,6 +291,36 @@ fun TeamWorkspaceScreen(
                         modifier = Modifier.padding(start = 6.dp),
                     )
                     Spacer(Modifier.weight(1f))
+                    val liveWorkingCount = remember(agents) { agents.count { it.config.isEnabled && it.isWorking } }
+                    val liveEnabledCount = remember(agents) { agents.count { it.config.isEnabled } }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (showLiveLogsOverlay) PocketOrange.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (showLiveLogsOverlay || liveWorkingCount > 0) Color(0xFF22C55E).copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier.clickable { showLiveLogsOverlay = !showLiveLogsOverlay },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (liveWorkingCount > 0) Color(0xFF4ADE80) else Color(0xFF94A3B8)),
+                            )
+                            Text(
+                                text = if (liveWorkingCount > 0) "Live $liveWorkingCount/$liveEnabledCount" else "Live Logs",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -360,7 +393,18 @@ fun TeamWorkspaceScreen(
                     .fillMaxSize()
                     .onSizeChanged { workspaceBounds = it },
             ) {
-            when (activeTab) {
+            if (showLiveLogsOverlay) {
+                val activeSnap = activeSupervisedTaskId?.let { supervisorSnapshots[it] }
+                    ?: supervisorSnapshots.values.lastOrNull()
+                TeamLiveLogsScreen(
+                    projectName = project.name,
+                    agents = agents,
+                    agentLiveLogs = agentLiveLogs,
+                    isTeamRunning = isTeamRunning && runningTeamProjectId == project.id,
+                    supervisorSnapshot = activeSnap,
+                    onClose = { showLiveLogsOverlay = false },
+                )
+            } else when (activeTab) {
                 TeamWorkspaceTab.CHAT -> {
                     val hasDisconnectedAgent = remember(agents, teamAgentAntigravityAuth, defaultAntigravityAuth, providerConfigs) {
                         agents.filter { it.config.isEnabled }.any { agent ->
