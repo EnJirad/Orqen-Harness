@@ -31,6 +31,10 @@
      - Applied again for step-a6b8ab7b / asgn-f98ac55b-a (Part 3 re-verification): the same run
        `46981784358` (success) covers the Part 3 integration commit set — see §0b of
        `.ai/agent-swarm/test-results.md`.
+      - Applied again for step-b56b406e / asgn-dc500588-1 (Part 1 re-verification): all three
+        recent runs (`46987134005` head `916c8bb`, `46985889711` head `59b7563`,
+        `46981784358` head `b3504bf`) concluded `success` and contain the Part 1 core-logic
+        commit set — see §0a of `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 
