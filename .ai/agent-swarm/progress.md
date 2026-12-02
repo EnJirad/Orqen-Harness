@@ -28,9 +28,13 @@
 - [x] **Phase 6 — Final Documentation & Handoff**
   - Completed `benchmark.md`, `progress.md`, `test-results.md`, `known-issues.md`, and `handoff.md`.
 
-## Re-Verification Record — Part 2 Review & QA (step-15467c5e, assignment asgn-1ba054ba-6)
+## Re-Verification Record — Part 2 Review & QA (step-15467c5e / remediated by step-8eccea76, assignment asgn-27e9066b-f)
 
-- **Scope:** Independent re-verification of Part 2 UI fixes (chat collapse toggles, monotonic agent timer, Grok-style input bar, top-bar mic/trash swap) introduced in commit `59b7563`.
-- **Method:** Static inspection of `app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt` (all required symbols confirmed: `AgentElapsedSessionTracker`, `computeElapsedSeconds`, `CHAT_INPUT_MAX_LINES=4`, `CHAT_INPUT_MAX_HEIGHT_DP=92`, `Icons.Default.Mic`, `AttachFile`, `ArrowUpward`, `ย่อรายละเอียด` / `ย่อข้อความ` collapse bars) and of regression tests in `app/src/test/java/com/jarves/mh/multiagent/ui/UiProductionReadinessTest.kt` (`agentElapsedSessionTrackerDoesNotResetOnActivityUpdatesUntilAgentStops`, `computeElapsedSecondsAndChatInputCapBoundsAreSafe`).
-- **Remote CI (GitHub Actions only, no local Gradle):** Workflow `android-build` run `46985889711` for HEAD `59b75633c40acd63ae079dbbbcee53c4fc12cc0d` (= `origin/main`, confirmed via `git ls-remote`) → `completed` / `success`. Job `Build + unit tests`: Unit tests ✅, Assemble debug APK ✅.
-- **Outcome:** REVIEW_APPROVED / TESTS_PASSED for Part 2 UI acceptance criteria.
+- **Scope:** Part 2 UI deliverables — instant model-switch verification UI & `nullnull...` sanitizer guard (`f39bea5`), plus Group Chat collapse toggles, monotonic agent timer, Grok-style input bar, and top-bar mic/trash swap (`59b7563`).
+- **Method:** Static inspection of `app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt` (`AgentElapsedSessionTracker`, `computeElapsedSeconds`, `CHAT_INPUT_MAX_LINES = 4`, `CHAT_INPUT_MAX_HEIGHT_DP = 92`, `Icons.Default.Mic`, `Icons.Default.AttachFile`, `Icons.Default.ArrowUpward`, full-width `>= 44.dp` disclosure buttons and `ย่อรายละเอียด` / `ย่อข้อความ` collapse bars), `ModelVerificationBanner.kt`, and regression tests in `app/src/test/java/com/jarves/mh/multiagent/ui/UiProductionReadinessTest.kt` (`agentElapsedSessionTrackerDoesNotResetOnActivityUpdatesUntilAgentStops`, `computeElapsedSecondsAndChatInputCapBoundsAreSafe`, `formatModelVerificationBadgeLabelCoversAllPhasesAndRedactsSecrets`, `sanitizeForDisplayStripsCorruptedNullRunsAndPreservesValidSingleNull`).
+- **Remote CI (GitHub Actions only, no local Gradle):**
+  - Run `46985889711` (`59b7563`, job `143839548802`): `completed/success` — Unit tests PASS, Assemble debug APK PASS.
+  - Run `46987134005` (`916c8bb`, job `143843841143`): `completed/success` — Unit tests PASS, Assemble debug APK PASS (`orqen-online-debug-apk` 22,161,056 bytes, `unit-test-reports` 272,654 bytes).
+- **Remediation Note (`step-8eccea76`):** Prior rejection on `step-15467c5e` was strictly a verdict-line formatting issue (no code or test failures). Standalone verdict recorded below:
+
+REVIEW_APPROVED

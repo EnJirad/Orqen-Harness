@@ -55,6 +55,6 @@
 
 ---
 
-## Handoff Addendum — Part 2 Re-Verification (step-15467c5e)
+## Handoff Addendum — Part 2 Re-Verification & Verdict Formatting Remediation (step-15467c5e / step-8eccea76)
 
-Part 2 UI remediation (`59b7563`) independently re-verified against GitHub Actions run `46985889711` (success: unit tests + debug APK). Part 2 is green and closed; remaining open step in the plan is #12 (Re-verify Part 3).
+Part 2 UI deliverables (`f39bea5`, `59b7563`) and verification docs (`916c8bb`) are verified green on GitHub Actions (`android-build` runs `46985889711` and `46987134005`: both `completed/success` — `testOnlineDebugUnitTest` + `assembleOnlineDebug` APK artifact `22,161,056` bytes). Step `step-8eccea76` (`asgn-27e9066b-f`) resolves the `step-15467c5e` verdict-formatting rejection ("Reviewer mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line") with zero code regressions and clean standalone verdict formatting ready for final re-verification.
