@@ -33,7 +33,9 @@ import com.jarves.mh.multiagent.supervisor.AgentHealthState
 import com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot
 import com.jarves.mh.multiagent.tasks.TeamTask
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -87,7 +89,7 @@ fun AiOfficeScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            coroutineScope.launch(Dispatchers.IO) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 engine.persistCurrentConfig(UniverseViewMode.OFFICE)
             }
         }

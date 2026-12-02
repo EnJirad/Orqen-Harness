@@ -31,5 +31,16 @@
    - `app/src/test/java/com/jarves/mh/multiagent/ui/office/AiOfficeUiStateAndPaletteTest.kt`
    - Verifies visual metadata completeness (zero emojis), back-to-front Painter's algorithm depth ordering in both 2D and 3D modes, active workstation detection, and view-mode persistence preservation.
 
-## Verification
-- Pending GitHub Actions CI run (`android-build.yml` -> `testOnlineDebugUnitTest` + `assembleOnlineDebug`). Local Gradle execution intentionally skipped per repository GitHub-only CI policy.
+## Verification & Review Fix (`step-49acd5fe` / `asgn-4a90a8bb-6`)
+- **Static & Contract Verification (PASS):**
+  - Verified all `R.string.*` references across `app/src/main/java/com/jarves/mh/multiagent/ui/office/*.kt`: `0` missing EN strings, `0` missing TH strings, `0` format-specifier mismatches (`36` EN / `36` TH office & hub strings).
+  - Verified all `com.jarves.mh.multiagent.office.*` imports across Part 2 UI and unit test files against Part 1 declarations (`46` declarations, `0` unresolved imports).
+  - Verified `0` emojis across all Part 2 UI Kotlin files and EN/TH XML resources; all Material icons backed by `androidx.compose.material:material-icons-extended`.
+  - Verified Part 1 engine isolation: `0` files modified under `app/src/main/java/com/jarves/mh/multiagent/office/` or `AiUniverse3DScreen.kt`.
+- **Surgical Fixes Applied:**
+  - `.github/workflows/gradle-build.yml` (`c743912`): Added `submodules: recursive` and Android 36 / Build Tools 35.0.0 / NDK 28.2.13676358 / CMake 3.22.1 toolchain setup so both `gradle-build.yml` and `android-build.yml` can build native PRoot sources cleanly on GitHub Actions.
+  - `app/src/main/java/com/jarves/mh/multiagent/ui/office/AiOfficeScreen.kt`: Replaced `coroutineScope.launch(Dispatchers.IO)` inside `DisposableEffect.onDispose` with `CoroutineScope(SupervisorJob() + Dispatchers.IO).launch` so config persistence is not silently cancelled when the composable leaves composition.
+- **GitHub Actions CI Status:**
+  - Local Gradle execution intentionally skipped per strict GitHub-only CI policy.
+  - Latest remote run on `origin/main` (`6d5060ca`, Part 1): run `46922021770` (`android-build`) -> `completed / success`.
+  - **Push Blocker:** `git push origin main` prompted for interactive GitHub credentials because `/root/.git-credentials` is `0` bytes and no GitHub token is present in the container environment. Local commits on `main` (`547a97c`, `1870451`, `c743912`, and the `AiOfficeScreen.kt` fix) are clean and ready to push as soon as GitHub credentials are restored by the harness/owner.
