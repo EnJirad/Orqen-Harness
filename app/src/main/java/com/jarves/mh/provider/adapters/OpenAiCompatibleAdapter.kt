@@ -219,6 +219,15 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
             requestJson.put("tools", ToolSchemaRenderer.openAi(options.tools))
             requestJson.put("tool_choice", "auto")
         }
+        // Ask the provider to report real token usage on the final stream chunk. Restricted to
+        // gateways known to honour the OpenAI extension: a strict custom/self-hosted endpoint may
+        // reject an unknown field, and a 400 is far worse than a locally estimated token count.
+        val reportsUsage = config.type == ProviderType.DEEPSEEK ||
+            config.type == ProviderType.OPENROUTER ||
+            (config.type == ProviderType.OPENAI_COMPATIBLE && base.contains("api.openai.com", ignoreCase = true))
+        if (reportsUsage) {
+            requestJson.put("stream_options", JSONObject().put("include_usage", true))
+        }
 
         try {
             conn.outputStream.use { it.write(requestJson.toString().toByteArray(Charsets.UTF_8)) }
@@ -321,6 +330,22 @@ class OpenAiCompatibleAdapter : ProviderAdapter {
         internal fun parseSseDataPayload(data: String): List<AiStreamChunk> {
             val out = mutableListOf<AiStreamChunk>()
             val chunkJson = JSONObject(data)
+            // Provider-reported usage (when `stream_options.include_usage` is honoured). This is the
+            // only figure ORQEN may label as actual rather than estimated.
+            chunkJson.optJSONObject("usage")?.let { usage ->
+                val cached = usage.optJSONObject("prompt_tokens_details")?.optInt("cached_tokens", 0) ?: 0
+                out.add(
+                    AiStreamChunk(
+                        deltaText = "",
+                        usage = TokenUsage(
+                            promptTokens = usage.optInt("prompt_tokens", 0),
+                            completionTokens = usage.optInt("completion_tokens", 0),
+                            totalTokens = usage.optInt("total_tokens", 0),
+                            cachedTokens = cached,
+                        ),
+                    ),
+                )
+            }
             val choices = chunkJson.optJSONArray("choices") ?: return out
             if (choices.length() == 0) return out
 

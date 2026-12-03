@@ -311,6 +311,37 @@ class AnthropicAdapter : ProviderAdapter {
                                         )
                                     }
                                 }
+                            } else if (eventType == "message_start") {
+                                // Real provider usage: input (and cache) tokens are reported when the
+                                // message opens, output tokens when it closes.
+                                val usage = eventObj.optJSONObject("message")?.optJSONObject("usage")
+                                if (usage != null) {
+                                    emit(
+                                        AiStreamChunk(
+                                            deltaText = "",
+                                            usage = TokenUsage(
+                                                promptTokens = usage.optInt("input_tokens", 0),
+                                                completionTokens = 0,
+                                                totalTokens = 0,
+                                                cachedTokens = usage.optInt("cache_read_input_tokens", 0),
+                                            ),
+                                        ),
+                                    )
+                                }
+                            } else if (eventType == "message_delta") {
+                                val usage = eventObj.optJSONObject("usage")
+                                if (usage != null) {
+                                    emit(
+                                        AiStreamChunk(
+                                            deltaText = "",
+                                            usage = TokenUsage(
+                                                promptTokens = 0,
+                                                completionTokens = usage.optInt("output_tokens", 0),
+                                                totalTokens = 0,
+                                            ),
+                                        ),
+                                    )
+                                }
                             } else if (eventType == "message_stop") {
                                 emit(AiStreamChunk(deltaText = "", isFinished = true, finishReason = "stop"))
                                 break

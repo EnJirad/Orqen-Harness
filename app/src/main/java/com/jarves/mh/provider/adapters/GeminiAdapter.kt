@@ -208,6 +208,20 @@ class GeminiAdapter : ProviderAdapter {
                         val data = l.substring(5).trim()
                         try {
                             val root = JSONObject(data)
+                            // Gemini reports the real usage counters on every streamed chunk.
+                            root.optJSONObject("usageMetadata")?.let { usage ->
+                                emit(
+                                    AiStreamChunk(
+                                        deltaText = "",
+                                        usage = TokenUsage(
+                                            promptTokens = usage.optInt("promptTokenCount", 0),
+                                            completionTokens = usage.optInt("candidatesTokenCount", 0),
+                                            totalTokens = usage.optInt("totalTokenCount", 0),
+                                            cachedTokens = usage.optInt("cachedContentTokenCount", 0),
+                                        ),
+                                    ),
+                                )
+                            }
                             val candidates = root.optJSONArray("candidates")
                             if (candidates != null && candidates.length() > 0) {
                                 val candidate = candidates.getJSONObject(0)

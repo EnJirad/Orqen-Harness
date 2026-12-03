@@ -46,6 +46,12 @@ data class TeamAgentExecutionResult(
     val testEvidence: List<TestExecutionEvidence> = emptyList(),
     val buildEvidence: List<BuildVerificationEvidence> = emptyList(),
     val nativeConversationId: String? = null,
+    /** Token-budget compactions performed inside this step's tool loop. */
+    val compactions: Int = 0,
+    /** Tool results replaced by a structured reference instead of being re-sent. */
+    val deduplicatedToolResults: Int = 0,
+    /** Per-request context/token analytics for every model call in this step. */
+    val contextMetrics: List<com.jarves.mh.context.ContextRequestMetrics> = emptyList(),
 )
 
 /**
@@ -78,6 +84,28 @@ class TeamAgentRunner(
     )
 
     private val activeProcesses = java.util.concurrent.ConcurrentHashMap<String, Process>()
+
+    /**
+     * Central context engine for every API-backed agent request.
+     *
+     * The durable store lets a task resume after process death with the same objective, decisions,
+     * constraints, errors and verification evidence instead of a blank context.
+     */
+    private val contextStateStore: com.jarves.mh.context.ContextStateStore? by lazy {
+        runCatching {
+            com.jarves.mh.context.FileContextStateStore(File(context.filesDir, "orqen/context"))
+        }.getOrNull()
+    }
+
+    val contextManager: com.jarves.mh.context.AgentContextManager by lazy {
+        com.jarves.mh.context.AgentContextManager(stateStore = contextStateStore)
+    }
+
+    /** Per-request token/context analytics for this process. */
+    fun contextAnalytics(): com.jarves.mh.context.ContextAnalyticsSnapshot = contextManager.snapshot()
+
+    /** Clears in-memory context sessions; durable task state remains on disk for resume. */
+    fun resetContextSessions() = contextManager.reset()
 
     fun clearResponseCache() {
         localResponseCache.clear()
@@ -146,11 +174,54 @@ class TeamAgentRunner(
         verificationJobs[slotId] = job
     }
 
+    private data class ProbedModel(val atMs: Long, val result: ModelProbeRawResult)
+
+    private val probeCache = java.util.concurrent.ConcurrentHashMap<String, ProbedModel>()
+    private val probeInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<ModelProbeRawResult>>()
+
+    /** Short TTL: recovery must not spam the provider with identical probes for the same model. */
+    private val probeTtlMs = 20_000L
+
+    fun clearProbeCache() {
+        probeCache.clear()
+    }
+
     /**
      * Runs a bounded live probe for [agent] and returns a [ModelProbeRawResult] with latency,
      * HTTP status code, and error detail for [ModelRecoveryProbeEngine].
+     *
+     * Identical concurrent probes for the same agent/model are coalesced and a successful or failed
+     * result is reused for [probeTtlMs]. Recovery used to launch a fresh network round trip for
+     * every supervisor tick, which multiplied requests during a single outage without ever
+     * producing new information.
      */
     suspend fun probeModelForRecovery(
+        agent: AgentState,
+        providerConfig: ProviderConfig?,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+        timeoutMs: Long = 15_000L,
+    ): ModelProbeRawResult {
+        val key = "${agent.config.slot.id}|${providerConfig?.id.orEmpty()}|${agent.config.providerId}|${agent.config.modelId}"
+        probeCache[key]?.let { cached ->
+            if (System.currentTimeMillis() - cached.atMs < probeTtlMs) return cached.result
+        }
+        val fresh = kotlinx.coroutines.CompletableDeferred<ModelProbeRawResult>()
+        val existing = probeInFlight.putIfAbsent(key, fresh)
+        if (existing != null) return existing.await()
+        return try {
+            val result = probeModelForRecoveryDirect(agent, providerConfig, isAntigravitySignedIn, timeoutMs)
+            probeCache[key] = ProbedModel(System.currentTimeMillis(), result)
+            fresh.complete(result)
+            result
+        } catch (err: Throwable) {
+            fresh.completeExceptionally(err)
+            throw err
+        } finally {
+            probeInFlight.remove(key, fresh)
+        }
+    }
+
+    private suspend fun probeModelForRecoveryDirect(
         agent: AgentState,
         providerConfig: ProviderConfig?,
         isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
@@ -485,6 +556,8 @@ class TeamAgentRunner(
         projectId: String? = null,
         sessionId: String? = null,
         permissions: AgentExecutionPermissions? = null,
+        contextObjective: String? = null,
+        contextConstraints: List<String> = emptyList(),
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult = withContext(Dispatchers.IO) {
         val (safeWorkspaceDir, safeSlug) = resolveSafeWorkspace(workspaceDir, projectSlug, projectId)
@@ -576,7 +649,9 @@ class TeamAgentRunner(
             }
         } else {
             val apiPrompt = if (enableWorkspaceTools && !readOnlyTools && permissions?.readOnly != true && permissions?.allowWorkspaceTools != false) {
-                antigravityWorkspacePrompt(safeSlug, effectivePrompt)
+                // No protocol here: runApiProvider injects it exactly once, in the system
+                // instruction. Previously it was concatenated in three places per request.
+                antigravityWorkspacePrompt(safeSlug, effectivePrompt, includeProtocol = false)
             } else {
                 effectivePrompt
             }
@@ -587,6 +662,8 @@ class TeamAgentRunner(
                 projectSlug = safeSlug,
                 prompt = apiPrompt,
                 imageFiles = validImages,
+                contextObjective = contextObjective,
+                contextConstraints = contextConstraints,
                 taskId = taskId,
                 stepId = stepId,
                 enableWorkspaceTools = enableWorkspaceTools,
@@ -980,6 +1057,8 @@ class TeamAgentRunner(
         mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
         sessionId: String? = null,
         permissions: AgentExecutionPermissions? = null,
+        contextObjective: String? = null,
+        contextConstraints: List<String> = emptyList(),
         onProgress: suspend (String) -> Unit,
     ): TeamAgentExecutionResult {
         val cfg = providerConfig ?: return TeamAgentExecutionResult(
@@ -1059,6 +1138,23 @@ class TeamAgentRunner(
                 appendLine("```")
             }
         }
+        // One isolated context per (agent, project, task, conversation). The identity is passed to
+        // the loop so compaction, analytics and task state all agree on which conversation they
+        // belong to, and unrelated agents can never share a bucket.
+        val effectiveAgentId = agentId ?: agent.config.slot.id
+        val contextIdentity = com.jarves.mh.context.ContextIdentity(
+            agentId = effectiveAgentId,
+            conversationId = conversationSessionId,
+            taskId = taskId,
+            projectId = projectSlug,
+            stepId = stepId,
+            sessionId = conversationSessionId,
+        )
+        val initialContextState = com.jarves.mh.context.TaskExecutionContext(
+            objective = contextObjective?.takeIf { it.isNotBlank() }
+                ?: agent.config.role.systemInstructions.take(400),
+            constraints = contextConstraints.take(8),
+        )
         val imageAttachments = imageFiles.mapNotNull { file ->
             runCatching {
                 val bytes = file.readBytes()
@@ -1111,13 +1207,26 @@ class TeamAgentRunner(
                     sessionId = conversationSessionId,
                     taskId = taskId,
                     stepId = stepId,
+                    contextManager = contextManager,
+                    contextIdentity = contextIdentity,
+                    contextMode = com.jarves.mh.context.ContextMode.of(effectiveReadOnly || !toolsEnabled),
+                    objectiveText = contextObjective.orEmpty(),
+                    initialTaskState = initialContextState,
                     onProgress = onProgress,
                 )
+                // Prefer real provider-reported usage when every request in the step reported it;
+                // otherwise fall back to the (now correct) local estimate. The two are never mixed
+                // into one number without saying which one it is.
+                val reportedInputs = loopRes.contextMetrics.mapNotNull { it.providerInputTokens }
+                val reportedOutputs = loopRes.contextMetrics.mapNotNull { it.providerOutputTokens }
+                val allReported = loopRes.contextMetrics.isNotEmpty() &&
+                    reportedInputs.size == loopRes.contextMetrics.size &&
+                    reportedOutputs.size == loopRes.contextMetrics.size
                 providerManager.recordUsage(
                     cfg.id,
                     resolvedModelId,
-                    loopRes.estimatedPromptTokens,
-                    loopRes.estimatedCompletionTokens,
+                    if (allReported) reportedInputs.sum() else loopRes.estimatedPromptTokens,
+                    if (allReported) reportedOutputs.sum() else loopRes.estimatedCompletionTokens,
                     isError = loopRes.isIncomplete,
                 )
                 val incompleteClassification = if (loopRes.isIncomplete) {
@@ -1136,6 +1245,9 @@ class TeamAgentRunner(
                     toolEvidence = loopRes.toolEvidence,
                     testEvidence = loopRes.testEvidence,
                     buildEvidence = loopRes.buildEvidence,
+                    compactions = loopRes.compactions,
+                    deduplicatedToolResults = loopRes.deduplicatedToolResults,
+                    contextMetrics = loopRes.contextMetrics,
                 )
             } else {
                 val fullText = StringBuilder()
@@ -1156,6 +1268,24 @@ class TeamAgentRunner(
                     }
                 }
                 val reply = fullText.toString().trim()
+                val chatSession = contextManager.session(
+                    identity = contextIdentity,
+                    mode = com.jarves.mh.context.ContextMode.CHAT,
+                    modelId = resolvedModelId,
+                    providerId = cfg.id,
+                    systemInstruction = systemInstruction,
+                    tools = emptyList(),
+                    maxOutputTokens = agent.config.maxTokens,
+                    initialTaskState = initialContextState,
+                )
+                chatSession.beginTurn(1)
+                chatSession.finishRequest(
+                    turnIndex = 1,
+                    messages = listOf(AiMessage(role = "user", content = prompt)),
+                    inputPromptChars = prompt.length + systemInstruction.length,
+                    outputText = reply,
+                    payloadBytes = (prompt.length + systemInstruction.length).toLong(),
+                )
                 val isEmptyReply = reply.isBlank()
                 // When workspace tools are disabled (e.g. strict Chat Mode), NEVER write files!
                 val written = emptyList<String>()

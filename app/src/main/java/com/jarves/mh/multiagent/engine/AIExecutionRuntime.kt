@@ -45,6 +45,10 @@ data class RuntimeExecutionRequest(
     val nativeConversationId: String? = null,
     val agentId: String? = null,
     val permissions: com.jarves.mh.runtime.AgentExecutionPermissions? = null,
+    /** Durable objective seeded into the context engine (survives compaction). */
+    val contextObjective: String? = null,
+    /** Owner acceptance criteria seeded into the context engine. */
+    val contextConstraints: List<String> = emptyList(),
 )
 
 data class RuntimeExecutionResponse(
@@ -138,6 +142,8 @@ class TeamAgentRunnerRuntimeAdapter(
             mcpToolInvoker = scopedMcpInvoker,
             sessionId = request.sessionId,
             permissions = request.permissions,
+            contextObjective = request.contextObjective,
+            contextConstraints = request.contextConstraints,
             onProgress = onProgress,
         )
         val completed = System.currentTimeMillis()

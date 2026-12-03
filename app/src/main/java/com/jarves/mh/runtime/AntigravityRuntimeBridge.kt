@@ -722,7 +722,16 @@ private fun MutableList<String>.addAntigravitySelection(model: String, effort: S
     }
 }
 
-internal fun antigravityWorkspacePrompt(projectSlug: String, prompt: String): String {
+internal fun antigravityWorkspacePrompt(
+    projectSlug: String,
+    prompt: String,
+    /**
+     * API agents already receive the engineering protocol in their system instruction; embedding
+     * it here as well sent three identical copies on every request. CLI agents have no system
+     * instruction, so they keep it.
+     */
+    includeProtocol: Boolean = true,
+): String {
     val buildGuidance = if (BuildModePolicy.githubOnly) {
         BuildModePolicy.githubOnlyPromptInstructions()
     } else {
@@ -744,7 +753,7 @@ internal fun antigravityWorkspacePrompt(projectSlug: String, prompt: String): St
 
         $buildGuidance
 
-        ${CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = BuildModePolicy.githubOnly)}
+        ${if (includeProtocol) CoreAgentPolicy.antigravityExecutionProtocol(readOnly = false, githubOnlyCi = BuildModePolicy.githubOnly) else ""}
         </pocketdev_workspace>
 
         $prompt

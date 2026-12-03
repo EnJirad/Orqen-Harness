@@ -1473,6 +1473,12 @@ data class AgenticLoopResult(
     val estimatedCompletionTokens: Int,
     val isIncomplete: Boolean = false,
     val incompleteReason: String? = null,
+    /** Number of token-budget compactions performed during this step. */
+    val compactions: Int = 0,
+    /** Number of tool results replaced by a structured reference instead of being re-sent. */
+    val deduplicatedToolResults: Int = 0,
+    /** Per-request analytics for every model call made by this loop. */
+    val contextMetrics: List<com.jarves.mh.context.ContextRequestMetrics> = emptyList(),
 )
 
 /**
@@ -1607,6 +1613,15 @@ object AgenticToolLoop {
         }
     }
 
+    /**
+     * Multi-turn autonomous loop for API providers.
+     *
+     * Context governance is delegated to [AgentContextManager] when one is supplied: tool results
+     * are compacted/referenced before they enter the conversation, and the message window is
+     * compacted against an adaptive token budget derived from the model's real context window
+     * instead of a fixed message count. Without a manager the loop keeps its previous behaviour
+     * (message-count pruning), so every existing caller and test is unaffected.
+     */
     suspend fun run(
         adapter: ProviderAdapter,
         config: ProviderConfig,
@@ -1623,12 +1638,9 @@ object AgenticToolLoop {
         extractFencedFiles: (File, String) -> List<String>,
         // One policy for every agent: a step's turn budget must not depend on the provider.
         maxTurns: Int = CoreAgentPolicy.MAX_TURNS,
-        // Keeps the per-turn prompt bounded: earlier tool dumps are dropped instead of being
-        // re-sent on every round trip, which is the single largest latency + token cost here.
+        // Fallback message ceiling used when no context manager governs the window.
         maxContextMessages: Int = CoreAgentPolicy.MAX_CONTEXT_MESSAGES,
-        // 8 KB rather than 1.6 KB: a single Gradle failure line plus its "What went wrong" block is
-        // routinely longer than 1.6 KB, so the old budget truncated exactly the diagnosis the agent
-        // needed. Elision keeps the tail (see [elideForAgent]), so the failure is never the part cut.
+        // Per-result ceiling handed to the compactor. Large values are summarised, not dropped.
         maxToolResultChars: Int = CoreAgentPolicy.MAX_TOOL_RESULT_CHARS,
         /** Native function-calling schemas. Empty keeps the text protocol (compatibility path). */
         tools: List<ToolSpec> = emptyList(),
@@ -1640,6 +1652,16 @@ object AgenticToolLoop {
         stepBudgetMs: Long = CoreAgentPolicy.STEP_BUDGET_MS,
         taskId: String? = null,
         stepId: String? = null,
+        /** Central context engine. Null keeps the legacy, manager-free behaviour. */
+        contextManager: com.jarves.mh.context.AgentContextManager? = null,
+        /** Isolated identity for this agent conversation. */
+        contextIdentity: com.jarves.mh.context.ContextIdentity? = null,
+        /** Chat Mode vs Task Mode context shape. */
+        contextMode: com.jarves.mh.context.ContextMode = com.jarves.mh.context.ContextMode.TASK,
+        /** Steady-state objective used for relevance-based excerpting of large tool output. */
+        objectiveText: String = "",
+        /** Pre-seeded durable task state (objective/constraints) from the orchestrator. */
+        initialTaskState: com.jarves.mh.context.TaskExecutionContext? = null,
         onProgress: suspend (String) -> Unit = {},
     ): AgenticLoopResult {
         val messages = mutableListOf(
@@ -1649,12 +1671,41 @@ object AgenticToolLoop {
         val allToolEvidence = mutableListOf<ToolExecutionEvidence>()
         val allTestEvidence = mutableListOf<TestExecutionEvidence>()
         val allBuildEvidence = mutableListOf<BuildVerificationEvidence>()
-        var totalPromptChars = initialPrompt.length + systemInstruction.length
+        var totalPromptChars = 0
         var totalCompletionChars = 0
         var lastReply = ""
         var turns = 0
         // Read results reused inside this step only; any mutation clears it.
         val toolReadCache = HashMap<String, Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?>>()
+
+        val ctxSession = contextManager?.session(
+            identity = contextIdentity ?: com.jarves.mh.context.ContextIdentity(
+                agentId = contextIdentity?.agentId ?: "orqen-agent",
+                conversationId = sessionId ?: (taskId ?: "default-conversation"),
+                taskId = taskId,
+                stepId = stepId,
+                sessionId = sessionId,
+            ),
+            mode = contextMode,
+            modelId = modelId,
+            providerId = config.id,
+            systemInstruction = systemInstruction,
+            tools = tools,
+            maxOutputTokens = maxTokens,
+            initialTaskState = (initialTaskState ?: com.jarves.mh.context.TaskExecutionContext())
+                .let { seed ->
+                    if (seed.objective.isBlank()) {
+                        seed.withObjective(objectiveText.ifBlank { initialPrompt }.take(700))
+                    } else {
+                        seed
+                    }
+                },
+        )
+        // A second attempt at the same step reuses the session's durable task state instead of
+        // rebuilding the context from scratch; count it honestly rather than restarting.
+        ctxSession?.enterStep(stepId)
+        val contextMetrics = mutableListOf<com.jarves.mh.context.ContextRequestMetrics>()
+        val toolSchemaChars = tools.sumOf { it.name.length + it.description.length + it.parameters.toString().length }
 
         var budgetExhausted = false
         val stepDeadlineMs = System.currentTimeMillis() + stepBudgetMs
@@ -1665,8 +1716,14 @@ object AgenticToolLoop {
                 break
             }
             turns = turn
+            ctxSession?.beginTurn(turn)
             val fullText = StringBuilder()
             val toolAccumulator = StreamToolCallAccumulator()
+            // Snapshot exactly what goes on the wire: this is what the analytics must report.
+            val sentMessages = messages.toList()
+            val sentChars = sentMessages.sumOf { messageChars(it) } + systemInstruction.length
+            totalPromptChars += sentChars
+            val payloadBytes = sentChars.toLong() + toolSchemaChars
             // ONE stalled request is worth timing out; the step as a whole is bounded by the turn
             // budget. The previous single `withTimeout` around the entire loop killed agents that
             // were making progress through many short turns.
@@ -1674,20 +1731,30 @@ object AgenticToolLoop {
                 adapter.sendChatCompletion(
                     config = config,
                     apiKey = apiKey,
-                    messages = messages,
+                    messages = sentMessages,
                     systemInstruction = systemInstruction,
                     modelId = modelId,
                     temperature = temperature,
                     maxTokens = maxTokens,
+                    // The session id is forwarded unchanged on every request, including this one,
+                    // so OpenCode routing never falls back to a shared provider-level session.
                     options = ProviderRequestOptions(tools = tools, sessionId = sessionId),
                 ).collect { chunk ->
                     if (chunk.deltaText.isNotEmpty() && fullText.length < maxResponseBytes) {
                         fullText.append(chunk.deltaText)
                     }
                     chunk.toolCallDelta?.let { toolAccumulator.accept(it) }
+                    ctxSession?.observeUsage(chunk.usage)
                 }
             }
             val reply = fullText.toString().trim()
+            ctxSession?.finishRequest(
+                turnIndex = turn,
+                messages = sentMessages,
+                inputPromptChars = sentChars,
+                outputText = reply,
+                payloadBytes = payloadBytes,
+            )?.let { contextMetrics.add(it) }
             lastReply = reply
             totalCompletionChars += reply.length
 
@@ -1714,13 +1781,17 @@ object AgenticToolLoop {
                             content = "Summarize the concrete changes you made and the verification/test results you observed so far. Do not call any tools.",
                         ),
                     )
+                    val sentSummary = messages.toList()
+                    val summaryChars = sentSummary.sumOf { messageChars(it) } + systemInstruction.length
+                    totalPromptChars += summaryChars
+                    ctxSession?.beginTurn(turn)
                     val summaryText = StringBuilder()
                     runCatching {
                         withTimeout(perTurnTimeoutMs) {
                             adapter.sendChatCompletion(
                                 config = config,
                                 apiKey = apiKey,
-                                messages = messages,
+                                messages = sentSummary,
                                 systemInstruction = systemInstruction,
                                 modelId = modelId,
                                 temperature = temperature,
@@ -1730,6 +1801,7 @@ object AgenticToolLoop {
                                 if (chunk.deltaText.isNotEmpty() && summaryText.length < maxResponseBytes) {
                                     summaryText.append(chunk.deltaText)
                                 }
+                                ctxSession?.observeUsage(chunk.usage)
                             }
                         }
                     }
@@ -1738,6 +1810,13 @@ object AgenticToolLoop {
                         lastReply = synthesized
                         totalCompletionChars += synthesized.length
                     }
+                    ctxSession?.finishRequest(
+                        turnIndex = turn,
+                        messages = sentSummary,
+                        inputPromptChars = summaryChars,
+                        outputText = synthesized,
+                        payloadBytes = summaryChars.toLong(),
+                    )?.let { contextMetrics.add(it) }
                 }
                 break
             }
@@ -1749,7 +1828,6 @@ object AgenticToolLoop {
                     toolCalls = if (usingNativeProtocol) nativeCalls else emptyList(),
                 ),
             )
-            val resultBlock = StringBuilder()
             // Speed: a turn that only READS (the common "explore before editing" turn) runs its
             // independent calls concurrently and reuses results already fetched earlier in this
             // step. Only taken when no mutating tool is present, so ordering can never be wrong:
@@ -1767,19 +1845,41 @@ object AgenticToolLoop {
                     val pending = toolCalls.map { call ->
                         async {
                             val cacheKey = "${call.first}|${call.second}"
-                            toolReadCache[cacheKey] ?: executor.executeTool(call.first, call.second, taskId, stepId)
-                                .also { toolReadCache[cacheKey] = it }
+                            val fingerprint = readFingerprint(workspaceDir, call.first, call.second)
+                            val reusable = fingerprint?.let { ctxSession?.recallReadOutcome(cacheKey, it) }
+                            if (reusable != null) {
+                                cachedReadToTriple(reusable)
+                            } else {
+                                toolReadCache[cacheKey] ?: executor.executeTool(call.first, call.second, taskId, stepId)
+                                    .also { outcome ->
+                                        toolReadCache[cacheKey] = outcome
+                                        rememberReadOutcome(ctxSession, cacheKey, fingerprint, outcome)
+                                    }
+                            }
                         }
                     }
                     pending.forEach { executed.add(it.await()) }
                 }
             } else {
                 for (call in toolCalls) {
-                    executed.add(executor.executeTool(call.first, call.second, taskId, stepId))
+                    val cacheKey = "${call.first}|${call.second}"
+                    val fingerprint = readFingerprint(workspaceDir, call.first, call.second)
+                    val reusable = fingerprint?.let { ctxSession?.recallReadOutcome(cacheKey, it) }
+                    if (reusable != null) {
+                        executed.add(cachedReadToTriple(reusable))
+                        continue
+                    }
+                    val outcome = executor.executeTool(call.first, call.second, taskId, stepId)
+                    executed.add(outcome)
+                    rememberReadOutcome(ctxSession, cacheKey, fingerprint, outcome)
                     // Any mutation invalidates reads cached earlier in this step.
                     if (call.first.lowercase() !in readOnlyNames) toolReadCache.clear()
                 }
             }
+            // Relevance vocabulary for excerpting: the task's own words plus what the model just
+            // said about what it is doing. This keeps summarised files useful rather than random.
+            val queryTokens = relevanceTokens(objectiveText, initialPrompt, reply)
+            val renderedResults = mutableListOf<String>()
             // A plain indexed loop, not forEachIndexed: the body suspends on `onProgress`.
             for (index in toolCalls.indices) {
                 val toolName = toolCalls[index].first
@@ -1790,39 +1890,72 @@ object AgenticToolLoop {
                 if (testEv != null) allTestEvidence.add(testEv)
                 if (buildEv != null) allBuildEvidence.add(buildEv)
 
-                resultBlock.appendLine(
-                    "[TOOL_RESULT name=\"${toolEv.toolName}\" ok=${toolEv.success}" +
-                        (toolEv.exitCode?.let { " exitCode=$it" } ?: "") + "]",
-                )
-                if (toolEv.stdout.isNotBlank()) {
-                    resultBlock.appendLine(elideForAgent(toolEv.stdout, maxToolResultChars))
+                // Preserve the outcome in durable task state BEFORE compaction can drop the message.
+                if (toolEv.modifiedFiles.isNotEmpty()) ctxSession?.rememberModifiedFiles(toolEv.modifiedFiles)
+                if (toolEv.toolName == "read_file" && !toolEv.targetPath.isNullOrBlank()) {
+                    ctxSession?.rememberFiles(listOf(toolEv.targetPath))
                 }
-                if (toolEv.stderr.isNotBlank()) {
-                    resultBlock.appendLine("STDERR: " + elideForAgent(toolEv.stderr, maxToolResultChars / 2))
+                if (!toolEv.success && toolEv.stderr.isNotBlank()) {
+                    ctxSession?.rememberError("${toolEv.toolName}: ${toolEv.stderr.take(200)}")
                 }
-                resultBlock.appendLine("[/TOOL_RESULT]")
+                testEv?.let { ev ->
+                    when (ev.outcome) {
+                        TestExecutionOutcome.TESTS_PASSED ->
+                            ctxSession?.rememberVerification("tests passed (${ev.command})")
+                        TestExecutionOutcome.TESTS_FAILED, TestExecutionOutcome.TESTS_ERROR ->
+                            ctxSession?.rememberError(
+                                "tests failing (${ev.command}): ${ev.stderr.ifBlank { ev.stdout }.take(160)}",
+                            )
+                        else -> Unit
+                    }
+                }
+                buildEv?.let { ev ->
+                    if (ev.success) {
+                        ctxSession?.rememberVerification("build succeeded (${ev.command})")
+                    } else {
+                        ctxSession?.rememberError("build failed (${ev.command}): ${ev.errorSummary.orEmpty().take(160)}")
+                    }
+                }
+
+                val compactedText = ctxSession?.renderToolResult(
+                    toolName = toolEv.toolName,
+                    targetPath = toolEv.targetPath,
+                    argsKey = toolCalls[index].second,
+                    stdout = toolEv.stdout,
+                    stderr = toolEv.stderr,
+                    success = toolEv.success,
+                    maxChars = maxToolResultChars,
+                    queryTokens = queryTokens,
+                )?.text
+                val rendered = compactedText ?: buildString {
+                    appendLine(
+                        "[TOOL_RESULT name=\"${toolEv.toolName}\" ok=${toolEv.success}" +
+                            (toolEv.exitCode?.let { " exitCode=$it" } ?: "") + "]",
+                    )
+                    if (toolEv.stdout.isNotBlank()) {
+                        resultBlockAppendLine(this, elideForAgent(toolEv.stdout, maxToolResultChars))
+                    }
+                    if (toolEv.stderr.isNotBlank()) {
+                        resultBlockAppendLine(this, "STDERR: " + elideForAgent(toolEv.stderr, maxToolResultChars / 2))
+                    }
+                    appendLine("[/TOOL_RESULT]")
+                }
+                renderedResults.add(rendered)
             }
             if (usingNativeProtocol) {
                 // The provider expects one tool message per call, keyed by the call id it issued.
                 nativeCalls.forEachIndexed { index, call ->
-                    val (toolEv, _, _) = executed[index]
-                    val body = buildString {
-                        appendLine("ok=${toolEv.success}" + (toolEv.exitCode?.let { " exitCode=$it" } ?: ""))
-                        if (toolEv.stdout.isNotBlank()) appendLine(elideForAgent(toolEv.stdout, maxToolResultChars))
-                        if (toolEv.stderr.isNotBlank()) append("STDERR: " + elideForAgent(toolEv.stderr, maxToolResultChars / 2))
-                    }.trim()
                     messages.add(
                         AiMessage(
                             role = "tool",
-                            content = body,
+                            content = renderedResults.getOrElse(index) { "ok=false" },
                             name = call.name,
                             toolCallId = call.id,
                         ),
                     )
                 }
             } else {
-                val toolFeedback = resultBlock.toString().trim()
-                totalPromptChars += toolFeedback.length
+                val toolFeedback = renderedResults.joinToString("\n")
                 messages.add(
                     AiMessage(
                         role = "user",
@@ -1830,8 +1963,13 @@ object AgenticToolLoop {
                     ),
                 )
             }
-            // Keep the original task at index 0 and the newest turns; drop the oldest middle ones.
-            pruneContextWindow(messages, maxContextMessages)
+            // Adaptive governance: token budget first, message ceiling as a floor. The manager
+            // compacts older turns into durable task state instead of dropping them silently.
+            val governance = ctxSession?.govern(messages, maxContextMessages, turn)
+            if (governance == null) {
+                pruneContextWindow(messages, maxContextMessages)
+            }
+            renderedResults.clear()
         }
 
         var missingFinalSummary = false
@@ -1866,6 +2004,14 @@ object AgenticToolLoop {
             else -> null
         }
 
+        ctxSession?.updateTaskState { state ->
+            state
+                .withModifiedFiles(allModified)
+                .withCompletedStep("loop: $turns turn(s), ${allToolEvidence.size} tool call(s)")
+                .let { s -> if (lastReply.isNotBlank()) s.withDecision(lastReply.take(200)) else s }
+        }
+        ctxSession?.persist()
+
         return AgenticLoopResult(
             // Same rule as TeamAgentRunner: a blank final turn is not a completed verification, and
             // an exhausted step budget is reported as incomplete rather than as a finished step.
@@ -1886,6 +2032,83 @@ object AgenticToolLoop {
             estimatedCompletionTokens = (totalCompletionChars / 4).coerceAtLeast(0),
             isIncomplete = isIncomplete,
             incompleteReason = incompleteReason,
+            compactions = ctxSession?.compactionCount ?: 0,
+            deduplicatedToolResults = ctxSession?.deduplicatedCount ?: 0,
+            contextMetrics = contextMetrics,
         )
     }
+
+    /** Fingerprint of a pure read's input, or null when the tool is not a safe replay. */
+    private fun readFingerprint(workspaceDir: File, toolName: String, argsJson: String): Long? {
+        if (toolName.lowercase() != "read_file") return null
+        val path = runCatching { JSONObject(argsJson.ifBlank { "{}" }).optString("path") }.getOrNull()
+        if (path.isNullOrBlank()) return null
+        val file = File(workspaceDir, path.removePrefix("/"))
+        if (!file.isFile) return null
+        return file.lastModified() xor file.length()
+    }
+
+    private fun rememberReadOutcome(
+        ctxSession: com.jarves.mh.context.AgentContextSession?,
+        cacheKey: String,
+        fingerprint: Long?,
+        outcome: Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?>,
+    ) {
+        if (ctxSession == null || fingerprint == null) return
+        val evidence = outcome.first
+        if (!evidence.success) return
+        ctxSession.rememberReadOutcome(
+            cacheKey,
+            com.jarves.mh.context.CachedReadOutcome(
+                toolName = evidence.toolName,
+                argsJson = cacheKey.substringAfter('|', ""),
+                path = evidence.targetPath,
+                exitCode = evidence.exitCode,
+                stdout = evidence.stdout,
+                stderr = evidence.stderr,
+                success = true,
+                fingerprint = fingerprint,
+            ),
+        )
+    }
+
+    private fun cachedReadToTriple(
+        cached: com.jarves.mh.context.CachedReadOutcome,
+    ): Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?> {
+        val now = System.currentTimeMillis()
+        return Triple(
+            ToolExecutionEvidence(
+                toolName = cached.toolName,
+                targetPath = cached.path,
+                startedAtMs = now,
+                completedAtMs = now,
+                exitCode = cached.exitCode,
+                stdout = cached.stdout,
+                stderr = cached.stderr,
+                success = cached.success,
+            ),
+            null,
+            null,
+        )
+    }
+
+    private fun messageChars(message: AiMessage): Int =
+        message.content.length + message.toolCalls.sumOf { it.name.length + it.argumentsJson.length } +
+            message.images.sumOf { it.base64Data.length }
+
+    /** Kept for source compatibility with the previous inline rendering path. */
+    private fun resultBlockAppendLine(builder: StringBuilder, line: String) {
+        builder.appendLine(line)
+    }
+
+    /** Bounded relevance vocabulary used to pick the useful part of a large file read. */
+    private fun relevanceTokens(vararg texts: String): Set<String> =
+        texts.joinToString(" ")
+            .lowercase()
+            .split(Regex("[^a-z0-9_]+"))
+            .asSequence()
+            .filter { it.length >= 4 }
+            .distinct()
+            .take(250)
+            .toSet()
 }
