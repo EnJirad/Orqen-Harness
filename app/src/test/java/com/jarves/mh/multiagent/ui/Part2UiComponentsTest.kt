@@ -12,6 +12,14 @@ import org.junit.Test
 class Part2UiComponentsTest {
 
     @Test
+    fun followTailRequiresTheActualEndOfALongItemToBeNear() {
+        assertFalse(isChatTailNear(2, 0, 500, 500, 48))
+        assertFalse(isChatTailNear(1, 0, 3500, 500, 48))
+        assertTrue(isChatTailNear(2, 1, 548, 500, 48))
+        assertFalse(isChatTailNear(2, 1, 549, 500, 48))
+    }
+
+    @Test
     fun apkDeliveryPhaseLabelsAreNonBlankAndEmojiFreeInThaiAndEnglish() {
         val locales = listOf(Locale.ENGLISH, Locale("th", "TH"))
         for (locale in locales) {

@@ -245,12 +245,14 @@ fun CentralGroupChatScreen(
     val totalItems = messages.size + workingAgents.size + (if (hasStreaming) 1 else 0) + visibleThinkingAgents.size
     var prevTotalCount by remember { mutableIntStateOf(totalItems) }
 
-    val isPinnedToBottom by remember {
+    val followDistancePx = with(LocalDensity.current) { 48.dp.roundToPx() }
+    val isPinnedToBottom by remember(listState, followDistancePx) {
         derivedStateOf {
             val info = listState.layoutInfo
-            val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            val count = info.totalItemsCount
-            count == 0 || lastIdx >= (count - 2).coerceAtLeast(0) || !listState.canScrollForward
+            val last = info.visibleItemsInfo.lastOrNull()
+            !listState.isScrollInProgress && (!listState.canScrollForward || (last != null &&
+                isChatTailNear(info.totalItemsCount, last.index, last.offset + last.size,
+                    info.viewportEndOffset, followDistancePx)))
         }
     }
 
@@ -287,8 +289,7 @@ fun CentralGroupChatScreen(
     var prevImeBottom by remember { mutableIntStateOf(0) }
     LaunchedEffect(imeBottom) {
         if (imeBottom > prevImeBottom && totalItems > 0) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            if (lastVisible >= (totalItems - 4).coerceAtLeast(0) || !listState.canScrollForward) {
+            if (isPinnedToBottom) {
                 listState.scrollToItem(totalItems - 1, scrollOffset = 10_000)
             }
         }
@@ -1437,6 +1438,9 @@ internal fun ThinkingPulseSpark(
     )
 }
 
+internal fun isChatTailNear(count: Int, visibleIndex: Int, itemEnd: Int, viewportEnd: Int, tolerance: Int): Boolean =
+    count > 0 && visibleIndex == count - 1 && itemEnd - viewportEnd <= tolerance
+
 internal const val CHAT_AUTO_COLLAPSE_MAX_CHARS = 420
 internal const val CHAT_AUTO_COLLAPSE_MAX_LINES = 8
 internal const val CHAT_COLLAPSED_PREVIEW_LINES = 6
@@ -1917,7 +1921,7 @@ private fun LiveAgentWorkingBubble(
             border = if (expanded) BorderStroke(0.8.dp, scheme.outlineVariant.copy(alpha = 0.45f)) else null,
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 44.dp)
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(role = Role.Button) { expanded = !expanded },
         ) {
@@ -2000,7 +2004,7 @@ private fun LiveAgentWorkingBubble(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 38.dp)
+                            .heightIn(min = 48.dp)
                             .clickable(role = Role.Button) { expanded = false }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2203,7 +2207,7 @@ fun GroupChatBubble(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .then(
                                 if (hasExpandableDetails) {
@@ -2283,7 +2287,7 @@ fun GroupChatBubble(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 40.dp)
+                                        .heightIn(min = 48.dp)
                                         .clickable(role = Role.Button) { detailsExpanded = false }
                                         .padding(horizontal = 12.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2366,7 +2370,7 @@ fun GroupChatBubble(
                         border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(role = Role.Button) { messageExpanded = false },
                     ) {
@@ -2404,7 +2408,7 @@ fun GroupChatBubble(
                     )
                 }
 
-                // Auto-collapse expand/collapse bar for long messages (reliable 40dp+ touch target)
+                // Auto-collapse expand/collapse bar for long messages (48dp minimum touch target)
                 if (isLongMessage) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -2412,7 +2416,7 @@ fun GroupChatBubble(
                         border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(role = Role.Button) { messageExpanded = !messageExpanded },
                     ) {
