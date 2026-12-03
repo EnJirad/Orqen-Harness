@@ -1442,22 +1442,43 @@ class WorkspaceToolExecutor(
             return Triple(passed, failed, skipped)
         }
 
+        // Matches any Gradle assemble task, including flavour-qualified ones such as
+        // `assembleOnlineDebug` / `assembleOfflineRelease`, which a plain `contains("assembledebug")`
+        // check silently misses. Internal (not private) so the regression suite can pin the
+        // flavour-qualified behaviour against accidental re-narrowing.
+        internal val assembleTaskPattern =
+            Regex("""\bassemble[a-z0-9]*(debug|release)\b""", RegexOption.IGNORE_CASE)
+
         fun isBuildCommand(command: String): Boolean {
             val lower = command.lowercase()
-            return lower.contains("assembledebug") ||
-                lower.contains("assemblerelease") ||
+            return assembleTaskPattern.containsMatchIn(lower) ||
                 lower.contains("gradle") && lower.contains("assemble") ||
                 lower.contains("npm run build") ||
                 lower.contains("cargo build")
         }
 
         fun locateVerifiedApk(workspaceDir: File, variant: String = "debug"): File? {
-            val variantDir = File(workspaceDir, "app/build/outputs/apk/$variant")
-            val searchRoot = if (variantDir.isDirectory) variantDir else File(workspaceDir, "app/build/outputs/apk")
-            if (!searchRoot.isDirectory) return null
-            return searchRoot.walkTopDown()
+            val apkRoot = File(workspaceDir, "app/build/outputs/apk")
+            if (!apkRoot.isDirectory) return null
+            val normalized = variant.trim().lowercase().ifBlank { "debug" }
+
+            // Build layouts differ across projects:
+            //   no flavours     -> apk/<variant>/<name>.apk            (apk/debug/app-debug.apk)
+            //   with flavours   -> apk/<flavor>/<variant>/<name>.apk   (apk/online/debug/app-online-debug.apk)
+            // Stopping at apk/<variant>/ whenever that directory merely exists let a stale
+            // non-flavoured leftover shadow the real flavoured artifact, so verification reported
+            // "no APK" for a build that had in fact succeeded. Search the whole tree instead and
+            // prefer files whose path carries the requested variant segment.
+            val candidates = apkRoot.walkTopDown()
                 .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) && it.length() > 0L }
-                .maxByOrNull { it.lastModified() }
+                .toList()
+            if (candidates.isEmpty()) return null
+
+            val matching = candidates.filter { file ->
+                file.absolutePath.lowercase().split(File.separatorChar).contains(normalized)
+            }
+            // The newest file wins so leftovers from an earlier run can never mask a fresh build.
+            return (matching.ifEmpty { candidates }).maxByOrNull { it.lastModified() }
         }
     }
 }
