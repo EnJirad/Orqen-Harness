@@ -317,7 +317,10 @@ object MultiPartPlanManager {
                     add(reportPath)
                     if (isAndroidProject && isFinal) add("app/build/outputs/apk/debug/*.apk")
                 },
-                requireIndependentReview = true,
+                // Lean execution: a trivial single-part task does not pay for a separate reviewer.
+                // Owner teams that require independent review still get it through the supervisor's
+                // explicit override, which takes precedence over this per-Part default.
+                requireIndependentReview = shape.independentReview,
                 requireTestsPass = true,
                 requireBuildPass = isAndroidProject && isFinal,
                 status = if (prevDeps.isEmpty()) ExecutionPartStatus.READY else ExecutionPartStatus.PENDING,
