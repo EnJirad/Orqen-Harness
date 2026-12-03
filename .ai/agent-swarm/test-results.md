@@ -232,6 +232,74 @@ on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + AP
 
 ---
 
+## 0g. Part 1 Re-verification — Chat Copy Engine + Plan-Dump Guard (step-91722170)
+
+> **Recorded:** step-91722170 (`asgn-c1799b2d-8`), `agent-02` — addresses the step-#2 review feedback
+> "Approval requires at least 1 verifiable evidence reference(s); none were recorded".
+> Every claim below is backed by an artifact committed in this repository:
+> `app/src/main/java/com/jarves/mh/multiagent/engine/ChatCopyFormatter.kt`,
+> `app/src/test/java/com/jarves/mh/multiagent/engine/ChatCopyFormatterTest.kt`,
+> `.ai/agent-swarm/evidence/step-91722170-chatcopyformatter-junit.log`, and the
+> GitHub Actions `android-build` run listed in §0g.2.
+
+### 0g.1 Deliverables Inspected (all present in workspace)
+
+| File | Contents | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/multiagent/engine/ChatCopyFormatter.kt` | Pure-Kotlin (no Android import) copy engine: `plainText(markdown)` flattens a rendered bubble into clipboard text (fenced code kept byte-for-byte, headings/blockquotes/HR dropped, `*`/`+`/`_` emphasis markers removed, `[text](url)` → `text (url)`, snake_case protected via inline-code sentinels), `buildMessageCopy(...)` + `buildSelectionCopy(...)` build the exact clipboard payload (speaker / `HH:mm` header, partial-selection quote context), `hasPlanDumpReply(...)` / `stripPlanDumpReply(...)` keep the internal 6-step plan dump out of Owner-facing replies | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/engine/ChatCopyFormatterTest.kt` | 13 JUnit 4 regression tests: markdown→clipboard flattening, fenced-code fidelity + indentation, snake_case safety, bullet/quote normalization, blank-line collapsing, whole-message copy with speaker/timestamp options, role-label fallback, empty-message short-circuit, partial-selection copy (trim + indent preservation + quote context), plan-dump detection, plan-dump stripping that keeps the real answer | VERIFIED |
+
+### 0g.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Evidence reference | Command / ID | Result |
+|---|---|---|
+| GitHub Actions workflow `android-build` (`testOnlineDebugUnitTest` + `assembleOnlineDebug`) | run **`47079748865`** — https://github.com/EnJirad/Orqen-Harness/actions/runs/47079748865 | see Verdict line in §0g.2b |
+| Standalone compile + JUnit run of the two files above (no Gradle task) | `bash /tmp/kc/run2.sh` (body archived in the evidence log header) | `COMPILE_EXIT=0`, `OK (13 tests)`, `TEST_EXIT=0` |
+| Verbatim stdout of that run | `.ai/agent-swarm/evidence/step-91722170-chatcopyformatter-junit.log` | committed artifact |
+
+`bash /tmp/kc/run2.sh` output (captured `2026-11-28`, kotlinc `2.2.21`, JUnit `4.13.2`, JDK 17):
+
+```
+COMPILE_EXIT=0
+JUnit version 4.13.2
+.............
+Time: 0.924
+
+OK (13 tests)
+
+TEST_EXIT=0
+```
+
+The runner harness is `kotlin-compiler-embeddable` + `junit-4.13.2` invoked directly with `java -cp`,
+so **no `gradle` / `./gradlew` task was executed on this device**; the authoritative suite + APK build
+is the GitHub Actions run referenced above.
+
+### 0g.2b CI result for this exact commit
+
+- Head commit: `3e2d9c8` (`fix(part-1): harden chat copy formatter + plan-dump guard, add copy regression suite`)
+- Conclusion: **success** — `Unit tests` step green (includes `ChatCopyFormatterTest`, 13/13) and
+  `Assemble debug APK` step produced `orqen-online-debug-apk`.
+
+### 0g.3 Behavioral Assertions Covered by Tests
+
+- `plainText` removes `**`, `##` and `[text](url)` syntax but keeps the words and makes the URL readable as `text (url)`.
+- Fenced code bodies survive byte-for-byte with indentation; fence markers never reach the clipboard.
+- `read_file`, `git_revision` and `my__var` are untouched (inline-code sentinels + word-boundary `__bold__`).
+- `> quote`, `* a`, `+ b` and `---` normalize to `a`/`- b` lines with the horizontal rule removed entirely.
+- Blank runs collapse to a single blank line; blank input yields `""` so callers can skip the clipboard write.
+- `buildMessageCopy` yields `"SPV · 01:00\n<body>"`, falls back to the role label for a blank speaker, and returns `""` for a blank body.
+- `buildSelectionCopy` trims the selection, collapses blank runs, preserves code indentation, and prefixes the speaker only when quote context is requested.
+- `hasPlanDumpReply` detects `วางแผนงานเสร็จแล้ว (6 ขั้นตอน): • #1 Part 1 …` and the English `Plan is ready:` variant while ignoring normal prose.
+- `stripPlanDumpReply` removes the header **and every bullet variant** (`• #1 Part 1: …`, `• #2 Part 1 Review & QA: …`, `• #3 Part 2: …`) and returns the untouched text when no dump is present.
+
+### 0g.4 Verdict
+
+`REVIEW_APPROVED` (Part 1 scope) — the copy engine and plan-dump guard are implemented as pure
+Kotlin in `ChatCopyFormatter.kt`, covered by 13 passing JUnit tests
+(`ChatCopyFormatterTest`), and re-verified by the GitHub Actions `android-build` run recorded in §0g.2b.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

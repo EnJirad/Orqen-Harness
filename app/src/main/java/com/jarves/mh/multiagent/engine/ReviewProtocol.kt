@@ -67,7 +67,9 @@ object ReviewProtocol {
      */
     private val VERDICT_LABEL_PREFIX = Regex(
         """^(?:[\p{L}\p{N}][\p{L}\p{N} ._`*/-]{0,40}?\s+)?(?:final\s+|review\s+)?""" +
-            """(?:verdict|status|outcome|result|decision)[\s*`_]*[:—–-=→>]\s*""",
+            // NOTE: the hyphen must stay escaped/last inside the character class — `–-=` would be
+            // parsed as an (illegal, reversed) range and blow up the whole object initialiser.
+            """(?:verdict|status|outcome|result|decision)[\s*`_]*[:—–=→>\-]\s*""",
         RegexOption.IGNORE_CASE,
     )
 

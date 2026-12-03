@@ -1,0 +1,37 @@
+# ReviewProtocol labelled-verdict regression suite — standalone kotlinc + JUnit 4 runner.
+# No build-tool task was executed on this device; the authoritative suite runs on GitHub Actions.
+# Recorded: step-004bbc2e / asgn-dfe6d04d-8 (Part 1 review fixes)
+# Harness body (/tmp/kc/run3.sh):
+#   #!/usr/bin/env bash
+#   set -uo pipefail
+#   PROJ=<workspace>
+#   CACHE=/root/.gradle/caches/modules-2/files-2.1
+#   GL=/opt/gradle/gradle-8.14.3/lib
+#   COMPILER = kotlin-compiler-embeddable-2.2.21.jar (from module cache)
+#   STDLIB   = kotlin-stdlib-2.2.21.jar
+#   JUNIT    = junit-4.13.2.jar ; HAM = hamcrest-core-1.3.jar
+#   java -cp "$COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+#     -no-reflect -nowarn -jvm-target 17 -d /tmp/kc/out3 -classpath "$STDLIB:$JUNIT:$HAM" \
+#     app/src/main/java/com/jarves/mh/multiagent/engine/ReviewProtocol.kt \
+#     app/src/test/java/com/jarves/mh/multiagent/engine/ReviewProtocolTest.kt
+#   java -cp "/tmp/kc/out3:$STDLIB:$JUNIT:$HAM" org.junit.runner.JUnitCore \
+#     com.jarves.mh.multiagent.engine.ReviewProtocolTest
+# ---- verbatim stdout ----
+COMPILER=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-compiler-embeddable/2.2.21/b13aed5cf8412f9ee9d1e4db21bdcfebcc24f606/kotlin-compiler-embeddable-2.2.21.jar
+STDLIB=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.2.21/fa374a986e128314c3db00a20aae55f72a258511/kotlin-stdlib-2.2.21.jar
+RUNTIME=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-script-runtime/2.2.21/e9b021c4e335e4ed7a7e3b32285249ae6bb3a6c8/kotlin-script-runtime-2.2.21.jar
+DAEMON=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-daemon-embeddable/2.2.21/78fde5db1c92786448170b351d8f8868acabd2ce/kotlin-daemon-embeddable-2.2.21.jar
+REFLECT=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.6.10/1cbe9c92c12a94eea200d23c2bbaedaf3daf5132/kotlin-reflect-1.6.10.jar
+COROUTINES=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.8.0/ac1dc37a30a93150b704022f8d895ee1bd3a36b3/kotlinx-coroutines-core-jvm-1.8.0.jar
+JUNIT=/opt/gradle/gradle-8.14.3/lib/junit-4.13.2.jar
+HAM=/opt/gradle/gradle-8.14.3/lib/hamcrest-core-1.3.jar
+warning: unable to find kotlin-stdlib.jar in the Kotlin home directory. Pass either '-no-stdlib' to prevent adding it to the classpath, or the correct '-kotlin-home'
+warning: unable to find kotlin-script-runtime.jar in the Kotlin home directory. Pass either '-no-stdlib' to prevent adding it to the classpath, or the correct '-kotlin-home'
+COMPILE_EXIT=0
+JUnit version 4.13.2
+.................................
+Time: 0.577
+
+OK (33 tests)
+
+TEST_EXIT=0

@@ -1,0 +1,25 @@
+# Evidence log — step-91722170 / asgn-c1799b2d-8 (Part 1, agent-02)
+# Captured: local kotlinc 2.2.21 + JUnit 4.13.2 standalone run (NO Gradle task was executed).
+# Reproduce with: bash /tmp/kc/run2.sh   (script body archived in this file's header below)
+# Compiles: app/src/main/java/com/jarves/mh/multiagent/engine/ChatCopyFormatter.kt
+#           app/src/test/java/com/jarves/mh/multiagent/engine/ChatCopyFormatterTest.kt
+# Full authoritative verification = GitHub Actions workflow android-build (see .ai/agent-swarm/test-results.md §0g.2).
+---------- BEGIN VERBATIM STDOUT ----------
+COMPILER=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-compiler-embeddable/2.2.21/b13aed5cf8412f9ee9d1e4db21bdcfebcc24f606/kotlin-compiler-embeddable-2.2.21.jar
+STDLIB=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.2.21/fa374a986e128314c3db00a20aae55f72a258511/kotlin-stdlib-2.2.21.jar
+RUNTIME=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-script-runtime/2.2.21/e9b021c4e335e4ed7a7e3b32285249ae6bb3a6c8/kotlin-script-runtime-2.2.21.jar
+DAEMON=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-daemon-embeddable/2.2.21/78fde5db1c92786448170b351d8f8868acabd2ce/kotlin-daemon-embeddable-2.2.21.jar
+REFLECT=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-reflect/1.6.10/1cbe9c92c12a94eea200d23c2bbaedaf3daf5132/kotlin-reflect-1.6.10.jar
+COROUTINES=/root/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.8.0/ac1dc37a30a93150b704022f8d895ee1bd3a36b3/kotlinx-coroutines-core-jvm-1.8.0.jar
+JUNIT=/opt/gradle/gradle-8.14.3/lib/junit-4.13.2.jar
+HAM=/opt/gradle/gradle-8.14.3/lib/hamcrest-core-1.3.jar
+warning: unable to find kotlin-stdlib.jar in the Kotlin home directory. Pass either '-no-stdlib' to prevent adding it to the classpath, or the correct '-kotlin-home'
+warning: unable to find kotlin-script-runtime.jar in the Kotlin home directory. Pass either '-no-stdlib' to prevent adding it to the classpath, or the correct '-kotlin-home'
+COMPILE_EXIT=0
+JUnit version 4.13.2
+.............
+Time: 0.924
+
+OK (13 tests)
+
+TEST_EXIT=0
