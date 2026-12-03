@@ -14,6 +14,8 @@ enum class SpvPlanningStage {
     PLAN_APPROVED,
     DELEGATING,
     EXECUTING,
+    COMPLETED,
+    CANCELLED,
 }
 
 enum class ExecutionPartStatus {
@@ -97,6 +99,8 @@ data class MultiPartExecutionState(
     val failureReason: String? = null,
     val recoveryState: String? = null,
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val completedAtMs: Long? = null,
+    val completionSummary: String? = null,
 )
 
 data class MultiPartValidationResult(
@@ -543,7 +547,11 @@ object MultiPartPlanManager {
             }
         }
 
+        val allPartsCompleted = updatedParts.isNotEmpty() && updatedParts.all { it.status == ExecutionPartStatus.COMPLETED }
+        val nextStage = if (allPartsCompleted) SpvPlanningStage.COMPLETED else SpvPlanningStage.EXECUTING
+
         val updatedPlan = plan.copy(
+            stage = nextStage,
             parts = updatedParts,
             updatedAtMs = now,
         )
@@ -559,11 +567,14 @@ object MultiPartPlanManager {
             MultiPartExecutionState(
                 planId = updatedPlan.planId,
                 version = updatedPlan.version,
-                stage = SpvPlanningStage.EXECUTING,
-                currentPartId = selectNextEligiblePart(updatedPlan)?.partId,
+                stage = nextStage,
+                currentPartId = if (allPartsCompleted) null else selectNextEligiblePart(updatedPlan)?.partId,
+                currentStepId = null,
                 activeDelegationPartId = null,
                 failureReason = updatedPart.lastError,
                 recoveryState = if (passed) null else "RETRY_OR_REMEDIATE",
+                updatedAtMs = now,
+                completedAtMs = if (allPartsCompleted) now else null,
             ),
         )
 
@@ -795,8 +806,159 @@ object MultiPartPlanManager {
                 failureReason = o.optString("failureReason").ifBlank { null },
                 recoveryState = o.optString("recoveryState").ifBlank { null },
                 updatedAtMs = o.optLong("updatedAtMs"),
+                completedAtMs = if (o.has("completedAtMs") && !o.isNull("completedAtMs")) o.getLong("completedAtMs") else null,
+                completionSummary = if (o.has("completionSummary") && !o.isNull("completionSummary")) {
+                    o.optString("completionSummary").ifBlank { null }
+                } else null,
             )
         }.getOrNull()
+    }
+
+    /**
+     * Returns true when the latest persisted plan / execution state in [workspaceDir] has been
+     * permanently committed as [SpvPlanningStage.COMPLETED] or [SpvPlanningStage.CANCELLED]
+     * (or every part is already COMPLETED).
+     * Recovery must check this guard first and never restart finished or stopped work.
+     */
+    fun isExecutionPermanentlyCompleted(workspaceDir: File): Boolean {
+        val execState = loadExecutionState(workspaceDir)
+        if (execState?.stage == SpvPlanningStage.COMPLETED) return true
+        val plan = loadPlan(workspaceDir) ?: return false
+        if (plan.stage == SpvPlanningStage.COMPLETED) return true
+        return plan.parts.isNotEmpty() && plan.parts.all { it.status == ExecutionPartStatus.COMPLETED }
+    }
+
+    fun isPlanTerminal(workspaceDir: File, expectedPlanId: String? = null): Boolean {
+        val execState = loadExecutionState(workspaceDir)
+        if (execState != null && (expectedPlanId == null || execState.planId == expectedPlanId)) {
+            if (execState.stage == SpvPlanningStage.COMPLETED || execState.stage == SpvPlanningStage.CANCELLED) {
+                return true
+            }
+        }
+        val plan = loadPlan(workspaceDir) ?: return false
+        if (expectedPlanId != null && plan.planId != expectedPlanId) return false
+        return plan.stage == SpvPlanningStage.COMPLETED ||
+            plan.stage == SpvPlanningStage.CANCELLED ||
+            (plan.parts.isNotEmpty() && plan.parts.all { it.status == ExecutionPartStatus.COMPLETED })
+    }
+
+    /**
+     * Loads the persisted completion summary for a completed plan so re-entering a finished
+     * project can display the previous summary instead of restarting completed work.
+     */
+    fun loadCompletedSummary(workspaceDir: File): String? {
+        val state = loadExecutionState(workspaceDir) ?: return null
+        if (state.stage != SpvPlanningStage.COMPLETED) return null
+        return state.completionSummary?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Permanently commits the workspace plan and `.orqen/state/execution.json` as COMPLETED,
+     * clearing all active delegation pointers, failure reasons, and recovery flags so re-entering
+     * the project never falsely reports pending work or restarts completed tasks.
+     */
+    fun markExecutionCompleted(
+        workspaceDir: File,
+        planIdFallback: String = "plan-completed",
+        completionSummary: String? = null,
+    ): MultiPartExecutionState = synchronized(planWriteLock) {
+        val now = System.currentTimeMillis()
+        val loaded = loadPlan(workspaceDir)
+        val existingExec = loadExecutionState(workspaceDir)
+        val resolvedSummary = completionSummary?.trim()?.ifBlank { null } ?: existingExec?.completionSummary
+        val finalState = if (loaded != null) {
+            val completedParts = loaded.parts.map { p ->
+                p.copy(
+                    status = ExecutionPartStatus.COMPLETED,
+                    lastError = null,
+                    completedAtMs = p.completedAtMs ?: now,
+                )
+            }
+            val completedPlan = loaded.copy(
+                stage = SpvPlanningStage.COMPLETED,
+                parts = completedParts,
+                updatedAtMs = now,
+            )
+            runCatching {
+                File(workspaceDir, OVERVIEW_REL_PATH).apply { parentFile?.mkdirs() }
+                    .writeText(renderOverviewMarkdown(completedPlan))
+            }
+            writePartsStateJson(workspaceDir, completedPlan)
+            MultiPartExecutionState(
+                planId = completedPlan.planId,
+                version = completedPlan.version,
+                stage = SpvPlanningStage.COMPLETED,
+                currentPartId = null,
+                currentStepId = null,
+                activeDelegationPartId = null,
+                lastCheckpointId = null,
+                failureReason = null,
+                recoveryState = null,
+                updatedAtMs = now,
+                completedAtMs = now,
+                completionSummary = resolvedSummary,
+            )
+        } else {
+            MultiPartExecutionState(
+                planId = existingExec?.planId ?: planIdFallback,
+                version = existingExec?.version ?: 1,
+                stage = SpvPlanningStage.COMPLETED,
+                currentPartId = null,
+                currentStepId = null,
+                activeDelegationPartId = null,
+                lastCheckpointId = null,
+                failureReason = null,
+                recoveryState = null,
+                updatedAtMs = now,
+                completedAtMs = now,
+                completionSummary = resolvedSummary,
+            )
+        }
+        writeExecutionStateJson(workspaceDir, finalState)
+        finalState
+    }
+
+    /**
+     * Permanently commits terminal CANCELLED state on disk when the Owner stops a task,
+     * clearing all active delegation pointers so reopening the project never resurrects it.
+     */
+    fun markExecutionCancelled(
+        workspaceDir: File,
+        reason: String = "Stopped by owner",
+        planIdFallback: String = "plan-cancelled",
+    ): MultiPartExecutionState = synchronized(planWriteLock) {
+        val now = System.currentTimeMillis()
+        val loaded = loadPlan(workspaceDir)
+        val existingExec = loadExecutionState(workspaceDir)
+        val effectivePlanId = loaded?.planId ?: existingExec?.planId ?: planIdFallback
+        val effectiveVersion = loaded?.version ?: existingExec?.version ?: 1
+        if (loaded != null) {
+            val cancelledPlan = loaded.copy(
+                stage = SpvPlanningStage.CANCELLED,
+                updatedAtMs = now,
+            )
+            runCatching {
+                File(workspaceDir, OVERVIEW_REL_PATH).apply { parentFile?.mkdirs() }
+                    .writeText(renderOverviewMarkdown(cancelledPlan))
+            }
+            writePartsStateJson(workspaceDir, cancelledPlan)
+        }
+        val cancelledState = MultiPartExecutionState(
+            planId = effectivePlanId,
+            version = effectiveVersion,
+            stage = SpvPlanningStage.CANCELLED,
+            currentPartId = null,
+            currentStepId = null,
+            activeDelegationPartId = null,
+            lastCheckpointId = existingExec?.lastCheckpointId,
+            failureReason = reason,
+            recoveryState = null,
+            updatedAtMs = now,
+            completedAtMs = null,
+            completionSummary = existingExec?.completionSummary,
+        )
+        writeExecutionStateJson(workspaceDir, cancelledState)
+        cancelledState
     }
 
     /**
@@ -805,6 +967,9 @@ object MultiPartPlanManager {
      */
     fun recoverAfterRestart(workspaceDir: File): MultiPartExecutionPlan? {
         val loaded = loadPlan(workspaceDir) ?: return null
+        if (isPlanTerminal(workspaceDir)) {
+            return loaded
+        }
         val recoveredParts = loaded.parts.map { part ->
             if (part.status == ExecutionPartStatus.EXECUTING || part.status == ExecutionPartStatus.VERIFYING) {
                 part.copy(status = ExecutionPartStatus.RECOVERING)
@@ -1048,6 +1213,8 @@ object MultiPartPlanManager {
             put("failureReason", state.failureReason ?: JSONObject.NULL)
             put("recoveryState", state.recoveryState ?: JSONObject.NULL)
             put("updatedAtMs", state.updatedAtMs)
+            put("completedAtMs", state.completedAtMs ?: JSONObject.NULL)
+            put("completionSummary", state.completionSummary ?: JSONObject.NULL)
         }
         val target = File(workspaceDir, EXECUTION_STATE_REL_PATH)
         target.parentFile?.mkdirs()

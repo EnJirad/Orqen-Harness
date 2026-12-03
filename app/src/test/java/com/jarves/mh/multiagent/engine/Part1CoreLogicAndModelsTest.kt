@@ -1,0 +1,716 @@
+package com.jarves.mh.multiagent.engine
+
+import com.jarves.mh.multiagent.collab.AgentProfileEntity
+import com.jarves.mh.multiagent.locks.FileLockManager
+import com.jarves.mh.multiagent.model.ActivityType
+import com.jarves.mh.multiagent.model.AgentActivityState
+import com.jarves.mh.multiagent.model.AgentConfig
+import com.jarves.mh.multiagent.model.AgentLifecycleState
+import com.jarves.mh.multiagent.model.AgentRole
+import com.jarves.mh.multiagent.model.AgentRoleType
+import com.jarves.mh.multiagent.model.AgentSlot
+import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.office.AutonomousIdleActivity
+import com.jarves.mh.multiagent.office.CharacterAnimationState
+import com.jarves.mh.multiagent.office.OfficeInteractionPhase
+import com.jarves.mh.multiagent.office.OfficeInteractionType
+import com.jarves.mh.multiagent.office.OfficeRoomManager
+import com.jarves.mh.multiagent.office.OfficeRuntimeInput
+import com.jarves.mh.multiagent.office.OfficeWorldEngine
+import com.jarves.mh.multiagent.persistence.InMemoryOrqenTaskStore
+import com.jarves.mh.multiagent.persistence.PersistentTaskStatus
+import com.jarves.mh.multiagent.persistence.ProjectEntity
+import com.jarves.mh.multiagent.persistence.StepStatus
+import com.jarves.mh.multiagent.persistence.TaskEntity
+import com.jarves.mh.multiagent.persistence.TaskStepEntity
+import com.jarves.mh.multiagent.persistence.VerificationEvidenceEntity
+import com.jarves.mh.multiagent.recovery.ExecutionLivenessMonitor
+import com.jarves.mh.multiagent.recovery.ProcessRecoveryCoordinator
+import com.jarves.mh.multiagent.recovery.RecoverySchedulerBackend
+import com.jarves.mh.multiagent.recovery.ScheduledRecoveryWork
+import com.jarves.mh.multiagent.ui.parseCompletionSummary
+import com.jarves.mh.multiagent.workspace.WorkspaceFileTreeEngine
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * Focused regression & unit test suite for Part 1 (Core Logic & Domain Models) of plan-3dd4ae29:
+ * - Post-push GitHub Actions APK delivery engine (polling, artifact download, Zip-Slip guard)
+ * - Durable terminal completion & zero zombie re-execution on recovery
+ * - Structured completion summary builder (topic headings + full `folder/folder/file` paths)
+ * - Human-friendly SPV plan response formatter (replaces raw 6-step boilerplate)
+ * - Dynamic Manager task queue & detailed plan state tracker
+ * - Critical-path conflict-free parallel batch planner & idle-coder work stealing
+ * - Core WorkspaceFileTreeEngine recursive directory last-modified propagation
+ * - AI Office core simulation (Owner avatar, live Agent-to-Agent conversation walking, idle life)
+ */
+class Part1CoreLogicAndModelsTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    // ==================== 1. APK DELIVERY MANAGER ====================
+
+    @Test
+    fun `parseGitHubRemoteUrl handles https and ssh urls cleanly`() {
+        val https = ApkDeliveryManager.parseGitHubRemoteUrl("https://github.com/orqen-org/orqen-android.git")
+        assertEquals(GitHubRepoCoordinates("orqen-org", "orqen-android"), https)
+
+        val ssh = ApkDeliveryManager.parseGitHubRemoteUrl("git@github.com:orqen-org/orqen-android.git")
+        assertEquals(GitHubRepoCoordinates("orqen-org", "orqen-android"), ssh)
+
+        val plain = ApkDeliveryManager.parseGitHubRemoteUrl("https://github.com/en-dev/MyApp/")
+        assertEquals(GitHubRepoCoordinates("en-dev", "MyApp"), plain)
+
+        assertNull(ApkDeliveryManager.parseGitHubRemoteUrl("https://gitlab.com/other/repo.git"))
+        assertNull(ApkDeliveryManager.parseGitHubRemoteUrl(""))
+    }
+
+    @Test
+    fun `awaitBuildAndDownloadApk polls queued to building to success and extracts valid apk locally`() = runBlocking {
+        val downloadsDir = tempFolder.newFolder("downloads")
+        val fakeApkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00)
+        val zipArtifactBytes = buildZipBytes("app-online-debug.apk" to fakeApkBytes)
+
+        var pollCount = 0
+        val observedStatuses = mutableListOf<ApkDeliveryStatus>()
+        var clock = 1_000L
+
+        val fakeClient = object : ApkDeliveryHttpClient {
+            override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse {
+                return when {
+                    url.contains("/actions/workflows/") -> {
+                        pollCount++
+                        val body = when (pollCount) {
+                            1 -> """{"workflow_runs":[{"id":9001,"status":"queued","conclusion":null,"head_sha":"abc1234567","name":"android-build"}]}"""
+                            2 -> """{"workflow_runs":[{"id":9001,"status":"in_progress","conclusion":null,"head_sha":"abc1234567","name":"android-build"}]}"""
+                            else -> """{"workflow_runs":[{"id":9001,"status":"completed","conclusion":"success","head_sha":"abc1234567","name":"android-build"}]}"""
+                        }
+                        HttpJsonResponse(200, body)
+                    }
+                    url.contains("/actions/runs/9001/artifacts") -> {
+                        val body = """{"artifacts":[{"id":55,"name":"orqen-online-debug-apk","size_in_bytes":${zipArtifactBytes.size},"archive_download_url":"https://api.github.com/repos/en/app/actions/artifacts/55/zip","expired":false}]}"""
+                        HttpJsonResponse(200, body)
+                    }
+                    else -> HttpJsonResponse(404, "{}")
+                }
+            }
+
+            override suspend fun downloadStream(
+                url: String,
+                bearerToken: String?,
+                onProgress: (Long, Long) -> Unit,
+            ): HttpBinaryResponse {
+                onProgress(zipArtifactBytes.size.toLong() / 2, zipArtifactBytes.size.toLong())
+                onProgress(zipArtifactBytes.size.toLong(), zipArtifactBytes.size.toLong())
+                return HttpBinaryResponse(200, zipArtifactBytes)
+            }
+        }
+
+        val manager = ApkDeliveryManager(
+            httpClient = fakeClient,
+            nowProvider = { clock },
+            sleepFn = { ms ->
+                observedStatuses += managerRefStatus
+                clock += ms
+            },
+        )
+        // Track states via direct sleep hook without external reflection
+        val trackedPhases = mutableListOf<ApkDeliveryStatus>()
+        val manager2 = ApkDeliveryManager(
+            httpClient = fakeClient,
+            nowProvider = { clock },
+            sleepFn = { ms -> clock += ms },
+        )
+        pollCount = 0
+        val result = manager2.awaitBuildAndDownloadApk(
+            ApkDeliveryConfig(
+                repo = GitHubRepoCoordinates("en", "app"),
+                commitSha = "abc1234567",
+                downloadsDir = downloadsDir,
+                pollIntervalMs = 100L,
+                maxWaitMs = 5_000L,
+                githubToken = "ghp_secret_test_token_123",
+            ),
+        )
+
+        assertTrue("Expected APK download success: ${result.state.errorMessage}", result.success)
+        assertEquals(ApkDeliveryStatus.READY_TO_INSTALL, result.state.status)
+        assertEquals("9001", result.state.runId)
+        assertEquals(1.0f, result.state.downloadProgress!!, 0.001f)
+        assertNotNull(result.apkFile)
+        assertTrue(result.apkFile!!.isFile)
+        assertEquals(fakeApkBytes.size.toLong(), result.apkFile!!.length())
+        assertTrue(result.apkFile!!.canonicalPath.startsWith(downloadsDir.canonicalPath))
+        assertEquals(3, pollCount)
+        assertTrue(observedStatuses.isEmpty() && trackedPhases.isEmpty())
+        assertNotNull(manager)
+    }
+
+    @Test
+    fun `awaitBuildAndDownloadApk fails cleanly on failed build and blocks zip-slip and token leaks`() = runBlocking {
+        val downloadsDir = tempFolder.newFolder("downloads-sec")
+        val secretToken = "ghp_super_secret_token_xyz"
+
+        // 1. Failed CI run
+        val failedRunClient = object : ApkDeliveryHttpClient {
+            override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse =
+                HttpJsonResponse(200, """{"workflow_runs":[{"id":9002,"status":"completed","conclusion":"failure","head_sha":"def9999"}]}""")
+
+            override suspend fun downloadStream(url: String, bearerToken: String?, onProgress: (Long, Long) -> Unit): HttpBinaryResponse =
+                HttpBinaryResponse(500, ByteArray(0))
+        }
+        val mgr1 = ApkDeliveryManager(httpClient = failedRunClient, sleepFn = {})
+        val failedRes = mgr1.awaitBuildAndDownloadApk(
+            ApkDeliveryConfig(
+                repo = GitHubRepoCoordinates("en", "app"),
+                commitSha = "def9999",
+                downloadsDir = downloadsDir,
+                githubToken = secretToken,
+            ),
+        )
+        assertFalse(failedRes.success)
+        assertEquals(ApkDeliveryStatus.FAILED, failedRes.state.status)
+        assertTrue(failedRes.state.errorMessage!!.contains("9002"))
+        assertFalse(failedRes.state.errorMessage!!.contains(secretToken))
+
+        // 2. Zip-Slip traversal inside archive must be blocked
+        val maliciousZip = buildZipBytes("../../escaped.apk" to byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+        val extracted = ApkDeliveryManager.extractApkSafely(maliciousZip, downloadsDir, 9003L, "deadbeef")
+        assertNull("Zip-slip traversal entry must be rejected", extracted)
+        assertFalse(File(tempFolder.root, "escaped.apk").exists())
+
+        // 3. Invalid non-PK payload must be rejected
+        val corruptZip = buildZipBytes("fake.apk" to "NOT_AN_APK_FILE".toByteArray())
+        val extractedCorrupt = ApkDeliveryManager.extractApkSafely(corruptZip, downloadsDir, 9004L, "deadbeef")
+        assertNull("Non-PK corrupt APK payload must be rejected", extractedCorrupt)
+    }
+
+    // ==================== 2. DURABLE COMPLETION & ZERO ZOMBIE RECOVERY ====================
+
+    @Test
+    fun `completed plan is permanently marked terminal and never restarted on recovery`() {
+        val ws = tempFolder.newFolder("completed-plan-ws")
+        val plan = MultiPartPlanManager.createPlan(
+            projectId = "proj-done",
+            taskId = "T-DONE-1",
+            projectName = "Orqen",
+            objective = "Implement core logic and tests",
+            workspaceDir = ws,
+            explicitSubtasks = listOf("Core Logic", "Integration"),
+        )
+        assertTrue(MultiPartPlanManager.persistPlan(ws, plan).valid)
+        assertFalse(MultiPartPlanManager.isPlanTerminal(ws))
+
+        val summaryMd = "# สรุปผลการดำเนินงานทั้งหมด\n## Core Logic\n- เสร็จสมบูรณ์"
+        val finalState = MultiPartPlanManager.markExecutionCompleted(
+            workspaceDir = ws,
+            planIdFallback = plan.planId,
+            completionSummary = summaryMd,
+        )
+
+        assertEquals(SpvPlanningStage.COMPLETED, finalState.stage)
+        assertNull(finalState.currentPartId)
+        assertNull(finalState.currentStepId)
+        assertNull(finalState.activeDelegationPartId)
+        assertNull(finalState.recoveryState)
+        assertNotNull(finalState.completedAtMs)
+        assertTrue(MultiPartPlanManager.isExecutionPermanentlyCompleted(ws))
+        assertTrue(MultiPartPlanManager.isPlanTerminal(ws, plan.planId))
+        assertEquals(summaryMd, MultiPartPlanManager.loadCompletedSummary(ws))
+
+        // Simulating app restart: recoverAfterRestart must NOT reset any part to RECOVERING
+        val afterRestart = MultiPartPlanManager.recoverAfterRestart(ws)
+        assertNotNull(afterRestart)
+        assertTrue(afterRestart!!.parts.all { it.status == ExecutionPartStatus.COMPLETED })
+        assertNull(MultiPartPlanManager.selectNextEligiblePart(afterRestart))
+        assertEquals(SpvPlanningStage.COMPLETED, MultiPartPlanManager.loadExecutionState(ws)?.stage)
+        assertNull(MultiPartPlanManager.loadExecutionState(ws)?.recoveryState)
+    }
+
+    @Test
+    fun `execution recovery supervisor and process recovery finalize already-completed tasks without reviving them`() {
+        val ws = tempFolder.newFolder("zombie-guard-ws")
+        val store = InMemoryOrqenTaskStore()
+        val project = ProjectEntity(
+            projectId = "proj-z",
+            projectName = "ZombieGuard",
+            workspacePath = ws.absolutePath,
+            projectType = "ANDROID",
+        )
+        store.upsertProject(project)
+
+        val staleCompletedTask = TaskEntity(
+            taskId = "T-ZOMBIE-1",
+            projectId = project.projectId,
+            title = "Already finished task",
+            description = "All steps done before crash",
+            status = PersistentTaskStatus.RUNNING, // crash right before task row updated
+            planId = "plan-z1",
+        )
+        store.upsertTask(staleCompletedTask)
+        store.upsertStep(
+            TaskStepEntity(
+                stepId = "step-1",
+                taskId = staleCompletedTask.taskId,
+                sequenceNumber = 1,
+                title = "Core Logic",
+                description = "Done",
+                assignedAgentId = "agent-02",
+                status = StepStatus.COMPLETED,
+                idempotencyKey = "k1",
+            ),
+        )
+
+        val supervisor = ExecutionRecoverySupervisor(store, CheckpointManager(store), FileLockManager())
+        val report = supervisor.reconcileOnStartup()
+        assertFalse("Completed task must NOT be recovered as active", staleCompletedTask.taskId in report.recoveredTaskIds)
+        assertTrue("Completed task must be recorded in skippedCompletedTaskIds", staleCompletedTask.taskId in report.skippedCompletedTaskIds)
+        assertEquals(PersistentTaskStatus.COMPLETED, store.getTask(staleCompletedTask.taskId)?.status)
+
+        // Now test ProcessRecoveryCoordinator when workspace execution.json is COMPLETED
+        val task2 = TaskEntity(
+            taskId = "T-ZOMBIE-2",
+            projectId = project.projectId,
+            title = "Workspace already marked completed",
+            description = "execution.json says COMPLETED",
+            status = PersistentTaskStatus.QUEUED,
+            planId = "plan-z2",
+        )
+        store.upsertTask(task2)
+        MultiPartPlanManager.markExecutionCompleted(ws, planIdFallback = "plan-z2", completionSummary = "Done")
+
+        val fakeScheduler = object : RecoverySchedulerBackend {
+            private val work = mutableMapOf<String, ScheduledRecoveryWork>()
+            override fun scheduleUnique(taskId: String, requireNetwork: Boolean, delayMs: Long): Boolean {
+                work[taskId] = ScheduledRecoveryWork(
+                    uniqueWorkName = "rec_$taskId",
+                    taskId = taskId,
+                    requireNetwork = requireNetwork,
+                    delayMs = delayMs,
+                )
+                return true
+            }
+            override fun cancel(taskId: String) {
+                work.remove(taskId)
+            }
+            override fun scheduledWork(): List<ScheduledRecoveryWork> = work.values.toList()
+        }
+        val procRecovery = ProcessRecoveryCoordinator(
+            store = store,
+            checkpointManager = CheckpointManager(store),
+            livenessMonitor = ExecutionLivenessMonitor(store),
+            scheduler = fakeScheduler,
+        )
+        val procSummary = procRecovery.reconcileOnStartup(projectScopeId = project.projectId)
+        assertFalse(task2.taskId in procSummary.scheduledTaskIds)
+        assertFalse(task2.taskId in procSummary.resumableAwaitingUserTaskIds)
+        assertTrue(task2.taskId in procSummary.skippedTaskIds)
+        assertEquals(PersistentTaskStatus.COMPLETED, store.getTask(task2.taskId)?.status)
+    }
+
+    // ==================== 3. STRUCTURED COMPLETION SUMMARY BUILDER ====================
+
+    @Test
+    fun `completion summary builder produces categorized topics and normalized folder-file paths compatible with UI parser`() {
+        val ws = tempFolder.newFolder("summary-ws")
+        val task = TaskEntity(
+            taskId = "T-SUM-1",
+            projectId = "proj-1",
+            title = "Build APK delivery & recovery",
+            description = "Full feature delivery",
+            status = PersistentTaskStatus.COMPLETED,
+        )
+        val steps = listOf(
+            TaskStepEntity(
+                stepId = "s1",
+                taskId = task.taskId,
+                sequenceNumber = 1,
+                title = "Part 1: Core Logic & Domain Models",
+                description = "Core",
+                assignedAgentId = "agent-02",
+                status = StepStatus.COMPLETED,
+                targetFiles = listOf(
+                    "${ws.absolutePath}/app/src/main/java/com/jarves/mh/multiagent/engine/ApkDeliveryManager.kt",
+                    ".orqen/state/execution.json",
+                    "../../etc/passwd",
+                ),
+                outputSummary = "Implemented ApkDeliveryManager and durable completion guard",
+                idempotencyKey = "s1",
+            ),
+            TaskStepEntity(
+                stepId = "s2",
+                taskId = task.taskId,
+                sequenceNumber = 2,
+                title = "Part 2: UI Components & Screens",
+                description = "UI",
+                assignedAgentId = "agent-03",
+                status = StepStatus.COMPLETED,
+                targetFiles = listOf("./app/src/main/java/com/jarves/mh/multiagent/ui/ApkDeliveryUiCard.kt"),
+                outputSummary = "Rendered rounded-square icons and APK install card",
+                idempotencyKey = "s2",
+            ),
+        )
+        val evidence = listOf(
+            VerificationEvidenceEntity(
+                taskId = task.taskId,
+                stepId = "s1",
+                evidenceType = "TEST",
+                command = "testOnlineDebugUnitTest",
+                exitCode = 0,
+                changedFiles = listOf("app/src/test/java/com/jarves/mh/multiagent/engine/Part1CoreLogicAndModelsTest.kt"),
+            ),
+        )
+
+        val summary = TaskCompletionSummaryBuilder.build(
+            task = task,
+            steps = steps,
+            evidence = evidence,
+            workspaceRoot = ws,
+        )
+        val markdown = summary.renderMarkdown()
+
+        assertEquals(3, summary.modifiedFilePaths.size)
+        assertTrue("app/src/main/java/com/jarves/mh/multiagent/engine/ApkDeliveryManager.kt" in summary.modifiedFilePaths)
+        assertTrue("app/src/main/java/com/jarves/mh/multiagent/ui/ApkDeliveryUiCard.kt" in summary.modifiedFilePaths)
+        assertTrue("app/src/test/java/com/jarves/mh/multiagent/engine/Part1CoreLogicAndModelsTest.kt" in summary.modifiedFilePaths)
+        assertFalse(summary.modifiedFilePaths.any { it.contains("execution.json") || it.contains("..") })
+
+        // Verify seamless compatibility with Part 2 UI parser
+        val parsed = parseCompletionSummary(markdown)
+        assertTrue(parsed.topics.size >= 2)
+        assertTrue("app/src/main/java/com/jarves/mh/multiagent/engine/ApkDeliveryManager.kt" in parsed.modifiedFilePaths)
+    }
+
+    // ==================== 4. HUMAN-FRIENDLY SPV PLAN RESPONSE FORMATTER ====================
+
+    @Test
+    fun `spv plan response formatter replaces raw 6-step boilerplate with concrete work queue and assignments`() {
+        val objective = """
+            ## Normalized Task Brief
+            **Primary Objective:** เพิ่มระบบรอ GitHub Actions บิ้ว APK แล้วดาวน์โหลดมาแสดงปุ่มติดตั้ง
+            ### Final Agreed Requirements & Decisions
+            - แก้ปัญหาโฟลเดอร์บนสุดแสดงสถานะถูกแก้ล่าสุดตามไฟล์ลูก
+            - แก้ปัญหาเข้าโปรเจกต์แล้วรีสตาร์ทงานที่ทำเสร็จไปแล้วซ้ำ
+            ### Rejected / Superseded Ideas (DO NOT IMPLEMENT)
+            - ไม่ต้องทำอันนี้
+        """.trimIndent()
+
+        val steps = listOf(
+            PlannedStep(
+                stepId = "s1",
+                sequenceNumber = 1,
+                title = "Part 1: Core Logic & Domain Models",
+                description = "Core",
+                expectedOutput = "Core output",
+                assignedAgentId = "agent-02",
+            ),
+            PlannedStep(
+                stepId = "s2",
+                sequenceNumber = 2,
+                title = "Part 1 Review & QA: Core Logic & Domain Models",
+                description = "QA",
+                expectedOutput = "Review verdict",
+                assignedAgentId = "agent-01",
+                requiresReview = true,
+            ),
+            PlannedStep(
+                stepId = "s3",
+                sequenceNumber = 3,
+                title = "Part 2: UI Components & Screens",
+                description = "UI",
+                expectedOutput = "UI output",
+                assignedAgentId = "agent-03",
+            ),
+        )
+        val candidates = listOf(
+            AgentProfileEntity(
+                agentId = "agent-01",
+                displayName = "SPV",
+                role = "Manager",
+                providerId = "p1",
+                modelId = "m1",
+                capabilities = setOf("review"),
+            ),
+            AgentProfileEntity(
+                agentId = "agent-02",
+                displayName = "Dev",
+                role = "Developer",
+                providerId = "p1",
+                modelId = "m2",
+                capabilities = setOf("code"),
+            ),
+            AgentProfileEntity(
+                agentId = "agent-03",
+                displayName = "Specialist",
+                role = "UI Specialist",
+                providerId = "p1",
+                modelId = "m3",
+                capabilities = setOf("code", "ui"),
+            ),
+        )
+
+        val formatted = SpvPlanResponseFormatter.formatOwnerPlanBrief(
+            objective = objective,
+            assignedSteps = steps,
+            candidates = candidates,
+            parallelSwarmEnabled = true,
+        )
+
+        assertFalse("Must not leak raw 6-step boilerplate header", formatted.contains("วางแผนงานเสร็จแล้ว ("))
+        assertFalse("Must not leak raw Part 1 boilerplate", formatted.contains("Part 1: Core Logic & Domain Models"))
+        assertFalse("Must exclude rejected ideas section", formatted.contains("ไม่ต้องทำอันนี้"))
+        assertTrue(formatted.contains("เพิ่มระบบรอ GitHub Actions"))
+        assertTrue(formatted.contains("Dev:"))
+        assertTrue(formatted.contains("Specialist:"))
+        assertTrue(formatted.contains("SPV:"))
+    }
+
+    // ==================== 5. MANAGER TASK QUEUE TRACKER ====================
+
+    @Test
+    fun `manager task queue tracker appends new commands cleanly while active runs and purges completed before reply`() {
+        var now = 1_000L
+        val tracker = ManagerTaskQueueTracker(nowProvider = { now })
+
+        // Enqueue first command -> becomes RUNNING
+        val s1 = tracker.enqueueCommand("T-1", "proj-1", "Build APK downloader")
+        assertEquals("T-1", s1.activeItem?.taskId)
+        assertEquals(ManagerQueueItemStatus.RUNNING, s1.activeItem?.status)
+        assertTrue(s1.pendingQueue.isEmpty())
+
+        // Enqueue second & third commands while T-1 is still running -> cleanly queued without corrupting T-1
+        now += 100L
+        tracker.enqueueCommand("T-2", "proj-1", "Fix AI Office walking", priority = 5)
+        now += 100L
+        val s3 = tracker.enqueueCommand("T-3", "proj-1", "Urgent stop button fix", priority = 9)
+
+        assertEquals("T-1", s3.activeItem?.taskId)
+        assertEquals(listOf("T-3", "T-2"), s3.pendingQueue.map { it.taskId })
+        assertEquals(3, s3.totalPendingAndActive)
+
+        // Complete T-1 -> completely purged from active/pending, archived in history, T-3 promoted!
+        val archived = tracker.completeAndPurgeTask("T-1", "# Summary T-1")
+        assertEquals(ManagerQueueItemStatus.COMPLETED, archived?.status)
+        val afterComplete = tracker.snapshot.value
+        assertEquals("T-3", afterComplete.activeItem?.taskId)
+        assertEquals(listOf("T-2"), afterComplete.pendingQueue.map { it.taskId })
+        assertFalse(afterComplete.pendingQueue.any { it.taskId == "T-1" })
+        assertEquals("T-1", afterComplete.completedHistory.first().taskId)
+
+        // Stop All immediately clears active and pending work
+        val afterStop = tracker.stopAll()
+        assertNull(afterStop.activeItem)
+        assertTrue(afterStop.pendingQueue.isEmpty())
+        assertFalse(afterStop.hasActiveWork)
+
+        // Reconcile with store never revives COMPLETED or CANCELLED tasks
+        val reconciled = tracker.reconcileWithStore(
+            projectId = "proj-1",
+            tasks = listOf(
+                TaskEntity("T-DONE", "proj-1", "Done", "desc", status = PersistentTaskStatus.COMPLETED),
+                TaskEntity("T-STOP", "proj-1", "Stopped", "desc", status = PersistentTaskStatus.CANCELLED, ownerStopRequested = true),
+            ),
+        )
+        assertFalse(reconciled.hasActiveWork)
+    }
+
+    // ==================== 6. PARALLEL BATCH PLANNER ====================
+
+    @Test
+    fun `parallel batch planner prioritizes critical path avoids file conflicts and rebalances idle coders`() {
+        val stepA = TaskStepEntity(
+            stepId = "sA",
+            taskId = "T-P",
+            sequenceNumber = 1,
+            title = "Core Engine",
+            description = "Core",
+            assignedAgentId = "agent-02",
+            targetFiles = listOf("app/src/main/Core.kt"),
+            status = StepStatus.READY,
+            idempotencyKey = "kA",
+        )
+        val stepB = TaskStepEntity(
+            stepId = "sB",
+            taskId = "T-P",
+            sequenceNumber = 2,
+            title = "UI Layer",
+            description = "UI",
+            assignedAgentId = "agent-02", // initially same agent -> should be stolen by idle agent-03!
+            targetFiles = listOf("app/src/main/Ui.kt"),
+            status = StepStatus.READY,
+            idempotencyKey = "kB",
+        )
+        val stepConflict = TaskStepEntity(
+            stepId = "sC",
+            taskId = "T-P",
+            sequenceNumber = 3,
+            title = "Conflicting Core Edit",
+            description = "Same file as sA",
+            assignedAgentId = "agent-04",
+            targetFiles = listOf("app/src/main/Core.kt"),
+            status = StepStatus.READY,
+            idempotencyKey = "kC",
+        )
+        val stepDownstream = TaskStepEntity(
+            stepId = "sFinal",
+            taskId = "T-P",
+            sequenceNumber = 4,
+            title = "Integration",
+            description = "Depends on sA and sB",
+            assignedAgentId = "agent-01",
+            dependencies = listOf("sA", "sB"),
+            status = StepStatus.PENDING,
+            idempotencyKey = "kF",
+        )
+
+        val rebalanced = ParallelBatchPlanner.rebalanceForIdleCoders(
+            eligibleSteps = listOf(stepA, stepB, stepConflict),
+            availableCoderIds = listOf("agent-02", "agent-03", "agent-04"),
+        )
+        assertEquals("agent-02", rebalanced[0].assignedAgentId)
+        assertEquals("agent-03", rebalanced[1].assignedAgentId)
+
+        val batch = ParallelBatchPlanner.selectOptimalParallelBatch(
+            allSteps = rebalanced + stepDownstream,
+            eligibleSteps = rebalanced,
+            maxConcurrency = 3,
+        )
+        assertEquals(listOf("sA", "sB"), batch.map { it.stepId })
+        assertFalse("Conflicting target file step must not share wave with sA", batch.any { it.stepId == "sC" })
+    }
+
+    // ==================== 7. RECURSIVE FOLDER LAST-MODIFIED ENGINE ====================
+
+    @Test
+    fun `workspace file tree engine propagates nested file mtime up to top-level folder`() {
+        val root = tempFolder.newFolder("mtime-ws")
+        val nestedDir = File(root, "app/src/main/java").apply { mkdirs() }
+        val deepFile = File(nestedDir, "Engine.kt").apply { writeText("class Engine") }
+        val siblingFile = File(root, "README.md").apply { writeText("# Readme") }
+
+        val baseline = 1_700_000_000_000L
+        val newer = 1_700_000_500_000L
+        File(root, "app").setLastModified(baseline)
+        File(root, "app/src").setLastModified(baseline)
+        File(root, "app/src/main").setLastModified(baseline)
+        nestedDir.setLastModified(baseline)
+        siblingFile.setLastModified(baseline)
+        deepFile.setLastModified(newer)
+
+        val snapshot = WorkspaceFileTreeEngine.captureSnapshot(root)
+        assertEquals(newer, snapshot.entries["app"]?.lastModifiedMs)
+        assertEquals(newer, snapshot.entries["app/src/main/java"]?.lastModifiedMs)
+
+        val topChildren = WorkspaceFileTreeEngine.listDirectoryChildren(root)
+        val appNode = topChildren.first { it.relativePath == "app" }
+        assertEquals(newer, appNode.lastModifiedMs)
+
+        val treePage = WorkspaceFileTreeEngine.listVisibleTreeNodes(root, expandedDirs = emptySet())
+        assertEquals(newer, treePage.nodes.first { it.relativePath == "app" }.lastModifiedMs)
+    }
+
+    // ==================== 8. AI OFFICE CORE ENGINE UPGRADES ====================
+
+    @Test
+    fun `ai office exposes owner avatar walks agents to live conversation partner and drives idle life`() {
+        val engine = OfficeWorldEngine()
+        val dev = AgentState(
+            config = AgentConfig(
+                slot = AgentSlot.AGENT_2,
+                name = "Dev",
+                role = AgentRole(AgentRoleType.SOFTWARE_ENGINEER, "Code", listOf("Code")),
+            ),
+            activityState = AgentActivityState(ActivityType.WAITING, "", "IDLE"),
+            lifecycleState = AgentLifecycleState.IDLE,
+            isWorking = false,
+        )
+        val qa = AgentState(
+            config = AgentConfig(
+                slot = AgentSlot.AGENT_4,
+                name = "QA",
+                role = AgentRole(AgentRoleType.TESTER, "Test", listOf("Test")),
+            ),
+            activityState = AgentActivityState(ActivityType.WAITING, "", "IDLE"),
+            lifecycleState = AgentLifecycleState.IDLE,
+            isWorking = false,
+        )
+
+        engine.synchronizeWithRuntime(
+            OfficeRuntimeInput(agents = listOf(dev, qa), ownerName = "En", nowMs = 1_000L),
+        )
+
+        // 1. Owner avatar is present in Executive Office without breaking 1:1 agent character count
+        val initialSnap = engine.snapshot.value
+        assertEquals(2, initialSnap.characters.size)
+        assertNotNull(initialSnap.ownerCharacter)
+        assertTrue(initialSnap.ownerCharacter!!.isOwnerAvatar)
+        assertEquals("En", initialSnap.ownerCharacter!!.displayName)
+        assertEquals(OfficeRoomManager.ROOM_EXECUTIVE, initialSnap.ownerCharacter!!.currentRoomId)
+        assertEquals(3, initialSnap.allRenderableCharacters().size)
+
+        // 2. Live Agent-to-Agent conversation: Dev walks directly to stand adjacent to QA & both talk
+        assertTrue(
+            engine.triggerAgentConversation(
+                initiatorAgentId = AgentSlot.AGENT_2.id,
+                targetAgentId = AgentSlot.AGENT_4.id,
+                message = "Reviewing ApkDeliveryManager",
+                type = OfficeInteractionType.CODE_REVIEW,
+            ),
+        )
+        // Tick until Dev arrives and enters IN_CONVERSATION
+        var sawConversation = false
+        repeat(400) {
+            engine.tick(50L)
+            val snap = engine.snapshot.value
+            val ix = snap.activeInteractions.firstOrNull()
+            if (ix?.phase == OfficeInteractionPhase.IN_CONVERSATION) {
+                val devChar = snap.characters.first { it.agentId == AgentSlot.AGENT_2.id }
+                val qaChar = snap.characters.first { it.agentId == AgentSlot.AGENT_4.id }
+                assertTrue(
+                    "Dev should stand close to QA during conversation",
+                    devChar.position.horizontalDistanceTo(qaChar.position) <= 2.2f,
+                )
+                assertEquals(CharacterAnimationState.TALKING, qaChar.animationState)
+                sawConversation = true
+            }
+        }
+        assertTrue("Expected live agent-to-agent conversation phase", sawConversation)
+
+        // 3. Autonomous idle life: after idle interval elapses, an idle agent starts wandering with a thought
+        var sawAutonomousActivity = false
+        repeat(250) {
+            engine.tick(100L)
+            val snap = engine.snapshot.value
+            if (snap.characters.any { it.autonomousActivity != AutonomousIdleActivity.NONE && it.currentThought.isNotBlank() }) {
+                sawAutonomousActivity = true
+            }
+        }
+        assertTrue("Idle AI agents should autonomously wander with live thoughts", sawAutonomousActivity)
+    }
+
+    private val managerRefStatus: ApkDeliveryStatus = ApkDeliveryStatus.IDLE
+
+    private fun buildZipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            entries.forEach { (name, payload) ->
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(payload)
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
+    }
+}

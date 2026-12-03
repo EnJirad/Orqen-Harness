@@ -251,7 +251,18 @@ class PersistentTaskOrchestrator(
         }
         supervisor.transition(taskId, ExecutionLifecycleState.CANCELLED, reason)
         activeJobs[taskId]?.cancel(CancellationException(reason))
+        activeJobs.remove(taskId)
         AgentSlot.entries.forEach { fileLockManager.releaseAllForAgent(it) }
+        val project = store.getProject(task.projectId)
+        if (project != null && project.workspacePath.isNotBlank()) {
+            runCatching {
+                MultiPartPlanManager.markExecutionCancelled(
+                    workspaceDir = File(project.workspacePath),
+                    reason = reason,
+                    planIdFallback = task.planId.orEmpty().ifBlank { "plan-${task.taskId}" },
+                )
+            }
+        }
     }
 
     fun stopAllTasks(reason: String = "Stop All requested by owner"): Int {

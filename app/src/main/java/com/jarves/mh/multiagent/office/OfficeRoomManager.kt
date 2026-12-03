@@ -69,9 +69,47 @@ class OfficeRoomManager(
     fun executiveVisitorCoord(): GridCoord = GridCoord(5, 5)
 
     /**
-     * Owner's executive desk anchor coordinate for camera/visual focus.
+     * Owner's executive chair/standing coordinate inside Executive Office (walkable seat behind desk).
      */
-    fun executiveOwnerCoord(): GridCoord = GridCoord(4, 3)
+    fun executiveOwnerCoord(): GridCoord = GridCoord(4, 2)
+
+    /**
+     * Finds a walkable tile immediately adjacent to [center] so an agent initiating conversation
+     * can walk right up and stand next to the target agent wherever they currently are.
+     */
+    fun findAdjacentWalkableTile(center: GridCoord): GridCoord? {
+        val offsets = listOf(
+            GridCoord(0, 1),
+            GridCoord(1, 0),
+            GridCoord(-1, 0),
+            GridCoord(0, -1),
+            GridCoord(1, 1),
+            GridCoord(-1, 1),
+            GridCoord(1, -1),
+            GridCoord(-1, -1),
+        )
+        for (off in offsets) {
+            val candidate = GridCoord(center.x + off.x, center.y + off.y)
+            if (isWalkable(candidate)) return candidate
+        }
+        return if (isWalkable(center)) center else null
+    }
+
+    /**
+     * Walkable points of interest around the office for autonomous idle AI life behaviors
+     * (coffee station, lounge sofa, bookshelf, whiteboard, corridor stroll).
+     */
+    fun idleActivitySpots(): List<Pair<AutonomousIdleActivity, GridCoord>> {
+        val candidates = listOf(
+            AutonomousIdleActivity.GETTING_COFFEE to GridCoord(2, 19),
+            AutonomousIdleActivity.LOUNGING to GridCoord(24, 18),
+            AutonomousIdleActivity.BROWSING_BOOKS to GridCoord(19, 2),
+            AutonomousIdleActivity.VISITING_WHITEBOARD to GridCoord(12, 2),
+            AutonomousIdleActivity.STROLLING_CORRIDOR to GridCoord(10, 9),
+            AutonomousIdleActivity.STROLLING_CORRIDOR to GridCoord(18, 10),
+        )
+        return candidates.filter { (_, coord) -> isWalkable(coord) }
+    }
 
     /**
      * Available seating/standing slots around the Meeting Room table.

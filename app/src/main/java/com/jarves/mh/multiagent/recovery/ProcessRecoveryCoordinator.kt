@@ -283,6 +283,46 @@ class ProcessRecoveryCoordinator(
                 }
             }
 
+            // 1b. Terminal completion guard: if all persisted steps are already COMPLETED/SKIPPED
+            // or the workspace `.orqen/state/execution.json` recorded terminal COMPLETED for this
+            // task's plan, finalize the task as COMPLETED and NEVER resurrect it as pending work.
+            val existingSteps = store.listStepsForTask(task.taskId)
+            val allStepsAlreadyDone = existingSteps.isNotEmpty() &&
+                existingSteps.all { it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED }
+            val projForCheck = store.getProject(task.projectId)
+            val persistedPlanCompleted = projForCheck != null &&
+                !task.planId.isNullOrBlank() &&
+                com.jarves.mh.multiagent.engine.MultiPartPlanManager
+                    .loadExecutionState(workspaceResolver(projForCheck))
+                    ?.let { st ->
+                        st.planId == task.planId &&
+                            st.stage == com.jarves.mh.multiagent.engine.SpvPlanningStage.COMPLETED
+                    } == true
+            if (allStepsAlreadyDone || persistedPlanCompleted) {
+                store.runInTransaction {
+                    store.upsertTask(
+                        task.copy(
+                            status = PersistentTaskStatus.COMPLETED,
+                            completedAt = task.completedAt ?: nowMs,
+                            currentStepId = null,
+                            executionLeaseOwner = null,
+                            updatedAt = nowMs,
+                        ),
+                    )
+                    store.insertTaskEvent(
+                        TaskEventEntity(
+                            taskId = task.taskId,
+                            eventType = "RECOVERY_SKIPPED_ALREADY_COMPLETED",
+                            eventPayload = "Task already 100% completed; finalized instead of restarting.",
+                        ),
+                    )
+                }
+                scheduler.cancel(task.taskId)
+                taskRecoveryStates[task.taskId] = RecoveryState.COMPLETED
+                skipped.add(task.taskId)
+                continue
+            }
+
             // 2. Tasks awaiting owner approval or hard human intervention remain BLOCKED
             if (hasPendingApproval(task.taskId) || (task.status == PersistentTaskStatus.BLOCKED && isHardUserInterventionBlock(task))) {
                 val blockReason = if (hasPendingApproval(task.taskId)) {

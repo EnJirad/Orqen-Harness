@@ -96,15 +96,16 @@ object WorkspaceFileTreeEngine {
         val visitedDirs = hashSetOf<String>()
         var hash = 1125899906842597L
 
-        fun scan(dir: File, depth: Int) {
-            if (depth > maxDepth || entries.size >= SAFETY_MAX_ENTRIES) return
-            val canonicalPath = runCatching { dir.canonicalPath }.getOrNull() ?: return
-            if (!visitedDirs.add(canonicalPath)) return
+        fun scan(dir: File, depth: Int): Long {
+            var maxDirMtime = dir.lastModified()
+            if (depth > maxDepth || entries.size >= SAFETY_MAX_ENTRIES) return maxDirMtime
+            val canonicalPath = runCatching { dir.canonicalPath }.getOrNull() ?: return maxDirMtime
+            if (!visitedDirs.add(canonicalPath)) return maxDirMtime
 
             val children = dir.listFiles()
                 ?.filter { !isIgnoredName(it.name, ignoredNames) }
                 ?.sortedBy { it.name }
-                ?: return
+                ?: return maxDirMtime
 
             for (child in children) {
                 if (entries.size >= SAFETY_MAX_ENTRIES) break
@@ -113,21 +114,36 @@ object WorkspaceFileTreeEngine {
                 }.getOrNull() ?: continue
                 val isDir = child.isDirectory
                 val size = if (isDir) 0L else child.length()
-                val mtime = child.lastModified()
+                val rawMtime = child.lastModified()
                 entries[rel] = WorkspaceFileMeta(
                     relativePath = rel,
                     isDirectory = isDir,
                     sizeBytes = size,
-                    lastModifiedMs = mtime,
+                    lastModifiedMs = rawMtime,
                 )
+                val effectiveMtime = if (isDir) {
+                    val nestedMax = scan(child, depth + 1)
+                    if (nestedMax > rawMtime) {
+                        entries[rel] = WorkspaceFileMeta(
+                            relativePath = rel,
+                            isDirectory = true,
+                            sizeBytes = 0L,
+                            lastModifiedMs = nestedMax,
+                        )
+                    }
+                    nestedMax
+                } else {
+                    rawMtime
+                }
+                if (effectiveMtime > maxDirMtime) {
+                    maxDirMtime = effectiveMtime
+                }
                 hash = 31L * hash + rel.hashCode()
                 hash = 31L * hash + (if (isDir) 1L else 2L)
                 hash = 31L * hash + size
-                hash = 31L * hash + mtime
-                if (isDir) {
-                    scan(child, depth + 1)
-                }
+                hash = 31L * hash + effectiveMtime
             }
+            return maxDirMtime
         }
 
         scan(canonicalRoot, 0)
@@ -260,7 +276,11 @@ object WorkspaceFileTreeEngine {
                     depth = depth,
                     childCount = childCount,
                     sizeBytes = if (isDir) 0L else child.length(),
-                    lastModifiedMs = child.lastModified(),
+                    lastModifiedMs = if (isDir) {
+                        computeRecursiveLastModifiedMs(child, ignoredNames)
+                    } else {
+                        child.lastModified()
+                    },
                 )
             }
             .orEmpty()
@@ -310,7 +330,11 @@ object WorkspaceFileTreeEngine {
                     depth = depth,
                     childCount = childCount,
                     sizeBytes = if (isDir) 0L else child.length(),
-                    lastModifiedMs = child.lastModified(),
+                    lastModifiedMs = if (isDir) {
+                        computeRecursiveLastModifiedMs(child, ignoredNames, maxDepth = (maxDepth - depth).coerceAtLeast(1))
+                    } else {
+                        child.lastModified()
+                    },
                 )
                 if (isDir && rel in normalizedExpanded) {
                     collect(child, depth + 1)
@@ -334,6 +358,43 @@ object WorkspaceFileTreeEngine {
             limit = safeLimit,
             hasMore = safeOffset + paged.size < allNodes.size,
         )
+    }
+
+    /**
+     * Computes the effective latest modification timestamp of [dir] by propagating the maximum
+     * `lastModified()` across all non-ignored descendant files and subdirectories.
+     * Ensures top-level folders accurately show "recently modified" when deeply nested files change.
+     */
+    fun computeRecursiveLastModifiedMs(
+        dir: File,
+        ignoredNames: Set<String> = DEFAULT_IGNORED_NAMES,
+        maxDepth: Int = DEFAULT_MAX_DEPTH,
+    ): Long {
+        if (!dir.exists()) return 0L
+        var maxMtime = dir.lastModified()
+        if (!dir.isDirectory) return maxMtime
+        val visited = hashSetOf<String>()
+        var scanned = 0
+
+        fun walk(current: File, depth: Int) {
+            if (depth > maxDepth || scanned >= SAFETY_MAX_ENTRIES) return
+            val canonical = runCatching { current.canonicalPath }.getOrNull() ?: return
+            if (!visited.add(canonical)) return
+            val children = current.listFiles() ?: return
+            for (child in children) {
+                if (scanned >= SAFETY_MAX_ENTRIES) break
+                if (isIgnoredName(child.name, ignoredNames)) continue
+                scanned++
+                val m = child.lastModified()
+                if (m > maxMtime) maxMtime = m
+                if (child.isDirectory) {
+                    walk(child, depth + 1)
+                }
+            }
+        }
+
+        walk(dir, 0)
+        return maxMtime
     }
 
     private fun parentDirOf(relPath: String): String? {

@@ -249,7 +249,21 @@ data class AgentWorkspace(
 )
 
 /**
- * Full living simulation state of a single real AI Agent character in AI Office.
+ * Autonomous lively idle activities that free/unassigned AI agents perform on their own
+ * (grabbing coffee, strolling, reading, lounging, brainstorming) until real work arrives.
+ */
+enum class AutonomousIdleActivity(val defaultThought: String) {
+    NONE(""),
+    GETTING_COFFEE("แวะไปชงกาแฟเติมพลังสักแก้ว"),
+    LOUNGING("พักผ่อนที่มุมโซฟาสักครู่"),
+    BROWSING_BOOKS("อ่านเอกสารอ้างอิงที่ชั้นหนังสือ"),
+    STROLLING_CORRIDOR("เดินยืดเส้นยืดสายรอบออฟฟิศ"),
+    VISITING_WHITEBOARD("กำลังดูบอร์ดสรุปไอเดียใหม่"),
+    THINKING_AT_DESK("กำลังคิดวางแผนปรับปรุงระบบ"),
+}
+
+/**
+ * Full living simulation state of a single real AI Agent character (or Owner avatar) in AI Office.
  */
 data class OfficeCharacter(
     val agentId: String,
@@ -274,6 +288,9 @@ data class OfficeCharacter(
     val interactionTargetId: String? = null,
     val activeInteractionId: String? = null,
     val isRuntimeConnected: Boolean = true,
+    val isOwnerAvatar: Boolean = false,
+    val currentThought: String = "",
+    val autonomousActivity: AutonomousIdleActivity = AutonomousIdleActivity.NONE,
 )
 
 enum class OfficeInteractionType {
@@ -409,4 +426,12 @@ data class OfficeWorldSnapshot(
     val isRuntimeConnected: Boolean,
     val ownerName: String,
     val simulationTimeMs: Long,
-)
+    val ownerCharacter: OfficeCharacter? = null,
+) {
+    /**
+     * Returns all renderable office characters including the Owner avatar when present,
+     * while keeping [characters] strictly 1:1 with real registered AI agents.
+     */
+    fun allRenderableCharacters(): List<OfficeCharacter> =
+        if (ownerCharacter != null) characters + ownerCharacter else characters
+}

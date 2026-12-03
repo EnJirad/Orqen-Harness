@@ -15,6 +15,7 @@ data class RecoveryReport(
     val blockedTaskIds: List<String>,
     val skippedCancelledTaskIds: List<String>,
     val workspaceWarnings: Map<String, String>,
+    val skippedCompletedTaskIds: List<String> = emptyList(),
 )
 
 /**
@@ -77,6 +78,7 @@ class ExecutionRecoverySupervisor(
         val recovered = mutableListOf<String>()
         val blocked = mutableListOf<String>()
         val skippedCancelled = mutableListOf<String>()
+        val skippedCompleted = mutableListOf<String>()
         val warnings = LinkedHashMap<String, String>()
 
         val allTasks = store.listAllTasks()
@@ -90,7 +92,49 @@ class ExecutionRecoverySupervisor(
                 transition(task.taskId, ExecutionLifecycleState.PAUSED, "Paused state preserved on startup")
                 continue
             }
-            if (task.status == PersistentTaskStatus.COMPLETED || task.status == PersistentTaskStatus.FAILED || task.status == PersistentTaskStatus.BLOCKED) {
+            if (task.status == PersistentTaskStatus.COMPLETED) {
+                transition(task.taskId, ExecutionLifecycleState.COMPLETED, "Completed state preserved on startup")
+                skippedCompleted.add(task.taskId)
+                continue
+            }
+            if (task.status == PersistentTaskStatus.FAILED || task.status == PersistentTaskStatus.BLOCKED) {
+                continue
+            }
+
+            // Durable terminal guard: never revive a task whose persisted steps are all COMPLETED
+            // or whose workspace `.orqen/state/execution.json` already committed terminal COMPLETED.
+            val projectForTerminalCheck = store.getProject(task.projectId)
+            val stepsForTerminalCheck = store.listStepsForTask(task.taskId)
+            val allStepsCompleted = stepsForTerminalCheck.isNotEmpty() &&
+                stepsForTerminalCheck.all { it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED }
+            val workspaceStateCompleted = projectForTerminalCheck != null &&
+                !task.planId.isNullOrBlank() &&
+                MultiPartPlanManager.loadExecutionState(workspaceResolver(projectForTerminalCheck))?.let { st ->
+                    st.planId == task.planId && st.stage == SpvPlanningStage.COMPLETED
+                } == true
+
+            if (allStepsCompleted || workspaceStateCompleted) {
+                val now = System.currentTimeMillis()
+                store.runInTransaction {
+                    store.upsertTask(
+                        task.copy(
+                            status = PersistentTaskStatus.COMPLETED,
+                            completedAt = task.completedAt ?: now,
+                            currentStepId = null,
+                            executionLeaseOwner = null,
+                            updatedAt = now,
+                        ),
+                    )
+                    store.insertTaskEvent(
+                        TaskEventEntity(
+                            taskId = task.taskId,
+                            eventType = "TERMINAL_COMPLETION_FINALIZED_ON_STARTUP",
+                            eventPayload = "Finalized already-completed task without restarting work.",
+                        ),
+                    )
+                }
+                transition(task.taskId, ExecutionLifecycleState.COMPLETED, "Already completed before restart")
+                skippedCompleted.add(task.taskId)
                 continue
             }
 
@@ -178,6 +222,7 @@ class ExecutionRecoverySupervisor(
             blockedTaskIds = blocked,
             skippedCancelledTaskIds = skippedCancelled,
             workspaceWarnings = warnings,
+            skippedCompletedTaskIds = skippedCompleted,
         )
     }
 }

@@ -1,6 +1,7 @@
 package com.jarves.mh.multiagent.office
 
 import com.jarves.mh.multiagent.model.ActivityType
+import com.jarves.mh.multiagent.model.AgentRoleType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,12 +35,16 @@ class OfficeWorldEngine(
     private val recentEvents = ArrayDeque<OfficeEvent>()
     private val customAppearances = HashMap<String, CharacterAppearance>()
     private val customFurnitureIds = HashSet<String>()
+    private val lastIdleActionTimeByAgent = HashMap<String, Long>()
+    private val idleCycleIndexByAgent = HashMap<String, Int>()
 
     private var selectedAgentId: String? = null
     private var selectedRoomId: String? = null
     private var isPaused: Boolean = false
     private var isRuntimeConnected: Boolean = true
     private var ownerName: String = "Owner"
+    private var ownerCharacter: OfficeCharacter = createDefaultOwnerCharacter("Owner")
+    private var enableAutonomousIdleLife: Boolean = true
     private var simulationTimeMs: Long = 0L
     private var eventSeq: Long = 0L
     private var persistedConfig: OfficePersistedConfig = OfficePersistedConfig()
@@ -49,6 +54,91 @@ class OfficeWorldEngine(
 
     init {
         restorePersistedConfig()
+    }
+
+    private fun createDefaultOwnerCharacter(name: String): OfficeCharacter {
+        val coord = roomManager.executiveOwnerCoord()
+        return OfficeCharacter(
+            agentId = OWNER_AVATAR_ID,
+            agentSlot = null,
+            displayName = name.ifBlank { "Owner" },
+            roleTitle = "Owner",
+            roleType = AgentRoleType.MANAGER,
+            appearance = CharacterAppearance(
+                spriteSheetKey = "owner_executive",
+                skinToneArgb = 0xFFF3C6A5L,
+                hairColorArgb = 0xFF1F2937L,
+                outfitPrimaryArgb = 0xFFD97706L,
+                outfitSecondaryArgb = 0xFF0F172AL,
+                accessoryKey = "crown_badge",
+            ),
+            assignedDeskId = "desk_executive_owner",
+            currentRoomId = OfficeRoomManager.ROOM_EXECUTIVE,
+            position = coord.toWorldCenter(),
+            facing = CharacterDirection.SOUTH,
+            status = OfficeAgentStatus.IDLE,
+            currentTask = "",
+            currentActivity = "Managing AI Team",
+            taskProgress = null,
+            animationState = CharacterAnimationState.SITTING,
+            isRuntimeConnected = true,
+            isOwnerAvatar = true,
+            currentThought = "",
+            autonomousActivity = AutonomousIdleActivity.NONE,
+        )
+    }
+
+    fun setAutonomousIdleLifeEnabled(enabled: Boolean) {
+        enableAutonomousIdleLife = enabled
+    }
+
+    fun commandOwnerToTile(destination: GridCoord): Boolean {
+        val reserved = navigationEngine.reserveDestination(OWNER_AVATAR_ID, destination) ?: return false
+        val path = navigationEngine.findPath(ownerCharacter.position.toGridCoord(), reserved, OWNER_AVATAR_ID)
+        ownerCharacter = ownerCharacter.copy(
+            currentPath = path,
+            targetPosition = reserved.toWorldCenter(),
+            animationState = if (path.isNotEmpty()) CharacterAnimationState.WALKING else CharacterAnimationState.IDLE,
+        )
+        emitSnapshot()
+        return true
+    }
+
+    /**
+     * Triggers a live Agent-to-Agent conversation so [initiatorAgentId] walks directly to an
+     * adjacent walkable tile beside [targetAgentId]'s current location and both face each other.
+     */
+    fun triggerAgentConversation(
+        initiatorAgentId: String,
+        targetAgentId: String,
+        message: String,
+        type: OfficeInteractionType = OfficeInteractionType.COLLABORATION,
+    ): Boolean {
+        if (initiatorAgentId == targetAgentId) return false
+        val initiator = charactersById[initiatorAgentId] ?: return false
+        val target = charactersById[targetAgentId] ?: return false
+        val targetCoord = target.position.toGridCoord()
+        val standNextCoord = roomManager.findAdjacentWalkableTile(targetCoord)
+            ?: workspaceManager.getWorkspaceForAgent(targetAgentId)?.approachCoord
+            ?: targetCoord
+        val roomId = roomManager.roomAt(standNextCoord)?.id
+            ?: target.currentRoomId
+            ?: OfficeRoomManager.ROOM_COLLABORATION
+        val interaction = OfficeInteraction(
+            id = "ix_live_${simulationTimeMs}_${initiatorAgentId}_$targetAgentId",
+            type = type,
+            initiatorAgentId = initiator.agentId,
+            targetAgentId = target.agentId,
+            roomId = roomId,
+            meetingCoord = standNextCoord,
+            message = message.ifBlank { "Discussing with ${target.displayName}" },
+            phase = OfficeInteractionPhase.WALKING_TO_TARGET,
+            createdAtMs = simulationTimeMs,
+            updatedAtMs = simulationTimeMs,
+        )
+        startInteraction(interaction, simulationTimeMs)
+        emitSnapshot()
+        return true
     }
 
     /**
@@ -115,6 +205,7 @@ class OfficeWorldEngine(
         isRuntimeConnected = input.isRuntimeConnected
         if (input.ownerName.isNotBlank()) {
             ownerName = input.ownerName.trim()
+            ownerCharacter = ownerCharacter.copy(displayName = ownerName)
         }
 
         if (wasConnected && !isRuntimeConnected) {
@@ -231,6 +322,7 @@ class OfficeWorldEngine(
                     isAtDesk = isAtDesk,
                     activeInteraction = activeIx,
                 )
+                val becameBusy = rt.status != OfficeAgentStatus.IDLE && existing.autonomousActivity != AutonomousIdleActivity.NONE
                 charactersById[rt.agentId] = existing.copy(
                     displayName = rt.displayName,
                     roleTitle = rt.roleTitle,
@@ -242,7 +334,12 @@ class OfficeWorldEngine(
                     taskProgress = rt.taskProgress,
                     animationState = nextAnim,
                     isRuntimeConnected = rt.isRuntimeConnected,
+                    autonomousActivity = if (becameBusy) AutonomousIdleActivity.NONE else existing.autonomousActivity,
+                    currentThought = if (becameBusy) "" else existing.currentThought,
                 )
+                if (becameBusy && ws != null && !isAtDesk && activeIx == null) {
+                    commandCharacterToTile(rt.agentId, ws.seatCoord)
+                }
             }
         }
 
@@ -325,11 +422,46 @@ class OfficeWorldEngine(
             )
         }
 
+        // 1b. Advance Owner avatar movement and animation
+        val ownerStep = navigationEngine.advanceMovement(ownerCharacter, deltaMs)
+        val ownerAtExecChair = ownerStep.position.toGridCoord() == roomManager.executiveOwnerCoord()
+        val ownerNextAnim = when {
+            ownerStep.isMoving -> CharacterAnimationState.WALKING
+            ownerAtExecChair -> CharacterAnimationState.SITTING
+            else -> CharacterAnimationState.IDLE
+        }
+        val ownerUpdated = ownerCharacter.copy(
+            position = ownerStep.position,
+            currentPath = ownerStep.remainingPath,
+            targetPosition = if (ownerStep.arrived) null else ownerCharacter.targetPosition,
+            facing = if (!ownerStep.isMoving && ownerAtExecChair) CharacterDirection.SOUTH else ownerStep.facing,
+            currentRoomId = roomManager.roomAt(ownerStep.position)?.id ?: ownerCharacter.currentRoomId,
+            animationState = ownerNextAnim,
+            animationFrame = if (ownerNextAnim != ownerCharacter.animationState) 0 else ownerCharacter.animationFrame,
+            animationElapsedMs = if (ownerNextAnim != ownerCharacter.animationState) 0L else ownerCharacter.animationElapsedMs,
+        )
+        val (ownerNextFrame, ownerNextElapsed) = CharacterAnimationEngine.advanceAnimation(
+            character = ownerUpdated,
+            deltaMs = deltaMs,
+            qualityTier = quality,
+        )
+        ownerCharacter = ownerUpdated.copy(
+            animationFrame = ownerNextFrame,
+            animationElapsedMs = ownerNextElapsed,
+        )
+
         // 2. Advance active interactions (walking -> in conversation -> returning to desk -> completed)
         advanceInteractions()
 
+        // 2b. Advance autonomous lively idle life (coffee, lounge, bookshelf, corridor stroll)
+        if (enableAutonomousIdleLife && isRuntimeConnected && quality.animateDecorativeIdle) {
+            advanceAutonomousIdleLife()
+        }
+
         // 3. Advance camera transitions / character following
-        val followedPos = cameraController.current.followAgentId?.let { charactersById[it]?.position }
+        val followedPos = cameraController.current.followAgentId?.let { id ->
+            if (id == OWNER_AVATAR_ID) ownerCharacter.position else charactersById[id]?.position
+        }
         cameraController.tick(deltaMs, followedPos)
 
         emitSnapshot()
@@ -468,8 +600,16 @@ class OfficeWorldEngine(
 
     private fun startInteraction(interaction: OfficeInteraction, nowMs: Long) {
         val initiator = charactersById[interaction.initiatorAgentId] ?: return
-        val reserved = navigationEngine.reserveDestination(initiator.agentId, interaction.meetingCoord)
-            ?: interaction.meetingCoord
+        // Prefer live position adjacent to target agent so Agent A walks right up to where Agent B actually is
+        val liveTargetChar = interaction.targetAgentId?.let { charactersById[it] }
+        val resolvedMeetingCoord = if (liveTargetChar != null) {
+            roomManager.findAdjacentWalkableTile(liveTargetChar.position.toGridCoord())
+                ?: interaction.meetingCoord
+        } else {
+            interaction.meetingCoord
+        }
+        val reserved = navigationEngine.reserveDestination(initiator.agentId, resolvedMeetingCoord)
+            ?: resolvedMeetingCoord
         val path = navigationEngine.findPath(initiator.position.toGridCoord(), reserved, initiator.agentId)
         val initialPhase = if (path.isEmpty()) {
             OfficeInteractionPhase.IN_CONVERSATION
@@ -478,6 +618,7 @@ class OfficeWorldEngine(
         }
         val stored = interaction.copy(
             meetingCoord = reserved,
+            roomId = roomManager.roomAt(reserved)?.id ?: interaction.roomId,
             phase = initialPhase,
             updatedAtMs = simulationTimeMs,
         )
@@ -487,6 +628,8 @@ class OfficeWorldEngine(
             targetPosition = reserved.toWorldCenter(),
             activeInteractionId = stored.id,
             interactionTargetId = stored.targetAgentId,
+            autonomousActivity = AutonomousIdleActivity.NONE,
+            currentThought = "",
             animationState = if (path.isNotEmpty()) {
                 CharacterAnimationState.WALKING
             } else {
@@ -533,7 +676,31 @@ class OfficeWorldEngine(
                             isAtDesk = false,
                             activeInteraction = updated,
                         )
-                        charactersById[initiator.agentId] = initiator.copy(animationState = anim)
+                        val targetChar = ix.targetAgentId?.let { charactersById[it] }
+                        val initiatorFacing = if (targetChar != null) {
+                            CharacterDirection.fromDelta(
+                                targetChar.position.x - initiator.position.x,
+                                targetChar.position.z - initiator.position.z,
+                            )
+                        } else {
+                            CharacterDirection.NORTH
+                        }
+                        charactersById[initiator.agentId] = initiator.copy(
+                            facing = initiatorFacing,
+                            animationState = anim,
+                        )
+                        // Turn target agent to face initiator and animate talking together
+                        if (targetChar != null && targetChar.currentPath.isEmpty()) {
+                            val targetFacing = CharacterDirection.fromDelta(
+                                initiator.position.x - targetChar.position.x,
+                                initiator.position.z - targetChar.position.z,
+                            )
+                            charactersById[targetChar.agentId] = targetChar.copy(
+                                facing = targetFacing,
+                                animationState = CharacterAnimationState.TALKING,
+                                interactionTargetId = initiator.agentId,
+                            )
+                        }
                     }
                 }
                 OfficeInteractionPhase.IN_CONVERSATION -> {
@@ -587,6 +754,22 @@ class OfficeWorldEngine(
                     animationState = nextAnim,
                 )
             }
+            val finishedTarget = finished.targetAgentId?.let { charactersById[it] }
+            if (finishedTarget != null && finishedTarget.interactionTargetId == finished.initiatorAgentId) {
+                val targetWs = workspaceManager.getWorkspaceForAgent(finishedTarget.agentId)
+                val targetAtDesk = targetWs != null && finishedTarget.position.toGridCoord() == targetWs.seatCoord
+                val targetAnim = CharacterAnimationEngine.resolveAnimationState(
+                    status = finishedTarget.status,
+                    activityType = latestActivityByAgentId[finishedTarget.agentId],
+                    isMoving = finishedTarget.currentPath.isNotEmpty(),
+                    isAtDesk = targetAtDesk,
+                    activeInteraction = null,
+                )
+                charactersById[finishedTarget.agentId] = finishedTarget.copy(
+                    interactionTargetId = null,
+                    animationState = targetAnim,
+                )
+            }
             recordEvent(
                 type = OfficeEventType.INTERACTION_COMPLETED,
                 timestampMs = simulationTimeMs,
@@ -627,6 +810,54 @@ class OfficeWorldEngine(
         _snapshot.value = buildSnapshot()
     }
 
+    private fun advanceAutonomousIdleLife() {
+        val spots = roomManager.idleActivitySpots()
+        if (spots.isEmpty()) return
+        val ids = charactersById.keys.toList()
+        for (agentId in ids) {
+            val char = charactersById[agentId] ?: continue
+            if (char.status != OfficeAgentStatus.IDLE ||
+                !char.isRuntimeConnected ||
+                char.activeInteractionId != null ||
+                char.currentPath.isNotEmpty()
+            ) {
+                continue
+            }
+            val lastActionAt = lastIdleActionTimeByAgent.getOrPut(agentId) { simulationTimeMs }
+            if (simulationTimeMs - lastActionAt < IDLE_WANDER_INTERVAL_MS) continue
+
+            val cycle = idleCycleIndexByAgent.getOrDefault(agentId, 0)
+            idleCycleIndexByAgent[agentId] = cycle + 1
+            lastIdleActionTimeByAgent[agentId] = simulationTimeMs
+
+            // Every 3rd cycle, return to desk briefly to think/rest; otherwise visit a lively office spot
+            val ws = workspaceManager.getWorkspaceForAgent(agentId)
+            val (nextActivity, targetCoord) = if (cycle % 3 == 2 && ws != null) {
+                AutonomousIdleActivity.THINKING_AT_DESK to ws.seatCoord
+            } else {
+                val seed = (kotlin.math.abs(agentId.hashCode()) + cycle) % spots.size
+                spots[seed]
+            }
+            val reserved = navigationEngine.reserveDestination(agentId, targetCoord) ?: continue
+            val path = navigationEngine.findPath(char.position.toGridCoord(), reserved, agentId)
+            val arrivalAnim = when (nextActivity) {
+                AutonomousIdleActivity.LOUNGING,
+                AutonomousIdleActivity.GETTING_COFFEE -> CharacterAnimationState.RESTING
+                AutonomousIdleActivity.BROWSING_BOOKS -> CharacterAnimationState.READING
+                AutonomousIdleActivity.VISITING_WHITEBOARD,
+                AutonomousIdleActivity.THINKING_AT_DESK -> CharacterAnimationState.THINKING
+                else -> CharacterAnimationState.IDLE
+            }
+            charactersById[agentId] = char.copy(
+                currentPath = path,
+                targetPosition = if (path.isNotEmpty()) reserved.toWorldCenter() else null,
+                animationState = if (path.isNotEmpty()) CharacterAnimationState.WALKING else arrivalAnim,
+                autonomousActivity = nextActivity,
+                currentThought = nextActivity.defaultThought,
+            )
+        }
+    }
+
     private fun buildSnapshot(): OfficeWorldSnapshot = OfficeWorldSnapshot(
         gridWidth = roomManager.gridWidth,
         gridHeight = roomManager.gridHeight,
@@ -645,10 +876,13 @@ class OfficeWorldEngine(
         isRuntimeConnected = isRuntimeConnected,
         ownerName = ownerName,
         simulationTimeMs = simulationTimeMs,
+        ownerCharacter = ownerCharacter,
     )
 
     companion object {
+        const val OWNER_AVATAR_ID = "owner_avatar"
         const val CONVERSATION_DURATION_MS = 3500L
+        const val IDLE_WANDER_INTERVAL_MS = 6000L
         const val MAX_RECENT_EVENTS = 60
         const val MAX_EXECUTIVE_REPORTS = 40
     }

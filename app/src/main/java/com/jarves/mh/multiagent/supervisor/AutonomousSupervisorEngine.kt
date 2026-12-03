@@ -606,10 +606,13 @@ class AutonomousSupervisorEngine(
             activeStepTitle = plannedTask.title,
             activePhase = "PLANNING",
         )
-        val planSummary = assignedSteps.joinToString("\n") { s ->
-            val name = candidates.firstOrNull { it.agentId == s.assignedAgentId }?.displayName ?: s.assignedAgentId
-            "• #${s.sequenceNumber} ${s.title} → $name"
-        }
+        val ownerPlanBrief = SpvPlanResponseFormatter.formatOwnerPlanBrief(
+            objective = normalizedObj,
+            assignedSteps = assignedSteps,
+            candidates = candidates,
+            requestedSubtasks = requestedSubtasks,
+            parallelSwarmEnabled = parallelSwarmEnabled,
+        )
         onStepLifecycleUpdate(
             StepLifecycleUpdate(
                 projectId = projectId,
@@ -619,7 +622,7 @@ class AutonomousSupervisorEngine(
                 agentId = candidates.first().agentId,
                 agentDisplayName = candidates.first().displayName,
                 phase = "PLANNED",
-                detail = "วางแผนงานเสร็จแล้ว (${assignedSteps.size} ขั้นตอน):\n$planSummary",
+                detail = ownerPlanBrief,
             ),
         )
         return plannedTask
@@ -931,45 +934,53 @@ class AutonomousSupervisorEngine(
                     kotlinx.coroutines.delay(250L)
                     adaptiveLimit = resourceManager.recommendedConcurrency(requestedConcurrency).coerceAtLeast(1)
                 }
+                val enabledTeamProfiles = teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
+                val enabledCoderIds = if (parallelSwarmEnabled) {
+                    enabledTeamProfiles.map { it.agentId }
+                } else {
+                    enabledTeamProfiles
+                        .filter { "code" in it.capabilities || it.role.contains("dev", ignoreCase = true) || it.role.contains("specialist", ignoreCase = true) }
+                        .map { it.agentId }
+                        .ifEmpty { enabledTeamProfiles.map { it.agentId } }
+                }
+                // Work-stealing rebalance: when multiple ready coding steps share one agent while
+                // another capable agent is idle, redistribute them so the wave runs truly in parallel.
+                val rebalancedRunnable = if (runnableSteps.size > 1 && enabledCoderIds.size >= 2) {
+                    val rebalanced = ParallelBatchPlanner.rebalanceForIdleCoders(
+                        eligibleSteps = runnableSteps,
+                        availableCoderIds = enabledCoderIds,
+                    )
+                    rebalanced.zip(runnableSteps).forEach { (updated, original) ->
+                        if (updated.assignedAgentId != original.assignedAgentId) {
+                            taskStore.upsertStep(updated)
+                        }
+                    }
+                    rebalanced
+                } else {
+                    runnableSteps
+                }
+
                 // Parallel Swarm floor: when the Owner turned swarm on, do not silently collapse to
                 // sequential just because the concurrency estimate is conservative. Memory pressure
                 // still wins once it reports a single available slot AND the device is under load.
-                if (parallelSwarmEnabled && adaptiveLimit < 2 && runnableSteps.size > 1) {
-                    val agentsAvailable = runnableSteps.map { it.assignedAgentId }.distinct().size
+                if (parallelSwarmEnabled && adaptiveLimit < 2 && rebalancedRunnable.size > 1) {
+                    val agentsAvailable = rebalancedRunnable.map { it.assignedAgentId }.distinct().size
                     if (agentsAvailable >= 2) adaptiveLimit = 2
                 }
 
-                // Execute independent non-review subtasks concurrently up to adaptiveLimit
-                // across distinct coding agents (FileLockManager enforces per-file write safety at runtime!)
-                val parallelBatch = if (runnableSteps.size > 1 && adaptiveLimit > 1) {
-                    val seenAgents = mutableSetOf<String>()
-                    val claimedFiles = mutableSetOf<String>()
-                    val selected = mutableListOf<TaskStepEntity>()
-                    for (s in runnableSteps) {
-                        if (selected.size >= adaptiveLimit) break
-                        if (taskStore.findIdempotency(s.idempotencyKey) != null) continue
-                        if (s.assignedAgentId in seenAgents) continue
-                        // Review steps are allowed into the batch: they only read, their dependency
-                        // on the completed code step is already enforced by runnableSteps, and
-                        // letting a reviewer work while another agent keeps coding removes the
-                        // serial idle gap at the end of every coding round.
-                        if (s.requiresReview) {
-                            // Never re-run a review step in parallel if it was already rejected; let
-                            // it route directly to the Dev fix + re-review workflow.
-                            if (s.outputSummary.startsWith("REVIEW_REJECTED:")) continue
-                            selected.add(s)
-                            seenAgents.add(s.assignedAgentId)
-                            continue
-                        }
-                        // Two steps that write the same file would serialize on the file lock anyway,
-                        // so putting both in one batch only wastes a parallel slot. Skip the overlap
-                        // and give the slot to a genuinely independent step.
-                        if (s.targetFiles.any { it in claimedFiles }) continue
-                        claimedFiles += s.targetFiles
-                        selected.add(s)
-                        seenAgents.add(s.assignedAgentId)
-                    }
-                    selected
+                // Execute independent coding & review subtasks concurrently up to adaptiveLimit
+                // using critical-path fan-out priority + conflict-free file scoping.
+                val parallelBatch = if (rebalancedRunnable.size > 1 && adaptiveLimit > 1) {
+                    val completedIdempotencyKeys = rebalancedRunnable
+                        .filter { taskStore.findIdempotency(it.idempotencyKey) != null }
+                        .map { it.idempotencyKey }
+                        .toSet()
+                    ParallelBatchPlanner.selectOptimalParallelBatch(
+                        allSteps = allSteps,
+                        eligibleSteps = rebalancedRunnable,
+                        maxConcurrency = adaptiveLimit,
+                        alreadyCompletedIdempotencyKeys = completedIdempotencyKeys,
+                    )
                 } else emptyList()
 
                 if (parallelBatch.size > 1) {
@@ -1575,21 +1586,47 @@ class AutonomousSupervisorEngine(
                         // Also consult AI Supervisor Advisor (with failover!) for any remaining semantic gaps
                         val advisorFollowUps = runAdvisorWithFailover(task, allSteps, workspaceDir)
                         if (advisorFollowUps.isEmpty()) {
+                            val completedAt = nowProvider()
                             val completed = task.copy(
                                 status = PersistentTaskStatus.COMPLETED,
-                                completedAt = nowProvider(),
+                                completedAt = completedAt,
                                 currentStepId = null,
                                 executionLeaseOwner = null,
-                                updatedAt = nowProvider(),
+                                updatedAt = completedAt,
                             )
+                            val allEvidence = taskStore.listVerificationEvidenceForTask(taskId)
+                            val structuredSummary = TaskCompletionSummaryBuilder.build(
+                                task = completed,
+                                steps = allSteps,
+                                evidence = allEvidence,
+                                workspaceRoot = workspaceDir,
+                                completedAtMs = completedAt,
+                            )
+                            val renderedSummary = structuredSummary.renderMarkdown()
+
+                            // 1. Commit terminal COMPLETED state to SQLite and clear active task pointers
                             taskStore.upsertTask(completed)
+                            // 2. Permanently commit workspace `.orqen/state/execution.json` & `parts.json`
+                            //    as COMPLETED with the summary BEFORE notifying completion so reopening
+                            //    the project never resurrects finished work as pending.
+                            runCatching {
+                                MultiPartPlanManager.markExecutionCompleted(
+                                    workspaceDir = workspaceDir,
+                                    planIdFallback = task.planId.orEmpty().ifBlank { "plan-${task.taskId}" },
+                                    completionSummary = renderedSummary,
+                                )
+                            }
+                            // 3. Clear in-memory active tracking & lingering locks BEFORE emitting completion
+                            activeSupervisedTasks.remove(taskId)
+                            AgentSlot.entries.forEach { fileLockManager.releaseAllForAgent(it) }
+
                             recoveryEngine.recordDecision(
                                 SupervisorDecisionRecord(
                                     taskId = taskId,
                                     decisionType = SupervisorDecisionType.TASK_COMPLETED,
                                     reason = "All deliverables, reviews, tests, and acceptance criteria verified.",
                                     evidence = "${allSteps.size} steps completed, ${requiredDeliverableFiles.size} deliverable(s) verified",
-                                    actionTaken = "Transition task to COMPLETED",
+                                    actionTaken = "Transition task to COMPLETED and purged active state",
                                     result = "COMPLETED",
                                 ),
                             )
@@ -1602,6 +1639,20 @@ class AutonomousSupervisorEngine(
                                 result = "COMPLETED",
                             )
                             updateSnapshot(taskId, SupervisorOperationalStatus.COMPLETED, "Verified complete")
+                            val leader = teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
+                                .firstOrNull { it.role.contains("manager", ignoreCase = true) || it.role.contains("supervisor", ignoreCase = true) }
+                            onStepLifecycleUpdate(
+                                StepLifecycleUpdate(
+                                    projectId = project.projectId,
+                                    taskId = taskId,
+                                    stepId = "",
+                                    stepTitle = completed.title,
+                                    agentId = leader?.agentId ?: "agent-01",
+                                    agentDisplayName = leader?.displayName ?: "SPV",
+                                    phase = "COMPLETED",
+                                    detail = renderedSummary,
+                                ),
+                            )
                             return completed
                         } else if (replanAttempts < limits.maxReplanAttempts) {
                             replanAttempts++

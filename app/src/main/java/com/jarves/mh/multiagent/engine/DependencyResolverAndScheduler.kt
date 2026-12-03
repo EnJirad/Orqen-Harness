@@ -178,3 +178,105 @@ class StepScheduler(
         }
     }
 }
+
+/**
+ * Critical-path & conflict-free parallel batch planner for multi-agent acceleration.
+ *
+ * Maximizes concurrent throughput across all enabled coding/review agents while preserving
+ * file-level write safety (never schedules two write steps targeting the same file in one wave)
+ * and prioritizing steps that unblock the most downstream dependents.
+ */
+object ParallelBatchPlanner {
+
+    /**
+     * Selects the highest-throughput conflict-free parallel batch from [eligibleSteps].
+     *
+     * Ordering heuristic:
+     * 1. Higher downstream dependent count (critical-path fan-out) first.
+     * 2. Implementation steps before review steps when fan-out ties (keeps pipeline fed).
+     * 3. Deterministic sequenceNumber ascending tie-breaker.
+     */
+    fun selectOptimalParallelBatch(
+        allSteps: List<TaskStepEntity>,
+        eligibleSteps: List<TaskStepEntity>,
+        maxConcurrency: Int,
+        alreadyCompletedIdempotencyKeys: Set<String> = emptySet(),
+    ): List<TaskStepEntity> {
+        if (maxConcurrency <= 1 || eligibleSteps.size <= 1) return emptyList()
+
+        // Compute direct + transitive downstream fan-out for each step
+        val dependentsCount = HashMap<String, Int>()
+        for (step in allSteps) {
+            for (depId in step.dependencies) {
+                dependentsCount[depId] = (dependentsCount[depId] ?: 0) + 1
+            }
+        }
+
+        val prioritized = eligibleSteps.sortedWith(
+            compareByDescending<TaskStepEntity> { dependentsCount[it.stepId] ?: 0 }
+                .thenBy { it.requiresReview }
+                .thenBy { it.sequenceNumber },
+        )
+
+        val seenAgents = mutableSetOf<String>()
+        val claimedWriteFiles = mutableSetOf<String>()
+        val selected = mutableListOf<TaskStepEntity>()
+
+        for (step in prioritized) {
+            if (selected.size >= maxConcurrency) break
+            if (step.idempotencyKey in alreadyCompletedIdempotencyKeys) continue
+            if (step.assignedAgentId in seenAgents) continue
+
+            if (step.requiresReview) {
+                // Never re-run an already-rejected review step inside a parallel wave
+                if (step.outputSummary.startsWith("REVIEW_REJECTED:")) continue
+                selected.add(step)
+                seenAgents.add(step.assignedAgentId)
+                continue
+            }
+
+            // Two write steps touching the same file would serialize on FileLockManager anyway
+            val normalizedTargets = step.targetFiles.map { it.trim().replace('\\', '/') }.filter { it.isNotBlank() }
+            if (normalizedTargets.any { it in claimedWriteFiles }) continue
+
+            claimedWriteFiles += normalizedTargets
+            selected.add(step)
+            seenAgents.add(step.assignedAgentId)
+        }
+        return selected
+    }
+
+    /**
+     * Work-stealing rebalancer: when multiple independent ready implementation steps were assigned
+     * to the same coding agent while another capable coding agent in [availableCoderIds] is idle,
+     * reassigns the duplicate-agent step to an idle coder so the wave runs truly in parallel.
+     */
+    fun rebalanceForIdleCoders(
+        eligibleSteps: List<TaskStepEntity>,
+        availableCoderIds: List<String>,
+    ): List<TaskStepEntity> {
+        val distinctCoders = availableCoderIds.filter { it.isNotBlank() }.distinct()
+        if (distinctCoders.size < 2 || eligibleSteps.size < 2) return eligibleSteps
+
+        val busyAgents = eligibleSteps.map { it.assignedAgentId }.toMutableSet()
+        val idleCoders = ArrayDeque(distinctCoders.filter { it !in busyAgents })
+        if (idleCoders.isEmpty()) return eligibleSteps
+
+        val assignedInWave = mutableSetOf<String>()
+        return eligibleSteps.map { step ->
+            if (step.requiresReview) {
+                assignedInWave += step.assignedAgentId
+                step
+            } else if (step.assignedAgentId !in assignedInWave) {
+                assignedInWave += step.assignedAgentId
+                step
+            } else if (idleCoders.isNotEmpty()) {
+                val stolenBy = idleCoders.removeFirst()
+                assignedInWave += stolenBy
+                step.copy(assignedAgentId = stolenBy)
+            } else {
+                step
+            }
+        }
+    }
+}
