@@ -728,10 +728,17 @@ class ModelRecoveryProbeTest {
         )
 
         val dev = engine.registry.register(
-            AgentProfileEntity("agent-02", "Dev", "Developer", "prov-a", "dev-model", capabilities = setOf("code")),
+            AgentProfileEntity(
+                agentId = "agent-02",
+                displayName = "Dev",
+                role = "Developer",
+                providerId = "prov-a",
+                modelId = "dev-model",
+                capabilities = setOf("code"),
+            ),
         )
         val spec = engine.registry.register(
-            AgentProfileEntity("agent-03", "Spec", "Specialist", "prov-b", "spec-model", capabilities = setOf("code")),
+            AgentProfileEntity("agent-03", displayName = "Spec", role = "Specialist", providerId = "prov-b", modelId = "spec-model", capabilities = setOf("code")),
         )
         val team = engine.teamManager.createTeam(
             projectId = project.projectId,
@@ -847,7 +854,7 @@ class ModelRecoveryProbeTest {
         )
 
         val dev = engine.registry.register(
-            AgentProfileEntity("agent-02", "Dev", "Developer", "prov-a", "quota-model", capabilities = setOf("code")),
+            AgentProfileEntity("agent-02", displayName = "Dev", role = "Developer", providerId = "prov-a", modelId = "quota-model", capabilities = setOf("code")),
         )
         val team = engine.teamManager.createTeam(
             projectId = project.projectId,
@@ -955,7 +962,7 @@ class ModelRecoveryProbeTest {
         )
 
         val dev = engine.registry.register(
-            AgentProfileEntity("agent-02", "Dev", "Developer", "prov-a", "manual-model", capabilities = setOf("code")),
+            AgentProfileEntity("agent-02", displayName = "Dev", role = "Developer", providerId = "prov-a", modelId = "manual-model", capabilities = setOf("code")),
         )
         val team = engine.teamManager.createTeam(
             projectId = project.projectId,
