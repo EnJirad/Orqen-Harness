@@ -57,6 +57,14 @@
         `ModelSwitchInstantResumeTest.kt` and verified green on GitHub Actions CI run `46996080004`
         (head `071bf0c`, job `143875738512`, `orqen-online-debug-apk` `22,167,053 bytes`,
         `unit-test-reports` `273,203 bytes`) — see §0e of `.ai/agent-swarm/test-results.md`.
+      - **Verdict-parser root cause fixed in step-9c77c95e / asgn-036cd263-f (Part 3 integration fix, commits `1693fb4` + `b8ada0a`):**
+        `ReviewProtocol.kt` previously matched rejection tokens as unanchored substrings anywhere
+        in visible prose, so passing review summaries that quoted a backticked change-request token
+        in a sentence were falsely rejected with truncated prose fragments (e.g. `` ` rework loops. ``).
+        Replaced with verdict-position `extractStandaloneRejection(...)` plus regression tests in
+        `ReviewProtocolTest.kt`; verified green on GitHub Actions CI run `46999916916` (head `b8ada0a`,
+        job `143889377237`, `orqen-online-debug-apk` `22,168,521 bytes`, `unit-test-reports`
+        `273,262 bytes`) — see §0f of `.ai/agent-swarm/test-results.md`.
    - *Future Action:* Review agents should treat HTTP 402 / quota-exhaustion as a transport error and
      fall back to direct workspace inspection + CI-log evidence before issuing `CHANGES_REQUESTED`.
 

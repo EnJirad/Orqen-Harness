@@ -201,6 +201,37 @@ on GitHub-hosted runners (`testOnlineDebugUnitTest` + `assembleOnlineDebug` + AP
 
 ---
 
+## 0f. Part 3 Integration Root-Cause Fix & Re-verification — Verdict-Position Rejection Parsing (step-9c77c95e)
+
+> **Recorded:** step-9c77c95e (`asgn-036cd263-f`), `agent-02` — resolves the truncated `` ` rework loops. ``
+> false rejection recorded on step #24 (`Re-verify: Part 3 Review & QA`).
+> Root cause: `ReviewProtocol.parse` previously ran an unanchored substring regex for rejection
+> tokens across all visible prose, so when the passing reviewer summarized commit `071bf0c` and
+> quoted the backticked change-request token inside a sentence before emitting standalone approval,
+> the parser matched the mid-sentence prose mention and truncated the remainder of that line
+> (`` ` rework loops. ``) as a rejection reason.
+
+### 0f.1 Root-Cause Integration Fixes Landed (`1693fb4`, `b8ada0a`)
+
+| File | Change | Status |
+|---|---|---|
+| `app/src/main/java/com/jarves/mh/multiagent/engine/ReviewProtocol.kt` | Replaced raw substring rejection matching with `extractStandaloneRejection(...)`, requiring rejection tokens to appear in explicit verdict position (start of line/sentence or after a `Verdict:`/`Status:`/`Outcome:`/`Result:` label) and either stand alone or introduce a reason via `:`, `-`, `—`, `–`, or `(` (checking reason separators before punctuation-only tails so multiline colon-delimited reasons are preserved). Mid-sentence and inline-code prose mentions no longer falsify standalone approvals while genuine rejections still override approvals. | VERIFIED |
+| `app/src/test/java/com/jarves/mh/multiagent/engine/ReviewProtocolTest.kt` | Added `proseAndInlineCodeRejectionMentionsDoNotOverrideStandaloneApproval` and `explicitVerdictPositionRejectionsStillRejectAcrossFormats` covering prose/backticked mentions, labeled verdicts, sentence-initial inline rejections, multiline colon-delimited rejections, and severity-tagged rejections. | VERIFIED |
+
+### 0f.2 CI Evidence (GitHub Actions — local Gradle forbidden)
+
+| Workflow run | Head commit | Job ID | Conclusion | Artifacts |
+|---|---|---|---|---|
+| `android-build` run `46999916916` | `b8ada0a` | `143889377237` | **success** (`Unit tests` + `Assemble debug APK`) | `orqen-online-debug-apk` (`22,168,521 bytes`), `unit-test-reports` (`273,262 bytes`) |
+| `android-build` run `46997314623` | `2381ec9` | — | **success** | — |
+| `android-build` run `46996080004` | `071bf0c` | `143875738512` | **success** | `orqen-online-debug-apk` (`22,167,053 bytes`), `unit-test-reports` (`273,203 bytes`) |
+
+### 0f.3 Verdict
+
+`REVIEW_APPROVED` — Part 3 integration (instant model-switch resume, monotonic backend timer, parallel HTTP 402 recovery, and verdict-position review parsing), full unit test suite, and debug APK build are verified green on GitHub Actions CI run `46999916916`.
+
+---
+
 ## 1. Android Debug APK Build
 
 - **Command:**

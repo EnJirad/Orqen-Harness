@@ -32,12 +32,17 @@
   `AgentActivityState.resolveStartedAtElapsedMs(...)` wired into `MainViewModel.updateAgentActivity`
   and `updateAgentActivities` so elapsed timers never reset across progress updates or tab switches.
   — verified by CI run `46990741475` (head `e453323`, `testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`, APK artifact `22,161,258 bytes`).
-- **Re-verification note (`step-45b96443` / `asgn-55f965b2-5`):** in addition to superseding the repeated
-  `OpenAI API HTTP 402` reviewer-provider outage, Part 3 located and fixed the root cause in
-  `AutonomousSupervisorEngine.kt` that turned parallel review provider failures into false
-  `CHANGES_REQUESTED` loops (`out.success &&` guard on parallel `reviewRejected`, `output.success`
-  guard in `persistStepVerificationEvidence`, and parallel `WAIT_FOR_QUOTA_RESET` interruptible
-  wake-up outside `parallelRecoveryMutex`), with two new regression tests in
-  `ModelSwitchInstantResumeTest.kt`. Verified green on CI run `46996080004` (head `071bf0c`,
-  job `143875738512`, `testOnlineDebugUnitTest` + `assembleOnlineDebug` `success`, APK artifact
-  `22,167,053 bytes`). Evidence recorded in §0e of `test-results.md`.
+- **Re-verification note (`step-45b96443` / `asgn-55f965b2-5` & `step-9c77c95e` / `asgn-036cd263-f`):**
+  1. Part 3 fixed the root cause in `AutonomousSupervisorEngine.kt` (`071bf0c`) that turned parallel
+     review provider failures into false change-request rework loops (`out.success &&` guard on
+     parallel `reviewRejected`, `output.success` guard in `persistStepVerificationEvidence`, and
+     parallel `WAIT_FOR_QUOTA_RESET` interruptible wake-up outside `parallelRecoveryMutex`), with
+     two regression tests in `ModelSwitchInstantResumeTest.kt` (CI run `46996080004`, `success`).
+  2. Part 3 also fixed the root cause in `ReviewProtocol.kt` (`1693fb4` + `b8ada0a`) where the old
+     substring regex matched inline-code/prose mentions of rejection tokens inside passing review
+     summaries (producing the truncated `` ` rework loops. `` false-rejection feedback on step #24).
+     `ReviewProtocol.parse` now requires explicit verdict-position rejection tokens via
+     `extractStandaloneRejection(...)` with full regression coverage in `ReviewProtocolTest.kt`.
+     Verified green on GitHub Actions CI run `46999916916` (head `b8ada0a`, job `143889377237`,
+     `testOnlineDebugUnitTest` + `assembleOnlineDebug` both `success`, APK artifact `22,168,521 bytes`,
+     `unit-test-reports` `273,262 bytes`). Evidence recorded in §0f of `test-results.md`.
