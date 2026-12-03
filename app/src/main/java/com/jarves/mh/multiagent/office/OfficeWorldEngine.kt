@@ -393,7 +393,14 @@ class OfficeWorldEngine(
 
             val ws = workspaceManager.getWorkspaceForAgent(agentId)
             val isAtDesk = ws != null && step.position.toGridCoord() == ws.seatCoord
+            // Both sides of a live conversation must animate as talking: the initiator via
+            // activeInteractionId, and the target agent via the interaction that targets it.
             val activeIx = char.activeInteractionId?.let { interactionsById[it] }
+                ?: char.interactionTargetId?.let { initiatorId ->
+                    interactionsById.values.firstOrNull {
+                        it.initiatorAgentId == initiatorId && it.targetAgentId == agentId
+                    }
+                }
             val nextAnim = CharacterAnimationEngine.resolveAnimationState(
                 status = char.status,
                 activityType = latestActivityByAgentId[agentId],
