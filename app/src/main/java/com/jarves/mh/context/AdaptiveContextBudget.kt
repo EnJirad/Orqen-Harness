@@ -92,6 +92,22 @@ data class ContextBudgetConfig(
     val maximumUsableFraction: Double = 0.85,
     /** How many recent turns the compactor always tries to keep verbatim. */
     val minimumRecentMessages: Int = 6,
+    /**
+     * Economic targets, deliberately separate from the model's context window.
+     *
+     * A 1 M-token window is a *capability*, not a budget: nothing about a one-line bug fix needs
+     * 40 K input tokens just because the model would accept them. These are the smallest useful
+     * input sizes per tier, and they are ranges/knobs, never one universal number.
+     */
+    val economicBudgetEnabled: Boolean = true,
+    val economicSimpleTokens: Int = 4_000,
+    val economicStandardTokens: Int = 10_000,
+    val economicComplexTokens: Int = 20_000,
+    val economicExceptionalTokens: Int = 40_000,
+    /** Each justified escalation may expand the economic target by this fraction. */
+    val economicEscalationFactor: Double = 0.5,
+    /** Maximum number of escalations; escalation is bounded, never runaway. */
+    val economicMaxEscalations: Int = 2,
 ) {
     fun profileFor(modelId: String): ModelContextProfile {
         contextWindowOverride?.let { return it.copy(source = "config") }
@@ -147,6 +163,10 @@ data class ContextBudget(
     val hardLimitTokens: Int,
     val taskComplexityScore: Double,
     val usableFraction: Double,
+    /** The economic ceiling the messages were actually allowed (null when disabled). */
+    val economicTargetTokens: Int? = null,
+    /** How many adaptive escalations have been applied to the economic target. */
+    val escalations: Int = 0,
 ) {
     val totalInputBudgetTokens: Int
         get() = contextWindowTokens - outputReserveTokens - safetyMarginTokens
@@ -166,6 +186,9 @@ class AdaptiveContextBudget(
         tools: List<com.jarves.mh.provider.core.ToolSpec>,
         complexity: TaskComplexityInput = TaskComplexityInput.TRIVIAL,
         desiredMaxOutputTokens: Int? = null,
+        /** Economic ceiling for this specific request (already escalation-adjusted). */
+        economicTargetTokens: Int? = null,
+        escalations: Int = 0,
     ): ContextBudget {
         val profile = config.profileFor(modelId)
         val window = profile.contextWindowTokens
@@ -187,7 +210,17 @@ class AdaptiveContextBudget(
         val score = complexity.score
         val usableFraction = config.minimumUsableFraction +
             (config.maximumUsableFraction - config.minimumUsableFraction) * score
-        val messageBudget = (afterFixed * usableFraction).roundToInt().coerceAtLeast(MIN_MESSAGE_BUDGET)
+        val windowBudget = (afterFixed * usableFraction).roundToInt().coerceAtLeast(MIN_MESSAGE_BUDGET)
+        // The economic target is an upper bound on the *messages we send*, not on the model. When it
+        // is smaller than what the window would allow, the smaller one wins; when the agent proves
+        // it needs more (escalation), the target grows and never exceeds the window budget.
+        val messageBudget = if (config.economicBudgetEnabled && economicTargetTokens != null && economicTargetTokens > 0) {
+            val economicallyAllowed = (economicTargetTokens - systemTokens - toolTokens)
+                .coerceAtLeast(MIN_MESSAGE_BUDGET)
+            minOf(windowBudget, economicallyAllowed)
+        } else {
+            windowBudget
+        }
         val trigger = (messageBudget * config.compactionTriggerFraction).roundToInt()
         val hard = (messageBudget * config.hardLimitFraction).roundToInt().coerceAtMost(messageBudget)
 
@@ -204,7 +237,30 @@ class AdaptiveContextBudget(
             hardLimitTokens = hard,
             taskComplexityScore = score,
             usableFraction = usableFraction,
+            economicTargetTokens = economicTargetTokens?.takeIf { config.economicBudgetEnabled },
+            escalations = escalations,
         )
+    }
+
+    /**
+     * The economic input-token target for a task of the given complexity, before escalation.
+     *
+     * Deliberately independent of the model: the tier decides what the work costs, the model only
+     * decides what is physically possible.
+     */
+    fun economicTargetFor(complexityScore: Double): Int = when {
+        complexityScore < 0.25 -> config.economicSimpleTokens
+        complexityScore < 0.50 -> config.economicStandardTokens
+        complexityScore < 0.75 -> config.economicComplexTokens
+        else -> config.economicExceptionalTokens
+    }
+
+    /** Expands an economic target for [escalations] justified escalations, bounded by the config. */
+    fun escalatedTarget(baseTarget: Int, escalations: Int): Int {
+        val bounded = escalations.coerceIn(0, config.economicMaxEscalations)
+        var target = baseTarget.toDouble()
+        repeat(bounded) { target *= (1.0 + config.economicEscalationFactor) }
+        return target.roundToInt()
     }
 
     companion object {

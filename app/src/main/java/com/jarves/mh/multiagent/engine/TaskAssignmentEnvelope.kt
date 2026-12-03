@@ -23,6 +23,14 @@ data class TaskAssignmentEnvelope(
     val assignedAgentId: String,
     val specificationPath: String,
     val specificationContent: String,
+    /**
+     * Why [specificationContent] is empty even though a spec file exists.
+     *
+     * The plan compiler already embeds the Part specification in `step.description`; repeating the
+     * file body here as well used to send the same 2–4 KB block three times per request. When the
+     * spec is already present, this note points at the copy the worker must actually follow.
+     */
+    val specificationNote: String = "",
     val immutableUserGoal: String,
     val overallPlanOverview: String = "",
     val currentScope: String,
@@ -80,6 +88,10 @@ data class TaskAssignmentEnvelope(
             appendLine()
             appendLine("## 3. CURRENT PART SPECIFICATION ($specificationPath)")
             appendLine(specificationContent.take(2_500))
+        } else if (specificationNote.isNotBlank()) {
+            appendLine()
+            appendLine("## 3. CURRENT PART SPECIFICATION ($specificationPath)")
+            appendLine(specificationNote)
         }
         if (relevantPreviousResults.isNotEmpty()) {
             appendLine()

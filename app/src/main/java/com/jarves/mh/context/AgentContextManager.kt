@@ -146,6 +146,8 @@ class AgentContextSession internal constructor(
     /** Pure reads served from the retry cache instead of being executed again. */
     var reusedReadCount: Int = 0
         private set
+    /** Current escalation level of the economic budget (bounded by config). */
+    private var economicEscalation: Int = 0
     var retryCount: Int = 0
         private set
     var recoveryCount: Int = 0
@@ -217,14 +219,44 @@ class AgentContextSession internal constructor(
     fun taskStateBlock(): String = synchronized(lock) { taskState.render() }
 
     fun budget(): ContextBudget = synchronized(lock) {
-        manager.budgetPolicy.forRequest(
+        val policy = manager.budgetPolicy
+        val baseTarget = policy.economicTargetFor(complexity.score)
+        policy.forRequest(
             modelId = modelId,
             systemInstruction = systemInstruction,
             tools = tools,
             complexity = complexity,
             desiredMaxOutputTokens = maxOutputTokens,
+            economicTargetTokens = policy.escalatedTarget(baseTarget, economicEscalation),
+            escalations = economicEscalation,
         )
     }
+
+    /**
+     * Expands the economic budget because the agent proved it needs more context.
+     *
+     * Called only with an observed, deterministic reason (a failed verification, a repeated error,
+     * or turns that produced no new information) and bounded by
+     * [ContextBudgetConfig.economicMaxEscalations]. It never relaxes the model window limit, it only
+     * lifts the economic ceiling back toward it.
+     */
+    fun escalateContext(failedToolCalls: Int, failingTestRuns: Int, turnsWithoutNewInformation: Int): Boolean {
+        synchronized(lock) {
+            val reason = failingTestRuns >= 1 ||
+                failedToolCalls >= 4 ||
+                turnsWithoutNewInformation >= 2
+            if (!reason) return false
+            if (economicEscalation >= manager.budgetPolicy.configuration.economicMaxEscalations) return false
+            economicEscalation++
+            escalatedCount++
+            lastUsedAtMs = clock()
+            return true
+        }
+    }
+
+    /** Number of times this context was deliberately expanded. */
+    var escalatedCount: Int = 0
+        private set
 
     fun noteRetry() {
         synchronized(lock) { retryCount++ }
@@ -272,6 +304,10 @@ class AgentContextSession internal constructor(
         if (stepId.isNullOrBlank()) return false
         synchronized(lock) {
             val retry = activeStepId == stepId || stepId in attemptedSteps
+            // A different step starts with the tier's economic target again. A retry of the *same*
+            // step keeps whatever escalation it earned, so recovery never restarts from a context
+            // that was already proven too small.
+            if (activeStepId != null && activeStepId != stepId) economicEscalation = 0
             activeStepId = stepId
             attemptedSteps.add(stepId)
             if (retry) retryCount++

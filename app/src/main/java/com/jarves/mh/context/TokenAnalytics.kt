@@ -19,6 +19,7 @@ class TokenAnalytics(
     private val capacity: Int = 500,
 ) {
     private val records = ConcurrentLinkedDeque<ContextRequestMetrics>()
+    private val taskOutcomes = java.util.concurrent.ConcurrentHashMap<String, TaskOutcome>()
 
     fun record(metrics: ContextRequestMetrics) {
         records.addLast(metrics)
@@ -34,7 +35,63 @@ class TokenAnalytics(
 
     fun latest(): ContextRequestMetrics? = records.peekLast()
 
-    fun clear() = records.clear()
+    fun clear() {
+        records.clear()
+        taskOutcomes.clear()
+    }
+
+    /**
+     * Per-scope consumption, so "which task/agent/project costs what" is answerable.
+     *
+     * Provider-reported and locally estimated figures stay in separate columns; they are never
+     * added together and labelled as one number.
+     */
+    fun aggregateByTask(): List<UsageAggregate> = aggregateBy { it.taskId ?: "(chat)" }
+
+    fun aggregateByAgent(): List<UsageAggregate> = aggregateBy { it.agentId }
+
+    fun aggregateByProject(): List<UsageAggregate> = aggregateBy { it.projectId ?: "(unspecified)" }
+
+    fun aggregateByModel(): List<UsageAggregate> = aggregateBy { "${it.providerId}/${it.modelId}" }
+
+    private fun aggregateBy(selector: (ContextRequestMetrics) -> String): List<UsageAggregate> =
+        records.toList()
+            .groupBy(selector)
+            .map { (key, list) ->
+                UsageAggregate(
+                    key = key,
+                    requests = list.size,
+                    providerReportedRequests = list.count { it.providerReportedUsage },
+                    estimatedInputTokens = list.sumOf { it.estimatedInputTokens.toLong() },
+                    providerInputTokens = list.sumOf { it.providerInputTokens?.toLong() ?: 0L },
+                    outputTokens = list.sumOf { it.providerOutputTokens?.toLong() ?: 0L },
+                    reasoningTokens = list.sumOf { it.providerReasoningTokens?.toLong() ?: 0L },
+                    cacheReadTokens = list.sumOf { it.providerCacheReadTokens?.toLong() ?: 0L },
+                    cacheWriteTokens = list.sumOf { it.providerCacheWriteTokens?.toLong() ?: 0L },
+                    estimatedCostUsd = list.sumOf { it.estimatedCostUsd ?: 0.0 },
+                    actualCostUsd = list.sumOf { it.actualCostUsd ?: 0.0 },
+                    maxPayloadBytes = list.maxOf { it.requestPayloadBytes },
+                    totalToolResultBytes = list.sumOf { it.toolResultBytes },
+                    compactions = list.sumOf { it.compactionCount },
+                    retries = list.sumOf { it.retryCount },
+                    recoveries = list.sumOf { it.recoveryCount },
+                )
+            }
+            .sortedByDescending { it.providerInputTokens + it.estimatedInputTokens }
+
+    /** Records the final outcome of a task so token spend can be compared with completion. */
+    fun recordTaskOutcome(taskId: String, completed: Boolean, testsPassed: Boolean?, note: String = "") {
+        if (taskId.isBlank()) return
+        taskOutcomes[taskId] = TaskOutcome(
+            taskId = taskId,
+            completed = completed,
+            testsPassed = testsPassed,
+            note = note.take(240),
+            recordedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    fun taskOutcomes(): List<TaskOutcome> = taskOutcomes.values.sortedByDescending { it.recordedAtMs }
 
     fun snapshot(): ContextAnalyticsSnapshot {
         val all = records.toList()
@@ -98,6 +155,38 @@ class TokenAnalytics(
         fun snapshotShared(): ContextAnalyticsSnapshot = shared.snapshot()
     }
 }
+
+/** One aggregated consumption row (per task, agent, project, or model). */
+data class UsageAggregate(
+    val key: String,
+    val requests: Int,
+    val providerReportedRequests: Int,
+    val estimatedInputTokens: Long,
+    val providerInputTokens: Long,
+    val outputTokens: Long,
+    val reasoningTokens: Long,
+    val cacheReadTokens: Long,
+    val cacheWriteTokens: Long,
+    val estimatedCostUsd: Double,
+    val actualCostUsd: Double,
+    val maxPayloadBytes: Long,
+    val totalToolResultBytes: Long,
+    val compactions: Int,
+    val retries: Int,
+    val recoveries: Int,
+) {
+    /** True when every request in this scope carried provider-reported usage. */
+    val providerReported: Boolean get() = requests > 0 && providerReportedRequests == requests
+}
+
+/** Outcome of a task, recorded next to its token spend. */
+data class TaskOutcome(
+    val taskId: String,
+    val completed: Boolean,
+    val testsPassed: Boolean?,
+    val note: String,
+    val recordedAtMs: Long,
+)
 
 /**
  * Conservative cost estimator.

@@ -803,7 +803,15 @@ class AutonomousSupervisorEngine(
             "SPV refused delegation because plan verification failed: ${planValidation.errors.joinToString("; ")}"
         }
 
-        val rawPlan = planner.planFromMultiPart(project, mpPlan, wsDir)
+        // Independent review is mandatory when the team asks for it or when the Owner's completion
+        // criteria require a reviewer approval. Only when neither does may a simple task run as a
+        // single agent; the optimisation never overrides an explicit requirement.
+        val independentReviewRequired = team.requireIndependentReview ||
+            completionCriteria.requireReviewerApproval ||
+            LeanExecutionPolicy.requiresIndependentReview(
+                LeanExecutionPolicy.classify(normalizedObj, requestedSubtasks),
+            )
+        val rawPlan = planner.planFromMultiPart(project, mpPlan, wsDir, independentReviewRequired)
         val workloads = mutableMapOf<String, Int>()
         val enabledById = candidates.associateBy { it.agentId }
         val assignedSteps = rawPlan.steps.map { step ->

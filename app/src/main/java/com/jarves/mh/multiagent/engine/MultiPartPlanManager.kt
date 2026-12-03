@@ -203,21 +203,36 @@ object MultiPartPlanManager {
             ?.ifBlank { projectName }
             ?: projectName
         val effectiveCoders = coderAgentIds.filter { it.isNotBlank() }.distinct().ifEmpty { listOf(devAgentId) }
-        val rawPartDefs: List<Pair<String, String>> = when {
+        // The owner's Parallel Swarm switch is necessary but no longer sufficient: a request that is
+        // small must stay one Part even with the switch on. Splitting a one-line fix across three
+        // agents duplicated the whole shared context and bought no parallelism.
+        val shape = LeanExecutionPolicy.shape(
+            objective = cleanObj,
+            explicitSubtasks = explicitSubtasks,
+            requestedParallel = forceParallelAllAgents,
+            enabledCoderCount = effectiveCoders.size,
+        )
+        val generatedPartDefs: List<Pair<String, String>> = when {
+            // Explicit owner subtasks are honoured verbatim (and are never silently capped).
             explicitSubtasks.isNotEmpty() -> explicitSubtasks.mapIndexed { idx, sub ->
                 "Part ${idx + 1}: ${sub.take(48)}" to sub
             }
-            forceParallelAllAgents && effectiveCoders.size >= 2 -> buildParallelSwarmBreakdown(
+            shape.allowParallelFanOut -> buildParallelSwarmBreakdown(
                 objective = cleanObj,
                 isAndroidProject = isAndroidProject,
-                agentCount = effectiveCoders.size,
+                agentCount = minOf(effectiveCoders.size, shape.maxParts),
             )
             complexity == TaskComplexityTier.LARGE -> buildDefaultMultiPartBreakdown(cleanObj, isAndroidProject)
             complexity == TaskComplexityTier.MEDIUM -> buildMediumMultiPartBreakdown(cleanObj, isAndroidProject)
             else -> listOf(shortObjTitle to cleanObj)
         }
+        val rawPartDefs = if (explicitSubtasks.isNotEmpty()) {
+            generatedPartDefs
+        } else {
+            generatedPartDefs.take(shape.maxParts.coerceAtLeast(1))
+        }
 
-        val enableParallelCoders = effectiveCoders.size >= 2 && rawPartDefs.size >= 2
+        val enableParallelCoders = effectiveCoders.size >= 2 && rawPartDefs.size >= 2 && shape.allowParallelFanOut
 
         val parts = mutableListOf<MultiPartSpec>()
         rawPartDefs.forEachIndexed { idx, (partTitle, partObjective) ->
@@ -267,6 +282,10 @@ object MultiPartPlanManager {
                     "Build cleanly on verified outputs from ${prevDeps.joinToString(", ")}."
                 },
                 relevantFiles = scopedRelevantFiles,
+                // A single-agent request does not need a second agent to restate its own work: the
+                // implementation must still produce real test evidence, which the completion gate
+                // enforces. Medium and larger requests always keep an independent reviewer.
+                requireIndependentReview = shape.independentReview,
                 // P0 Fix: Implementation Parts must ALWAYS be assigned to a Developer worker, never Manager.
                 assignedAgentId = assignedCoderId,
                 dependencies = prevDeps,

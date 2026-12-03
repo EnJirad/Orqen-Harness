@@ -95,16 +95,32 @@ class DynamicTeamPlanCompiler {
         project: ProjectEntity,
         multiPartPlan: MultiPartExecutionPlan,
         workspaceDir: File? = null,
+        /**
+         * Forces or suppresses the independent review step for every Part.
+         *
+         * `null` keeps the per-Part decision made by [MultiPartPlanManager.createPlan] (which is
+         * derived from the task tier). The supervisor passes an explicit value when the team or the
+         * Owner's completion criteria demand independent review regardless of size: an explicit
+         * requirement always wins over an optimisation.
+         */
+        requireIndependentReviewOverride: Boolean? = null,
     ): TaskPlan {
         val steps = mutableListOf<PlannedStep>()
         var seq = 1
         val verifyStepByPartId = linkedMapOf<String, String>()
+        val implStepByPartId = linkedMapOf<String, String>()
         val sortedParts = multiPartPlan.parts.sortedBy { it.partNumber }
 
         for (part in sortedParts) {
+            val needsReviewStep = requireIndependentReviewOverride ?: part.requireIndependentReview
             val implStepId = "step-${part.partId}-impl-${UUID.randomUUID().toString().take(6)}"
             val verifyStepId = "step-${part.partId}-verify-${UUID.randomUUID().toString().take(6)}"
-            val implDeps = part.dependencies.mapNotNull { depPartId -> verifyStepByPartId[depPartId] }
+            // Depend on the previous Part's review step when there is one, otherwise on its
+            // implementation step: a Part without a separate reviewer must not leave a dangling
+            // dependency that would block the DAG forever.
+            val implDeps = part.dependencies.mapNotNull { depPartId ->
+                verifyStepByPartId[depPartId] ?: implStepByPartId[depPartId]
+            }
 
             val specContent = workspaceDir?.let { ws ->
                 val specFile = File(ws, part.specRelativePath)
@@ -139,6 +155,13 @@ class DynamicTeamPlanCompiler {
                 requiresReview = false,
                 partId = part.partId,
             )
+            implStepByPartId[part.partId] = implStepId
+            if (!needsReviewStep) {
+                // Single-agent path: the implementation step is the whole Part. It still has to
+                // pass the completion gate (real tests / deliverables), it just does not pay for a
+                // second model call that re-reads the same workspace.
+                continue
+            }
 
             val isGitHubOnlyCi = com.jarves.mh.runtime.BuildModePolicy.githubOnly
             steps += PlannedStep(
