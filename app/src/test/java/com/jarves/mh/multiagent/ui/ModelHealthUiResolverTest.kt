@@ -50,7 +50,7 @@ class ModelHealthUiResolverTest {
                 lastAction = if (activity == ActivityType.ERROR) "Failed upstream" else "Idle",
                 errorDetail = errorDetail,
             ),
-            lifecycleState = if (isWorking) AgentLifecycleState.RUNNING else AgentLifecycleState.IDLE,
+            lifecycleState = if (isWorking) AgentLifecycleState.EXECUTING else AgentLifecycleState.IDLE,
             isWorking = isWorking,
             isPaused = isPaused,
         )
