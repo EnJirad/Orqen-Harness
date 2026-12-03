@@ -242,8 +242,10 @@ class AgentContextSession internal constructor(
      */
     fun escalateContext(failedToolCalls: Int, failingTestRuns: Int, turnsWithoutNewInformation: Int): Boolean {
         synchronized(lock) {
+            // Same thresholds as LeanExecutionPolicy.escalationReason: repeated failed tool calls
+            // mean the agent is missing information, not that it needs a bigger prompt for free.
             val reason = failingTestRuns >= 1 ||
-                failedToolCalls >= 4 ||
+                failedToolCalls >= 3 ||
                 turnsWithoutNewInformation >= 2
             if (!reason) return false
             if (economicEscalation >= manager.budgetPolicy.configuration.economicMaxEscalations) return false

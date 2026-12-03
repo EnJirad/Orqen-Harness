@@ -282,10 +282,6 @@ object MultiPartPlanManager {
                     "Build cleanly on verified outputs from ${prevDeps.joinToString(", ")}."
                 },
                 relevantFiles = scopedRelevantFiles,
-                // A single-agent request does not need a second agent to restate its own work: the
-                // implementation must still produce real test evidence, which the completion gate
-                // enforces. Medium and larger requests always keep an independent reviewer.
-                requireIndependentReview = shape.independentReview,
                 // P0 Fix: Implementation Parts must ALWAYS be assigned to a Developer worker, never Manager.
                 assignedAgentId = assignedCoderId,
                 dependencies = prevDeps,
