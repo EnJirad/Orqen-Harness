@@ -1,12 +1,14 @@
 {
-  "planId": "plan-33179c7a",
+  "planId": "plan-87b531ff",
   "version": 1,
-  "stage": "EXECUTING",
-  "currentPartId": "part-2",
+  "stage": "PLAN_APPROVED",
+  "currentPartId": "part-1",
   "currentStepId": null,
-  "activeDelegationPartId": "part-2",
+  "activeDelegationPartId": null,
   "lastCheckpointId": null,
   "failureReason": null,
   "recoveryState": null,
-  "updatedAtMs": 1796227726550
+  "updatedAtMs": 1796290542484,
+  "completedAtMs": null,
+  "completionSummary": null
 }

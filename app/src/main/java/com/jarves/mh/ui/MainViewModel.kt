@@ -487,6 +487,8 @@ data class AppUiState(
     val teamIsRunning: Boolean = false,
     val teamIsPaused: Boolean = false,
     val teamGroupMessages: List<GroupChatMessage> = emptyList(),
+    val teamApkDeliveryState: com.jarves.mh.multiagent.ui.ApkDeliveryUiState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(),
+    val managerTaskQueueSnapshot: com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot = com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot(),
     val providerConfigs: List<ProviderConfig> = emptyList(),
     val activePrivateSlot: AgentSlot? = null,
     val budgetLimitUsd: Double = 10.0,
@@ -512,6 +514,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val vault = ApiKeyVault(application)
     private val preferences = AppPreferences(application)
+    private val apkDeliveryManager = com.jarves.mh.multiagent.engine.ApkDeliveryManager()
+    private val managerTaskQueueTracker = com.jarves.mh.multiagent.engine.ManagerTaskQueueTracker()
+    private var apkDeliveryJob: Job? = null
+    private var lastApkDeliveryTarget: Pair<Project, String?>? = null
     private val claudeRuntime = ClaudeRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val dshRuntime = DshRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val installer = RuntimeInstaller(application)
@@ -4699,21 +4705,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         hasEnteredProjectThisSession = true
         selectTeamProject(project)
         _state.update { it.copy(teamScreenMode = TeamScreenMode.DASHBOARD) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val allProjectTasks = orqenTaskStore.listTasksForProject(project.id)
+            val snap = managerTaskQueueTracker.reconcileWithStore(project.id, allProjectTasks)
+            val activeId = snap.activeItem?.taskId
+            val updatedSnap = if (activeId != null) {
+                val steps = orqenTaskStore.listStepsForTask(activeId)
+                val agentNames = _state.value.teamAgents.associate { it.config.slot.id to it.config.name }
+                managerTaskQueueTracker.updateDetailedPlan(steps, agentNames)
+            } else {
+                snap
+            }
+            _state.update { it.copy(managerTaskQueueSnapshot = updatedSnap) }
+        }
         maybeAutoResumeOpenedProject(project)
     }
 
     private fun findRecoverableTaskForProject(projectId: String): com.jarves.mh.multiagent.persistence.TaskEntity? {
-        return orqenTaskStore.listTasksForProject(projectId).firstOrNull { t ->
-            !t.ownerStopRequested && !t.pauseRequested &&
-                t.status in setOf(
+        val wsDir = File(File(getApplication<Application>().filesDir, "team_workspaces"), projectId)
+        val projectTasks = orqenTaskStore.listTasksForProject(projectId)
+        val latestCompletedAt = projectTasks
+            .filter { it.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED }
+            .maxOfOrNull { it.completedAt ?: it.updatedAt }
+            ?: 0L
+
+        val isPlanMarkedDone = com.jarves.mh.multiagent.engine.MultiPartPlanManager.isExecutionPermanentlyCompleted(wsDir)
+
+        return projectTasks.firstOrNull { t ->
+            if (t.ownerStopRequested || t.pauseRequested) return@firstOrNull false
+            if (t.status !in setOf(
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
-                ) &&
-                !autonomousSupervisorEngine.isHardOwnerBlock(t) &&
-                orqenTaskStore.listStepsForTask(t.taskId).isNotEmpty()
+                )
+            ) {
+                return@firstOrNull false
+            }
+            // Never resurrect a task that predates the latest completed task or a permanently completed workspace plan
+            if (isPlanMarkedDone && t.createdAt <= latestCompletedAt) return@firstOrNull false
+            if (latestCompletedAt > 0L && t.createdAt < latestCompletedAt &&
+                t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED
+            ) {
+                return@firstOrNull false
+            }
+            if (autonomousSupervisorEngine.isHardOwnerBlock(t)) return@firstOrNull false
+            val steps = orqenTaskStore.listStepsForTask(t.taskId)
+            if (steps.isEmpty()) return@firstOrNull false
+            val hasIncompleteStep = steps.any { st ->
+                st.status != com.jarves.mh.multiagent.persistence.StepStatus.COMPLETED &&
+                    st.status != com.jarves.mh.multiagent.persistence.StepStatus.SKIPPED
+            }
+            if (!hasIncompleteStep) {
+                // Self-heal stale task whose steps are already 100% done so it never triggers recovery again
+                orqenTaskStore.upsertTask(
+                    t.copy(
+                        status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED,
+                        completedAt = t.completedAt ?: System.currentTimeMillis(),
+                        currentStepId = null,
+                        executionLeaseOwner = null,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+                return@firstOrNull false
+            }
+            true
         }
     }
 
@@ -8083,7 +8140,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
-                                _state.update { it.copy(activeSupervisedTaskId = created.taskId) }
+                                managerTaskQueueTracker.enqueueCommand(
+                                    taskId = created.taskId,
+                                    projectId = activeProj.id,
+                                    title = created.title,
+                                    summary = created.description.take(180),
+                                    priority = created.priority,
+                                )
+                                val createdSteps = orqenTaskStore.listStepsForTask(created.taskId)
+                                val agentNames = _state.value.teamAgents.associate { it.config.slot.id to it.config.name }
+                                val updatedQSnap = managerTaskQueueTracker.updateDetailedPlan(createdSteps, agentNames)
+                                _state.update {
+                                    it.copy(
+                                        activeSupervisedTaskId = created.taskId,
+                                        managerTaskQueueSnapshot = updatedQSnap,
+                                    )
+                                }
                             },
                         )
                     }
@@ -8450,6 +8522,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 teamAwaitingStartConfirmation = false,
                 runningTeamProjectId = null,
                 teamPriorityDirectivesCount = 0,
+                managerTaskQueueSnapshot = managerTaskQueueTracker.stopAll(),
             )
         }
         continuousSupervisor.stopContinuous("User stopped team")
@@ -8655,7 +8728,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
-                                _state.update { it.copy(activeSupervisedTaskId = created.taskId) }
+                                managerTaskQueueTracker.enqueueCommand(
+                                    taskId = created.taskId,
+                                    projectId = activeProj.id,
+                                    title = created.title,
+                                    summary = created.description.take(180),
+                                    priority = created.priority,
+                                )
+                                val createdSteps = orqenTaskStore.listStepsForTask(created.taskId)
+                                val agentNames = _state.value.teamAgents.associate { it.config.slot.id to it.config.name }
+                                val updatedQSnap = managerTaskQueueTracker.updateDetailedPlan(createdSteps, agentNames)
+                                _state.update {
+                                    it.copy(
+                                        activeSupervisedTaskId = created.taskId,
+                                        managerTaskQueueSnapshot = updatedQSnap,
+                                    )
+                                }
                             },
                         )
                     }
@@ -8741,30 +8829,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendLine("\nหมายเหตุการบิลด์ APK: ไม่สามารถสร้าง APK อัตโนมัติได้ (${apkBuildResult.buildError.take(240)})")
                         }
                     }.trim()
-                    val completionMsg = aiFinalSummary?.let { aiText ->
-                        val needsApkNote = builtApk != null && !aiText.contains("apk", ignoreCase = true)
-                        val needsErrNote = builtApk == null && !apkBuildResult.buildError.isNullOrBlank() && !aiText.contains("apk", ignoreCase = true)
+                    val structuredMarkdownSummary = if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                        val evidenceList = withContext(Dispatchers.IO) {
+                            orqenTaskStore.listEvidenceForTask(result.taskId)
+                        }
+                        com.jarves.mh.multiagent.engine.TaskCompletionSummaryBuilder.build(
+                            task = result,
+                            steps = taskStepsForSummary,
+                            evidence = evidenceList,
+                            extraModifiedFiles = deliveredFiles,
+                            workspaceRoot = wsDir,
+                        ).renderMarkdown()
+                    } else null
+                    val completionMsg = if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
                         buildString {
-                            append(aiText.trim())
-                            if (needsApkNote) {
+                            val base = aiFinalSummary?.trim()?.takeIf { it.contains("## ") }
+                                ?: structuredMarkdownSummary.orEmpty()
+                            append(base)
+                            if (builtApk != null && !base.contains("apk", ignoreCase = true)) {
                                 append("\n\nไฟล์ APK พร้อมติดตั้ง: `${apkBuildResult.relativePath ?: "app/build/outputs/apk/debug/app-debug.apk"}` (กดปุ่มติดตั้งด้านล่างได้เลยครับ)")
-                            } else if (needsErrNote) {
+                            } else if (builtApk == null && !apkBuildResult.buildError.isNullOrBlank() && !base.contains("apk", ignoreCase = true)) {
                                 append("\n\nหมายเหตุการบิลด์ APK: บิลด์ไม่สำเร็จ (${apkBuildResult.buildError!!.take(220)})")
                             }
                         }
-                    } ?: when {
-                        result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED && builtApk != null ->
-                            "งานในโปรเจกต์ '${activeProj.name}' เสร็จสมบูรณ์ ตรวจสอบผ่าน และบิลด์ Debug APK เรียบร้อยแล้วครับ!\n$deterministicSummaryDetails"
-                        result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED && webEntryRel != null ->
-                            "เว็บโปรเจกต์ '${activeProj.name}' ดำเนินการและตรวจสอบเสร็จสมบูรณ์แล้วครับ! กดเปิดดู Preview ด้านล่างหรือแตะไฟล์ `$webEntryRel` ได้เลย\n$deterministicSummaryDetails"
-                        result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED ->
-                            "โปรเจกต์ '${activeProj.name}' ดำเนินการและตรวจสอบเสร็จสมบูรณ์แล้วครับ!\n$deterministicSummaryDetails"
-                        else -> formatTeamTaskCompletionMessage(activeProj.name, result.title, result.taskId, result.status, result.lastError)
+                    } else {
+                        formatTeamTaskCompletionMessage(activeProj.name, result.title, result.taskId, result.status, result.lastError)
                     }
                     val completionWorkDetails = buildList {
                         if (webEntryRel != null) add("PREVIEW_READY")
                         if (builtApk != null) add("APK: ${apkBuildResult.relativePath ?: "apk/${builtApk.name}"}")
                         deliveredFiles.forEach { add("File: $it") }
+                    }
+                    // CRITICAL: Clear and finalize completed task state BEFORE posting the final
+                    // completion reply so re-entering the project never resurrects finished work!
+                    if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                        withContext(Dispatchers.IO) {
+                            com.jarves.mh.multiagent.engine.MultiPartPlanManager.markExecutionCompleted(
+                                workspaceDir = wsDir,
+                                planIdFallback = result.planId.ifBlank { "plan-${result.taskId}" },
+                            )
+                            orqenTaskStore.listTasksForProject(activeProj.id)
+                                .filter { old ->
+                                    old.taskId != result.taskId &&
+                                        old.createdAt <= result.createdAt &&
+                                        old.status in setOf(
+                                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+                                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+                                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+                                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+                                        )
+                                }
+                                .forEach { old ->
+                                    orqenTaskStore.upsertTask(
+                                        old.copy(
+                                            status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED,
+                                            ownerStopRequested = true,
+                                            executionLeaseOwner = null,
+                                            lastError = "Superseded by completed task ${result.taskId}",
+                                            updatedAt = System.currentTimeMillis(),
+                                        ),
+                                    )
+                                }
+                        }
+                        pendingStartConfirmation = null
+                        pendingTeamDirectives.clear()
+                        com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), result.taskId)
+                        com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), activeProj.id)
+                        managerTaskQueueTracker.completeAndPurgeTask(result.taskId, completionMsg)
+                        activeSupervisedTaskId = null
+                        _state.update {
+                            it.copy(
+                                activeSupervisedTaskId = null,
+                                teamPriorityDirectivesCount = 0,
+                                managerTaskQueueSnapshot = managerTaskQueueTracker.snapshot.value,
+                            )
+                        }
                     }
                     appendProjectTeamMessage(
                         projectId = activeProj.id,
@@ -8781,28 +8921,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         apkFilePath = builtApk?.absolutePath,
                     )
                     if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
-                        // Archive any older stale QUEUED/BLOCKED/READY tasks for this project so they
-                        // never re-run and spam [BLOCKED] banners right after the project completes!
-                        withContext(Dispatchers.IO) {
-                            orqenTaskStore.listTasksForProject(activeProj.id)
-                                .filter { old ->
-                                    old.taskId != result.taskId && old.status in setOf(
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
-                                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
-                                    )
-                                }
-                                .forEach { old ->
-                                    orqenTaskStore.upsertTask(
-                                        old.copy(
-                                            status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED,
-                                            ownerStopRequested = true,
-                                            lastError = "Superseded by completed task ${result.taskId}",
-                                            updatedAt = System.currentTimeMillis(),
-                                        ),
-                                    )
-                                }
-                        }
                         val notifSummary = when {
                             builtApk != null -> "สร้างแอป '${activeProj.name}' เสร็จสมบูรณ์แล้ว พร้อมติดตั้ง APK ได้ทันที"
                             webEntryRel != null -> "สร้างเว็บ '${activeProj.name}' เสร็จสมบูรณ์แล้ว กดเปิดดู Preview ได้เลย"
@@ -9552,6 +9670,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("git diff --cached --quiet || git commit -m 'chore: sync from ORQEN AI Team'")
                     appendLine("BRANCH=\$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)")
                     appendLine("git push -u origin \"\$BRANCH\"")
+                    appendLine("echo \"ORQEN_PUSHED_SHA=\$(git rev-parse HEAD 2>/dev/null || true)\"")
                 }
                 val outFile = File(getApplication<Application>().cacheDir, "team-git-push-${System.nanoTime()}.log")
                 val proc = installer.process(
@@ -9569,22 +9688,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { outFile.delete() }
                 val sanitizedLog = if (!savedKey.isNullOrBlank()) rawLog.replace(savedKey, "***") else rawLog
 
+                val pushedSha = sanitizedLog.lineSequence()
+                    .firstOrNull { it.startsWith("ORQEN_PUSHED_SHA=") }
+                    ?.removePrefix("ORQEN_PUSHED_SHA=")
+                    ?.trim()
+                    ?.takeIf { it.length >= 7 }
+
                 withContext(Dispatchers.Main) {
                     if (exit == 0) {
                         _state.update {
                             it.copy(
                                 teamGitPushRunning = false,
                                 teamActiveProjectHasGitRemote = true,
-                                toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว",
+                                toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว — กำลังรอบิ้ว APK บน GitHub Actions…",
                             )
                         }
                         appendProjectTeamMessage(
                             projectId = project.id,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
-                            text = "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ",
+                            text = "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้วและดาวน์โหลด APK ลงเครื่องให้อัตโนมัติ",
                             messageType = GroupMessageType.SYSTEM,
                         )
+                        startPostPushApkDelivery(project = project, commitSha = pushedSha)
                     } else {
                         val errSnippet = sanitizedLog.lines().lastOrNull { it.isNotBlank() }?.take(140) ?: "exit code $exit"
                         _state.update {
@@ -9603,6 +9729,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             toastMessage = "Push ขึ้น Git ไม่สำเร็จ: ${err.message?.take(120) ?: err.javaClass.simpleName}",
                         )
                     }
+                }
+            }
+        }
+    }
+
+    fun retryTeamApkDelivery() {
+        val target = lastApkDeliveryTarget ?: _state.value.activeTeamProject?.let { it to null } ?: return
+        startPostPushApkDelivery(project = target.first, commitSha = target.second)
+    }
+
+    fun dismissTeamApkDelivery() {
+        apkDeliveryJob?.cancel()
+        apkDeliveryJob = null
+        apkDeliveryManager.reset()
+        _state.update { it.copy(teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState()) }
+    }
+
+    private fun startPostPushApkDelivery(project: Project, commitSha: String?) {
+        lastApkDeliveryTarget = project to commitSha
+        apkDeliveryJob?.cancel()
+        apkDeliveryJob = viewModelScope.launch(Dispatchers.IO) {
+            val canonical = resolveTeamCanonicalWorkspace(project)
+            val wsDir = canonical.hostDir
+            val savedUrl = teamGitPrefs.getString("git_url_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
+            val repoSlug = com.jarves.mh.multiagent.engine.ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsDir)
+                ?: com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(savedUrl)
+                ?: return@launch
+
+            val savedPat = teamGitPrefs.getString("git_key_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
+            val ghCliToken = if (savedPat == null && installer.isGitHubCliInstalled()) {
+                runCatching {
+                    val out = gitHubApkShell().run(wsDir, canonical.guestMountPath, "gh auth token 2>/dev/null || true")
+                    out.output.trim().lines().lastOrNull { it.isNotBlank() && !it.startsWith("!") }?.trim()
+                }.getOrNull()
+            } else null
+            val token = savedPat ?: ghCliToken
+            val downloadsDir = File(getApplication<Application>().filesDir, "downloads").apply { mkdirs() }
+
+            val finalState = apkDeliveryManager.waitForBuildAndDownloadApk(
+                repoSlug = repoSlug,
+                downloadsDir = downloadsDir,
+                projectSlug = project.slug,
+                commitSha = commitSha,
+                githubToken = token,
+                onStateChanged = { uiState ->
+                    _state.update { it.copy(teamApkDeliveryState = uiState) }
+                },
+            )
+            if (finalState.phase == com.jarves.mh.multiagent.ui.ApkDeliveryPhase.READY_TO_INSTALL &&
+                !finalState.localApkPath.isNullOrBlank()
+            ) {
+                withContext(Dispatchers.Main) {
+                    appendProjectTeamMessage(
+                        projectId = project.id,
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                        text = "บิ้วและดาวน์โหลด APK ลงเครื่องเรียบร้อยแล้วครับ (${repoSlug.fullName} · ${finalState.commitSha ?: "latest"}) กดปุ่มติดตั้งหรือบันทึกไฟล์ด้านล่างได้เลย",
+                        messageType = GroupMessageType.COMPLETION_REPORT,
+                        workStatus = "APK Ready",
+                        apkFilePath = finalState.localApkPath,
+                    )
                 }
             }
         }
@@ -10574,8 +10761,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val activeTeamChatRequestIds = java.util.concurrent.ConcurrentHashMap<AgentSlot, String>()
+    private val activeTeamChatContinuationJobs = java.util.concurrent.ConcurrentHashMap<AgentSlot, Job>()
 
     fun cancelTeamChatAgent(slot: AgentSlot) {
+        activeTeamChatContinuationJobs.remove(slot)?.cancel()
         activeTeamChatJobs.remove(slot)?.cancel()
         activeTeamChatRequestIds.remove(slot)?.let { reqId ->
             teamAgentRunner.cancelRequest(reqId)
@@ -10583,7 +10772,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { cur ->
             val remainingTyping = cur.teamTypingAgents - slot
             val nextTyping = remainingTyping.entries.lastOrNull()
-            val clearStream = cur.teamStreamingAgentSlot == slot
+            val clearStream = cur.teamStreamingAgentSlot == slot || cur.teamStreamingAgentSlot == null
             cur.copy(
                 teamTypingAgents = remainingTyping,
                 teamTypingAgentName = nextTyping?.value,
@@ -10778,8 +10967,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // answer. Keep the turn alive on its own (typing indicator stays up) instead of
                 // waiting for the Owner to ask again.
                 if (continuationAttempt < ChatContinuationPolicy.MAX_CONTINUATIONS &&
-                    ChatContinuationPolicy.promisesOnly(finalReply)) {
-                    viewModelScope.launch {
+                    ChatContinuationPolicy.promisesOnly(finalReply) &&
+                    activeTeamChatRequestIds[responder.config.slot] == chatReqId) {
+                    val contJob = viewModelScope.launch {
                         delay(700L)
                         launchConcurrentAgentChatTurn(
                             project = project,
@@ -10792,6 +10982,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             continuationHint = finalReply,
                         )
                     }
+                    activeTeamChatContinuationJobs[responder.config.slot] = contJob
                 }
             } finally {
                 activeTeamChatJobs.remove(responder.config.slot)
@@ -10952,12 +11143,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else if (_state.value.teamIsRunning && runningId == projectId) {
             _state.value.activeTeamProject?.let { proj ->
                 val team = syncTeamProfilesForProject(proj)
-                autonomousSupervisorEngine.preparePlan(
+                val queuedTask = autonomousSupervisorEngine.preparePlan(
                     proj.id,
                     team,
                     finalizedObjective,
                     parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                 )
+                if (queuedTask != null) {
+                    val qSnap = managerTaskQueueTracker.enqueueCommand(
+                        taskId = queuedTask.taskId,
+                        projectId = proj.id,
+                        title = text.trim().take(100).ifBlank { queuedTask.title },
+                        summary = queuedTask.description.take(180),
+                        priority = queuedTask.priority,
+                    )
+                    _state.update { it.copy(managerTaskQueueSnapshot = qSnap) }
+                }
             }
             val ceoName = agentNameFor(AgentSlot.AGENT_1)
             val coderName = _state.value.teamAgents.filter { it.config.isEnabled }.getOrNull(1)?.config?.name ?: ceoName
