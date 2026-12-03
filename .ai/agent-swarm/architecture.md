@@ -37,3 +37,7 @@ All enhancements extend ORQEN's existing production subsystems:
 ## Verification Note — Part 2 UI (step-15467c5e / step-8eccea76)
 
 Group Chat UI architecture constraints verified as preserved: timer monotonicity is hoisted outside `LazyColumn` via `AgentElapsedSessionTracker` (pure Kotlin, `SystemClock.elapsedRealtime()` based), chat input cap constants are `internal const` testable values (`CHAT_INPUT_MAX_LINES = 4`, `CHAT_INPUT_MAX_HEIGHT_DP = 92`), disclosure toggles use full-width `>= 44.dp` touch targets with vector Material icons (no emojis), and instant model-switch verification banners/chips (`ModelVerificationBanner.kt`, `AgentDetailScreen.kt`, `TeamDashboardScreen.kt`, `TeamLiveLogsScreen.kt`) plus `nullnull...` sanitizer guards remain intact. CI evidence: run `46985889711` (`59b7563`) and run `46987134005` (`916c8bb`) both `completed/success`.
+
+### Verdict
+
+REVIEW_APPROVED
