@@ -659,6 +659,34 @@ class OfficeWorldEngine(
         )
     }
 
+    /**
+     * Marks the target agent of a live conversation as engaged with [initiatorId], turns it to face
+     * the initiator and animates it as talking (only while it is stationary).
+     */
+    private fun syncConversationTarget(ix: OfficeInteraction, initiatorId: String) {
+        val targetId = ix.targetAgentId ?: return
+        val initiator = charactersById[initiatorId] ?: return
+        val target = charactersById[targetId] ?: return
+        if (target.currentPath.isNotEmpty()) return
+        val targetFacing = CharacterDirection.fromDelta(
+            initiator.position.x - target.position.x,
+            initiator.position.z - target.position.z,
+        )
+        val anim = CharacterAnimationEngine.resolveAnimationState(
+            status = target.status,
+            activityType = latestActivityByAgentId[targetId],
+            isMoving = false,
+            isAtDesk = false,
+            activeInteraction = ix,
+        )
+        if (target.interactionTargetId == initiatorId && target.animationState == anim) return
+        charactersById[targetId] = target.copy(
+            facing = targetFacing,
+            animationState = anim,
+            interactionTargetId = initiatorId,
+        )
+    }
+
     private fun advanceInteractions() {
         val completedIds = mutableListOf<String>()
         val entries = interactionsById.values.toList()
@@ -697,20 +725,13 @@ class OfficeWorldEngine(
                             animationState = anim,
                         )
                         // Turn target agent to face initiator and animate talking together
-                        if (targetChar != null && targetChar.currentPath.isEmpty()) {
-                            val targetFacing = CharacterDirection.fromDelta(
-                                initiator.position.x - targetChar.position.x,
-                                initiator.position.z - targetChar.position.z,
-                            )
-                            charactersById[targetChar.agentId] = targetChar.copy(
-                                facing = targetFacing,
-                                animationState = CharacterAnimationState.TALKING,
-                                interactionTargetId = initiator.agentId,
-                            )
-                        }
+                        syncConversationTarget(updated, initiator.agentId)
                     }
                 }
                 OfficeInteractionPhase.IN_CONVERSATION -> {
+                    // Idempotent: also covers interactions that start directly in IN_CONVERSATION
+                    // (empty path), which never pass through the WALKING_TO_TARGET transition.
+                    syncConversationTarget(ix, initiator.agentId)
                     if (simulationTimeMs - ix.updatedAtMs >= CONVERSATION_DURATION_MS) {
                         val ws = workspaceManager.getWorkspaceForAgent(initiator.agentId)
                         if (ws != null) {
