@@ -179,6 +179,12 @@ object MultiPartPlanManager {
         qaAgentId: String = "agent-03",
         coderAgentIds: List<String> = listOf(devAgentId),
         forceParallelAllAgents: Boolean = false,
+        /**
+         * Explicit owner/team decision about independent review. `null` keeps the tier default, so
+         * callers that already know better (a team with `requireIndependentReview`, completion
+         * criteria that demand reviewer approval) can override without changing the objective text.
+         */
+        requireIndependentReviewOverride: Boolean? = null,
     ): MultiPartExecutionPlan {
         val cleanObj = objective.trim()
         val inspection = com.jarves.mh.runtime.SharedWorkspaceExecutionService(workspaceDir, projectId).inspectWorkspaceSummary()
@@ -314,9 +320,9 @@ object MultiPartPlanManager {
                     if (isAndroidProject && isFinal) add("app/build/outputs/apk/debug/*.apk")
                 },
                 // Lean execution: a trivial single-part task does not pay for a separate reviewer.
-                // Owner teams that require independent review still get it through the supervisor's
-                // explicit override, which takes precedence over this per-Part default.
-                requireIndependentReview = shape.independentReview,
+                // Owner teams that require independent review pass an explicit override here, which
+                // takes precedence over the tier default.
+                requireIndependentReview = requireIndependentReviewOverride ?: shape.independentReview,
                 requireTestsPass = true,
                 requireBuildPass = isAndroidProject && isFinal,
                 status = if (prevDeps.isEmpty()) ExecutionPartStatus.READY else ExecutionPartStatus.PENDING,

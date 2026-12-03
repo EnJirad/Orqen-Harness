@@ -79,7 +79,7 @@ class LeanExecutionPolicyTest {
         assertFalse(simple.allowParallelFanOut)
 
         val complex = LeanExecutionPolicy.shape(
-            objective = "Build backend API with database, authentication, sync, dashboard and unit tests",
+            objective = "Add offline sync with a local cache and a background refresh worker",
             requestedParallel = true,
             enabledCoderCount = 4,
         )
@@ -87,7 +87,7 @@ class LeanExecutionPolicyTest {
         assertTrue(complex.allowParallelFanOut)
 
         val twoAgents = LeanExecutionPolicy.shape(
-            objective = "Build backend API with database, authentication, sync, dashboard and unit tests",
+            objective = "Add offline sync with a local cache and a background refresh worker",
             requestedParallel = true,
             enabledCoderCount = 2,
         )
@@ -112,7 +112,7 @@ class LeanExecutionPolicyTest {
 
         val shapeSimple = LeanExecutionPolicy.shape("Fix typo in README")
         val shapeComplex = LeanExecutionPolicy.shape(
-            "Build backend API with database, authentication, sync, dashboard and unit tests",
+            "Add offline sync with a local cache and a background refresh worker",
         )
         assertTrue(shapeSimple.inputTokenTarget < shapeComplex.inputTokenTarget)
         assertTrue(shapeSimple.inputTokenTarget in 2_000..4_000)

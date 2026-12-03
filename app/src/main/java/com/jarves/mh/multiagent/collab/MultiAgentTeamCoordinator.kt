@@ -278,6 +278,10 @@ class MultiAgentTeamCoordinator(
         val qaId = capabilityResolver.selectBestAgent(candidates, setOf("review", "qa"), excludeAgentIds = setOf(devId))?.agentId
             ?: candidates.last().agentId
 
+        // The team (and the completion criteria) decide whether a separate reviewer is required.
+        // This coordinator's quality gate looks for a review step, so the decision must be made
+        // here rather than inherited from the objective's tier.
+        val requiresIndependentReview = team.requireIndependentReview || completionCriteria.requireReviewerApproval
         val mpPlan = MultiPartPlanManager.createPlan(
             projectId = projectId,
             taskId = "T-${java.util.UUID.randomUUID().toString().take(8).uppercase()}",
@@ -289,6 +293,7 @@ class MultiAgentTeamCoordinator(
             leaderAgentId = leaderId,
             devAgentId = devId,
             qaAgentId = qaId,
+            requireIndependentReviewOverride = requiresIndependentReview,
         )
         val validation = MultiPartPlanManager.persistPlan(wsDir, mpPlan)
         if (!validation.valid) {

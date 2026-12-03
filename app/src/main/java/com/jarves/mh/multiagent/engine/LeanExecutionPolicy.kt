@@ -128,6 +128,13 @@ object LeanExecutionPolicy {
         if (text.length >= 400 || signals >= 3 || (text.length >= 160 && signals >= 2)) {
             return LeanTaskTier.COMPLEX
         }
+        // A delivery that must ship a real artifact (APK/release) *and* be tested/composed is more
+        // than a one-step edit even when the feature is small: the build and test stages are real
+        // work. This mirrors the "multi-stage delivery" rule the planner used before, which kept
+        // such objectives at two Parts.
+        val multiStageDelivery = (lower.contains("apk") || lower.contains("deploy") || lower.contains("release build")) &&
+            (lower.contains("test") || lower.contains("compose") || lower.contains("database"))
+        if (multiStageDelivery) return LeanTaskTier.STANDARD
         if (signals >= 2 || (text.length >= 240 && signals >= 1)) return LeanTaskTier.STANDARD
         if (text.length > config.simpleMaxObjectiveChars && signals > config.simpleMaxSignals) {
             return LeanTaskTier.STANDARD
@@ -172,9 +179,11 @@ object LeanExecutionPolicy {
         val tier = classify(objective, explicitSubtasks, config)
         val fanOut = shouldFanOut(requestedParallel, enabledCoderCount, tier, config)
         val codedParts = config.maxParts(tier)
-        // A single coder cannot own more Parts than there are agents, and fan-out is capped at four.
+        // Parallel work cannot exceed the agents available for it; sequential Parts can, because one
+        // developer executes them one after another. Capping sequential work by the agent count
+        // would silently collapse a genuinely multi-part task back into a single mega-step.
         val agentCap = enabledCoderCount.coerceIn(1, config.maxAgents)
-        val parts = if (fanOut) minOf(codedParts, agentCap) else minOf(codedParts, 1)
+        val parts = if (fanOut) minOf(codedParts, agentCap) else codedParts
         val range = config.inputTokenRange(tier)
         return ExecutionShape(
             tier = tier,
