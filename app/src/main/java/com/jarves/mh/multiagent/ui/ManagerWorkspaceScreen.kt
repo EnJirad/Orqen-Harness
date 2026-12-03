@@ -27,13 +27,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarves.mh.R
 import com.jarves.mh.model.Project
+import com.jarves.mh.multiagent.engine.DetailedPlanSection
 import com.jarves.mh.multiagent.engine.ExecutionPartStatus
+import com.jarves.mh.multiagent.engine.ManagerQueueItemStatus
+import com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot
 import com.jarves.mh.multiagent.engine.MultiPartExecutionPlan
 import com.jarves.mh.multiagent.engine.MultiPartPlanManager
 import com.jarves.mh.multiagent.engine.MultiPartSpec
+import com.jarves.mh.multiagent.engine.QueuedTaskItem
+import com.jarves.mh.multiagent.persistence.StepStatus
 import com.jarves.mh.multiagent.model.ActivityType
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.multiagent.model.PrioritizedCollaborationEvent
 import com.jarves.mh.multiagent.supervisor.AgentHealthState
 import com.jarves.mh.multiagent.supervisor.SupervisorDecisionRecord
@@ -87,6 +94,9 @@ fun ManagerWorkspaceScreen(
     hasProviderApiKey: (String) -> Boolean,
     activeSupervisedTaskId: String?,
     supervisorSnapshots: Map<String, SupervisorUiSnapshot>,
+    queueSnapshot: ManagerTaskQueueSnapshot? = null,
+    modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    onRetestAgentModel: ((AgentSlot) -> Unit)? = null,
     isTeamRunning: Boolean,
     awaitingStartConfirmation: Boolean,
     ownerName: String = "",
@@ -289,6 +299,9 @@ fun ManagerWorkspaceScreen(
                     defaultAntigravityAuth = defaultAntigravityAuth,
                     hasProviderApiKey = hasProviderApiKey,
                     activeSnapshot = activeSnapshot,
+                    queueSnapshot = queueSnapshot,
+                    modelVerificationStates = modelVerificationStates,
+                    onRetestAgentModel = onRetestAgentModel,
                     isTeamRunning = isTeamRunning,
                     awaitingStartConfirmation = awaitingStartConfirmation,
                     onOpenAgentDetail = onOpenAgentDetail,
@@ -299,6 +312,7 @@ fun ManagerWorkspaceScreen(
                     agents = agents,
                     multiPartPlan = multiPartPlan,
                     tasks = tasks,
+                    queueSnapshot = queueSnapshot,
                     selectedFilter = selectedPlanFilter,
                     onSelectFilter = { selectedPlanFilter = it },
                     onInspectPart = { inspectedPart = it },
@@ -359,6 +373,9 @@ private fun ManagerStatusTab(
     defaultAntigravityAuth: AntigravityAuthState,
     hasProviderApiKey: (String) -> Boolean,
     activeSnapshot: SupervisorUiSnapshot?,
+    queueSnapshot: ManagerTaskQueueSnapshot?,
+    modelVerificationStates: Map<String, ModelVerificationState>,
+    onRetestAgentModel: ((AgentSlot) -> Unit)?,
     isTeamRunning: Boolean,
     awaitingStartConfirmation: Boolean,
     onOpenAgentDetail: (AgentSlot) -> Unit,
@@ -366,7 +383,8 @@ private fun ManagerStatusTab(
     val totalSteps = activeSnapshot?.totalSteps ?: tasks.size
     val doneSteps = activeSnapshot?.completedSteps ?: tasks.count { it.status == com.jarves.mh.multiagent.tasks.TaskStatus.COMPLETED }
     val workingCount = agents.count { it.isWorking }
-    val pendingSteps = (totalSteps - doneSteps - workingCount).coerceAtLeast(0)
+    val queuedOrdersCount = queueSnapshot?.pendingQueue?.size ?: 0
+    val pendingSteps = ((totalSteps - doneSteps - workingCount).coerceAtLeast(0)) + queuedOrdersCount
     val blockedCount = tasks.count { it.status == com.jarves.mh.multiagent.tasks.TaskStatus.BLOCKED || it.status == com.jarves.mh.multiagent.tasks.TaskStatus.FAILED }
 
     LazyColumn(
@@ -389,11 +407,19 @@ private fun ManagerStatusTab(
             )
         }
         item {
-            val (statusHeadline, statusColor) = when {
-                activeSnapshot != null -> managerOperationalStatus(activeSnapshot.status)
-                awaitingStartConfirmation -> "รอยืนยันเริ่มงานในแชท" to OrqenSemanticColors.Pending
-                isTeamRunning -> "ทีมกำลังทำงานอยู่" to OrqenSemanticColors.Running
-                else -> "พร้อมรับคำสั่งใหม่" to OrqenSemanticColors.Success
+            val (statusHeadline, overviewSeverity) = ModelHealthUiResolver.resolveManagerOverviewStatus(
+                snapshotStatus = activeSnapshot?.status,
+                isTeamRunning = isTeamRunning,
+                awaitingStartConfirmation = awaitingStartConfirmation,
+                agents = agents,
+                verificationStates = modelVerificationStates,
+            )
+            val statusColor = when (overviewSeverity) {
+                AgentModelVisualSeverity.CONNECTED_GREEN -> OrqenSemanticColors.ConnectedGreen
+                AgentModelVisualSeverity.TESTING_AMBER -> OrqenSemanticColors.TestingAmber
+                AgentModelVisualSeverity.WARNING_AMBER -> OrqenSemanticColors.Warning
+                AgentModelVisualSeverity.ERROR_RED -> OrqenSemanticColors.AlertRed
+                AgentModelVisualSeverity.NEUTRAL -> OrqenSemanticColors.Neutral
             }
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -476,6 +502,69 @@ private fun ManagerStatusTab(
             }
         }
 
+        // Section 1.5: คิวงานและคำสั่งล่าสุด (Live Ordered Task Queue)
+        if (queueSnapshot != null && (queueSnapshot.activeItem != null || queueSnapshot.pendingQueue.isNotEmpty() || queueSnapshot.completedHistory.isNotEmpty())) {
+            item {
+                ColoredPlanSectionHeader(
+                    title = "คิวงานและคำสั่งทีม",
+                    subtitle = "กำลังทำ ${if (queueSnapshot.activeItem != null) 1 else 0} · รอคิว ${queueSnapshot.pendingQueue.size}",
+                    accentColor = Color(0xFF3B82F6),
+                    icon = Icons.Default.FormatListNumbered,
+                )
+            }
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        queueSnapshot.activeItem?.let { runningItem ->
+                            QueueItemRow(
+                                item = runningItem,
+                                indexLabel = "กำลังทำ",
+                                accent = OrqenSemanticColors.Running,
+                            )
+                        }
+                        if (queueSnapshot.pendingQueue.isNotEmpty()) {
+                            if (queueSnapshot.activeItem != null) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            }
+                            Text(
+                                text = "คำสั่งใหม่ที่ต่อคิวรอ (${queueSnapshot.pendingQueue.size} รายการ)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF8B5CF6),
+                            )
+                            queueSnapshot.pendingQueue.forEachIndexed { idx, qItem ->
+                                QueueItemRow(
+                                    item = qItem,
+                                    indexLabel = "คิว #${idx + 1}",
+                                    accent = Color(0xFF8B5CF6),
+                                )
+                            }
+                        }
+                        if (queueSnapshot.activeItem == null && queueSnapshot.pendingQueue.isEmpty() && queueSnapshot.completedHistory.isNotEmpty()) {
+                            Text(
+                                text = "ไม่มีงานค้าง — งานล่าสุดที่ปิดเรียบร้อย:",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OrqenSemanticColors.Success,
+                            )
+                            queueSnapshot.completedHistory.take(3).forEach { doneItem ->
+                                QueueItemRow(
+                                    item = doneItem,
+                                    indexLabel = "เสร็จแล้ว",
+                                    accent = OrqenSemanticColors.Success,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Section 2: สถานะสมาชิกทีม AI (Clear Human-Friendly Member Cards)
         item {
             OrqenSectionHeader(
@@ -486,40 +575,70 @@ private fun ManagerStatusTab(
         items(agents, key = { it.config.slot.id }) { agent ->
             val accent = agentAccentColor(agent.config.slot)
             val healthRec = activeSnapshot?.agentHealth?.get(agent.config.slot.id)
+            val verificationState = modelVerificationStates[agent.config.slot.id] ?: ModelVerificationState()
             val providerCfg = providerConfigs.firstOrNull { it.id == agent.config.providerId }
             val isAgy = agent.config.providerId == "preset-antigravity" || providerCfg?.type == ProviderType.ANTIGRAVITY
             val slotAuth = teamAgentAntigravityAuth[agent.config.slot] ?: AntigravityAuthState()
             val effectiveAuth = if (slotAuth.status != AntigravityAuthStatus.SIGNED_OUT) slotAuth else defaultAntigravityAuth
             val isConnected = if (isAgy) effectiveAuth.status == AntigravityAuthStatus.SIGNED_IN else hasProviderApiKey(agent.config.providerId)
 
-            val (statusLabel, statusColor, statusIcon) = resolveAgentRealtimeStatus(agent, healthRec?.healthState, isConnected)
+            val resolvedStatus = remember(agent, healthRec, verificationState, isConnected) {
+                ModelHealthUiResolver.resolveAgentStatus(
+                    agent = agent,
+                    healthRecord = healthRec,
+                    verificationState = verificationState,
+                    isProviderConnected = isConnected,
+                )
+            }
+            val (statusLabel, statusColor, statusIcon) = when (resolvedStatus.severity) {
+                AgentModelVisualSeverity.CONNECTED_GREEN -> Triple(
+                    resolvedStatus.statusBadgeLabel,
+                    OrqenSemanticColors.ConnectedGreen,
+                    if (agent.isWorking) Icons.Default.PlayArrow else Icons.Default.CheckCircle,
+                )
+                AgentModelVisualSeverity.TESTING_AMBER -> Triple(
+                    resolvedStatus.statusBadgeLabel,
+                    OrqenSemanticColors.TestingAmber,
+                    Icons.Default.Autorenew,
+                )
+                AgentModelVisualSeverity.WARNING_AMBER -> Triple(
+                    resolvedStatus.statusBadgeLabel,
+                    OrqenSemanticColors.TestingAmber,
+                    Icons.Default.PauseCircle,
+                )
+                AgentModelVisualSeverity.ERROR_RED -> Triple(
+                    resolvedStatus.statusBadgeLabel,
+                    OrqenSemanticColors.AlertRed,
+                    if (resolvedStatus.effectiveConnectionLevel == 0) Icons.Default.LinkOff else Icons.Default.ErrorOutline,
+                )
+                AgentModelVisualSeverity.NEUTRAL -> resolveAgentRealtimeStatus(agent, healthRec?.healthState, isConnected)
+            }
             val providerLabel = providerCfg?.name ?: agent.config.providerId.ifBlank { "Antigravity" }
-            val modelLabel = healthRec?.modelId?.takeIf { it.isNotBlank() } ?: agent.config.modelId.ifBlank { "Default" }
+            val modelLabel = healthRec?.modelId?.takeIf { it.isNotBlank() && verificationState.phase != ModelVerificationPhase.READY }
+                ?: agent.config.modelId.ifBlank { "Default" }
 
             val currentWork = agent.activityState.currentTask
                 .takeIf { it.isNotBlank() && !it.equals("Idle", ignoreCase = true) }
                 ?: if (agent.isWorking) stringResource(agent.activityState.activity.labelRes) else "พักรอรับคำสั่ง"
 
-            val hasIssue = agent.activityState.activity == ActivityType.ERROR ||
-                healthRec?.healthState in setOf(AgentHealthState.PROVIDER_ERROR, AgentHealthState.TIMEOUT, AgentHealthState.UNAVAILABLE) ||
-                !isConnected
-            val recentHealthErr = healthRec?.recentProviderErrors?.lastOrNull()?.takeIf { it.isNotBlank() }
-            val issueOrLastNote = when {
-                !isConnected -> "ยังไม่เชื่อมต่อบัญชีหรือ API Key (แตะเพื่อตั้งค่า)"
-                recentHealthErr != null -> "ปัญหาล่าสุด: $recentHealthErr"
-                agent.activityState.activity == ActivityType.ERROR -> "เกิดข้อผิดพลาดในการทำงานล่าสุด"
-                agent.activityState.lastAction.isNotBlank() && !agent.activityState.lastAction.equals("Idle", ignoreCase = true) ->
-                    "งานล่าสุด: ${agent.activityState.lastAction}"
-                else -> "สถานะปกติ · พร้อมรับงาน"
-            }
+            val hasIssue = resolvedStatus.showProblemBanner
+            val isRecoveredGreen = resolvedStatus.showRecoveredGreenBanner
+            val issueOrLastNote = resolvedStatus.detailMessage
             val lastSeenLabel = formatHumanRelativeTime(healthRec?.lastActivityAtMs)
+            val footerConnected = resolvedStatus.effectiveConnectionLevel == 2
 
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(
                     1.dp,
-                    if (hasIssue) OrqenSemanticColors.Error.copy(alpha = 0.55f) else accent.copy(alpha = 0.4f),
+                    when {
+                        hasIssue -> OrqenSemanticColors.AlertRed.copy(alpha = 0.6f)
+                        isRecoveredGreen || resolvedStatus.severity == AgentModelVisualSeverity.CONNECTED_GREEN ->
+                            OrqenSemanticColors.ConnectedGreen.copy(alpha = 0.65f)
+                        resolvedStatus.isTestingNow -> OrqenSemanticColors.TestingAmber.copy(alpha = 0.6f)
+                        else -> accent.copy(alpha = 0.4f)
+                    },
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -572,10 +691,21 @@ private fun ManagerStatusTab(
                         }
                     }
 
+                    if (verificationState.phase != ModelVerificationPhase.IDLE) {
+                        ModelVerificationStatusChip(
+                            state = verificationState,
+                            onRetestModel = onRetestAgentModel?.let { cb -> { cb(agent.config.slot) } },
+                        )
+                    }
+
                     // Human-readable 2-row detail block: What they are doing & Any issue/last note
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                        color = if (isRecoveredGreen) {
+                            OrqenSemanticColors.ConnectedGreen.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -592,15 +722,27 @@ private fun ManagerStatusTab(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    text = if (hasIssue) "ปัญหา:" else "บันทึก:",
+                                    text = when {
+                                        hasIssue -> "ปัญหา:"
+                                        isRecoveredGreen -> "สถานะ:"
+                                        else -> "บันทึก:"
+                                    },
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (hasIssue) OrqenSemanticColors.Error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = when {
+                                        hasIssue -> OrqenSemanticColors.AlertRed
+                                        isRecoveredGreen -> OrqenSemanticColors.ConnectedGreen
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 )
                                 Text(
                                     text = issueOrLastNote,
                                     fontSize = 11.sp,
-                                    color = if (hasIssue) OrqenSemanticColors.Error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = when {
+                                        hasIssue -> OrqenSemanticColors.AlertRed
+                                        isRecoveredGreen -> OrqenSemanticColors.ConnectedGreen
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
@@ -609,31 +751,49 @@ private fun ManagerStatusTab(
                         }
                     }
 
-                    // Footer row: Connection status + Last seen relative time
+                    // Footer row: Connection status + Retest action (when needed) + Last seen relative time
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            val footerDotColor = when {
+                                footerConnected -> OrqenSemanticColors.ConnectedGreen
+                                resolvedStatus.isTestingNow || resolvedStatus.effectiveConnectionLevel == 1 -> OrqenSemanticColors.TestingAmber
+                                else -> OrqenSemanticColors.AlertRed
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(OrqenShapes.StatusIndicator)
-                                    .background(if (isConnected) OrqenSemanticColors.Success else OrqenSemanticColors.Error),
+                                    .background(footerDotColor),
                             )
                             Text(
-                                text = if (isConnected) "เชื่อมต่อแล้ว" else "ยังไม่เชื่อมต่อ",
+                                text = when {
+                                    isRecoveredGreen -> stringResource(R.string.model_connected_green_badge)
+                                    footerConnected -> "เชื่อมต่อแล้ว"
+                                    resolvedStatus.isTestingNow -> stringResource(R.string.model_testing_short)
+                                    else -> "ยังไม่เชื่อมต่อ"
+                                },
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (isConnected) OrqenSemanticColors.Success else OrqenSemanticColors.Error,
+                                color = footerDotColor,
                             )
                         }
-                        Text(
-                            text = "อัปเดตล่าสุด: $lastSeenLabel",
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (resolvedStatus.canRetestModel && onRetestAgentModel != null) {
+                            ModelRetestActionButton(
+                                isTesting = resolvedStatus.isTestingNow,
+                                onClick = { onRetestAgentModel(agent.config.slot) },
+                                compact = true,
+                            )
+                        } else {
+                            Text(
+                                text = "อัปเดตล่าสุด: $lastSeenLabel",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
@@ -710,6 +870,7 @@ private fun ManagerPlansTab(
     agents: List<AgentState>,
     multiPartPlan: MultiPartExecutionPlan?,
     tasks: List<TeamTask>,
+    queueSnapshot: ManagerTaskQueueSnapshot?,
     selectedFilter: PlanGroupFilter,
     onSelectFilter: (PlanGroupFilter) -> Unit,
     onInspectPart: (MultiPartSpec) -> Unit,
@@ -722,6 +883,68 @@ private fun ManagerPlansTab(
         contentPadding = PaddingValues(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Newly queued incoming commands waiting behind the active plan
+        if (queueSnapshot != null && queueSnapshot.pendingQueue.isNotEmpty()) {
+            item {
+                ColoredPlanSectionHeader(
+                    title = "คำสั่งใหม่ที่รออยู่ในคิว",
+                    subtitle = "${queueSnapshot.pendingQueue.size} งานใหม่",
+                    accentColor = Color(0xFF8B5CF6),
+                    icon = Icons.Default.Queue,
+                )
+            }
+            items(queueSnapshot.pendingQueue, key = { "plan-q:${it.taskId}" }) { qItem ->
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF8B5CF6).copy(alpha = 0.08f)),
+                    border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OrqenStatusBadge("QUEUED", Color(0xFF8B5CF6))
+                            Text(
+                                text = qItem.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (qItem.summary.isNotBlank() && qItem.summary != qItem.title) {
+                            Text(
+                                text = qItem.summary,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Color-coded Detailed Plan Breakdown by topic category (Core Logic / UI / Integration / QA)
+        val detailedSections = queueSnapshot?.detailedPlanSections.orEmpty()
+        if (detailedSections.isNotEmpty()) {
+            item {
+                ColoredPlanSectionHeader(
+                    title = "รายละเอียดแผนงานแยกตามหมวดหมู่",
+                    subtitle = "${detailedSections.size} หมวด",
+                    accentColor = Color(0xFF06B6D4),
+                    icon = Icons.Default.AccountTree,
+                )
+            }
+            items(detailedSections, key = { "sec:${it.category.name}" }) { section ->
+                DetailedPlanSectionCard(section = section)
+            }
+        }
+
         if (multiPartPlan == null) {
             item {
                 OrqenEmptyStateCard(
@@ -801,7 +1024,14 @@ private fun ManagerPlansTab(
 
             // Section B: แผนงานปัจจุบัน (Current Plan)
             if (currentPart != null) {
-                item { OrqenSectionHeader(title = stringResource(R.string.manager_section_current_plan)) }
+                item {
+                    ColoredPlanSectionHeader(
+                        title = stringResource(R.string.manager_section_current_plan),
+                        subtitle = "Part ${currentPart.partNumber}",
+                        accentColor = Color(0xFF3B82F6),
+                        icon = Icons.Default.PlayArrow,
+                    )
+                }
                 item {
                     PlanPartCard(
                         part = currentPart,
@@ -816,7 +1046,14 @@ private fun ManagerPlansTab(
 
             // Section C: แผนงานถัดไป (Next Plan)
             if (nextPart != null) {
-                item { OrqenSectionHeader(title = stringResource(R.string.manager_section_next_plan)) }
+                item {
+                    ColoredPlanSectionHeader(
+                        title = stringResource(R.string.manager_section_next_plan),
+                        subtitle = "Part ${nextPart.partNumber}",
+                        accentColor = Color(0xFFF59E0B),
+                        icon = Icons.Default.FastForward,
+                    )
+                }
                 item {
                     PlanPartCard(
                         part = nextPart,
@@ -832,9 +1069,11 @@ private fun ManagerPlansTab(
             // Section D: แผนงานที่รอดำเนินการ (Queued / Waiting)
             if (queuedParts.isNotEmpty()) {
                 item {
-                    OrqenSectionHeader(
+                    ColoredPlanSectionHeader(
                         title = stringResource(R.string.manager_section_queued_plans),
                         subtitle = "${queuedParts.size} รายการในคิว",
+                        accentColor = Color(0xFF8B5CF6),
+                        icon = Icons.Default.Schedule,
                     )
                 }
                 items(queuedParts, key = { "q:${it.partId}" }) { part ->
@@ -851,9 +1090,11 @@ private fun ManagerPlansTab(
 
             // Section E: All Plans (Grouped & Filterable)
             item {
-                OrqenSectionHeader(
+                ColoredPlanSectionHeader(
                     title = stringResource(R.string.manager_section_all_plans),
                     subtitle = "${sortedParts.size} Parts",
+                    accentColor = Color(0xFF10B981),
+                    icon = Icons.Default.ViewList,
                 )
             }
             item {
@@ -1173,4 +1414,188 @@ private fun formatDecisionHuman(dec: SupervisorDecisionRecord): Pair<String, Str
 
 private fun resolveAgentDisplayName(agentId: String, agents: List<AgentState>): String {
     return agents.firstOrNull { it.config.slot.id == agentId }?.config?.name ?: agentId
+}
+
+@Composable
+private fun ColoredPlanSectionHeader(
+    title: String,
+    subtitle: String? = null,
+    accentColor: Color,
+    icon: ImageVector,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(20.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(accentColor),
+        )
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(OrqenShapes.IconSmall)
+                .background(accentColor.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = title,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.5.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!subtitle.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = accentColor.copy(alpha = 0.13f),
+            ) {
+                Text(
+                    text = subtitle,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accentColor,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueItemRow(
+    item: QueuedTaskItem,
+    indexLabel: String,
+    accent: Color,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            shape = OrqenShapes.IconSmall,
+            color = accent.copy(alpha = 0.14f),
+            border = BorderStroke(0.75.dp, accent.copy(alpha = 0.45f)),
+        ) {
+            Text(
+                text = indexLabel,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = item.title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.summary.isNotBlank() && item.summary != item.title) {
+                Text(
+                    text = item.summary,
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailedPlanSectionCard(
+    section: DetailedPlanSection,
+) {
+    val accent = Color(section.category.accentColorArgb)
+    val doneCount = section.items.count { it.status == StepStatus.COMPLETED }
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(OrqenShapes.StatusIndicator)
+                        .background(accent),
+                )
+                Text(
+                    text = section.heading,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = accent,
+                    modifier = Modifier.weight(1f),
+                )
+                OrqenStatusBadge("$doneCount/${section.items.size}", accent)
+            }
+            section.items.forEachIndexed { idx, stepItem ->
+                val stepColor = when (stepItem.status) {
+                    StepStatus.COMPLETED -> OrqenSemanticColors.Success
+                    StepStatus.RUNNING -> OrqenSemanticColors.Running
+                    StepStatus.FAILED, StepStatus.BLOCKED -> OrqenSemanticColors.Error
+                    else -> accent
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = OrqenShapes.IconTiny,
+                        color = stepColor.copy(alpha = 0.14f),
+                    ) {
+                        Text(
+                            text = "#${stepItem.sequenceNumber}",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = stepColor,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stepItem.title,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "${stepItem.assignedAgentName} · ${stepItem.status.name}",
+                            fontSize = 10.5.sp,
+                            color = stepColor,
+                        )
+                    }
+                }
+                if (idx < section.items.lastIndex) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+            }
+        }
+    }
 }

@@ -25,6 +25,10 @@ object OrqenSemanticColors {
     val Success = Color(0xFF6B8F78)
     val Warning = Color(0xFFA88F5E)
     val Error = Color(0xFFB56666)
+    val ConnectedGreen = Color(0xFF16A34A)
+    val ConnectedGreenBright = Color(0xFF22C55E)
+    val TestingAmber = Color(0xFFD97706)
+    val AlertRed = Color(0xFFDC2626)
     val Info = Color(0xFF7A7A7A)
     val Running = Color(0xFF8C8C8C)
     val Pending = Color(0xFF787878)
@@ -68,14 +72,14 @@ fun OrqenStatusBadge(
     Surface(
         modifier = modifier,
         shape = OrqenShapes.Badge,
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = color.copy(alpha = 0.14f),
+        border = BorderStroke(0.75.dp, color.copy(alpha = 0.45f)),
     ) {
         Text(
             text = label,
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = color,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),

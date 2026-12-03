@@ -105,10 +105,47 @@ import kotlinx.coroutines.withContext
 enum class TeamWorkspaceTab(val icon: ImageVector) {
     CHAT(Icons.AutoMirrored.Filled.Chat),
     FILES(Icons.Default.Folder),
-    TERMINAL(Icons.Default.Terminal),
     SUPERVISOR(Icons.Default.Hub),
+    TERMINAL(Icons.Default.Terminal),
     PREVIEW(Icons.Default.Preview),
     SETTINGS(Icons.Default.Settings),
+}
+
+/**
+ * Snapshot of the user's current view inside a Team Project Workspace so Back navigation always
+ * returns to the exact previous screen/tab (e.g. Live Logs -> previous tab, Manager -> Chat)
+ * instead of jumping straight back to the first/home screen.
+ */
+data class WorkspaceNavState(
+    val tab: TeamWorkspaceTab = TeamWorkspaceTab.CHAT,
+    val liveLogsOpen: Boolean = false,
+    val mcpSettingsOpen: Boolean = false,
+)
+
+class WorkspaceNavigationBackStack(
+    initial: WorkspaceNavState = WorkspaceNavState(),
+) {
+    private val history = ArrayDeque<WorkspaceNavState>()
+    var current: WorkspaceNavState = initial
+        private set
+
+    fun navigateTo(next: WorkspaceNavState): WorkspaceNavState {
+        if (next == current) return current
+        history.addLast(current)
+        if (history.size > 32) {
+            history.removeFirst()
+        }
+        current = next
+        return current
+    }
+
+    fun popBack(): WorkspaceNavState? {
+        val previous = history.removeLastOrNull() ?: return null
+        current = previous
+        return previous
+    }
+
+    fun depth(): Int = history.size
 }
 
 /**
@@ -157,6 +194,7 @@ fun TeamWorkspaceScreen(
     activeSupervisedTaskId: String? = null,
     supervisorSnapshots: Map<String, com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot> = emptyMap(),
     modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    onRetestAgentModel: ((AgentSlot) -> Unit)? = null,
     pendingDirectivesCount: Int,
     officialQuota: OfficialQuota?,
     estimatedUsage: EstimatedUsage?,
@@ -188,6 +226,7 @@ fun TeamWorkspaceScreen(
     apkDeliveryState: ApkDeliveryUiState? = null,
     onRetryApkDelivery: (() -> Unit)? = null,
     onDismissApkDelivery: (() -> Unit)? = null,
+    managerQueueSnapshot: com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot? = null,
     onToggleAutoPushGit: (Boolean) -> Unit = {},
     onRunTeamTerminalCommand: (String) -> Unit,
     onClearTeamTerminal: () -> Unit,
@@ -234,9 +273,45 @@ fun TeamWorkspaceScreen(
     onCancelThinkingAgent: (AgentSlot) -> Unit = {},
     onOpenLiveVoice: () -> Unit = {},
 ) {
+    val navBackStack = remember(project.id) { WorkspaceNavigationBackStack() }
     var activeTab by rememberSaveable(project.id) { mutableStateOf(TeamWorkspaceTab.CHAT) }
     var showTeamMcpSettings by remember { mutableStateOf(false) }
     var showLiveLogsOverlay by rememberSaveable(project.id) { mutableStateOf(false) }
+
+    fun applyNavState(next: WorkspaceNavState) {
+        activeTab = next.tab
+        showLiveLogsOverlay = next.liveLogsOpen
+        showTeamMcpSettings = next.mcpSettingsOpen
+    }
+
+    fun navigateWorkspaceTo(
+        tab: TeamWorkspaceTab = activeTab,
+        liveLogsOpen: Boolean = false,
+        mcpSettingsOpen: Boolean = false,
+    ) {
+        val next = navBackStack.navigateTo(
+            WorkspaceNavState(
+                tab = tab,
+                liveLogsOpen = liveLogsOpen,
+                mcpSettingsOpen = mcpSettingsOpen,
+            ),
+        )
+        applyNavState(next)
+    }
+
+    fun navigateWorkspaceBack() {
+        val popped = navBackStack.popBack()
+        if (popped != null) {
+            applyNavState(popped)
+        } else if (showLiveLogsOverlay) {
+            showLiveLogsOverlay = false
+        } else if (showTeamMcpSettings) {
+            showTeamMcpSettings = false
+        } else {
+            onBackToFolders()
+        }
+    }
+
     val chatListState = rememberSaveable(project.id, saver = LazyListState.Saver) { LazyListState() }
     var chatInitialScrollDone by rememberSaveable(project.id) { mutableStateOf(false) }
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
@@ -251,13 +326,7 @@ fun TeamWorkspaceScreen(
     val workspaceDir = canonicalWorkspace.hostDir
 
     BackHandler {
-        if (showLiveLogsOverlay) {
-            showLiveLogsOverlay = false
-        } else if (activeTab != TeamWorkspaceTab.CHAT) {
-            activeTab = TeamWorkspaceTab.CHAT
-        } else {
-            onBackToFolders()
-        }
+        navigateWorkspaceBack()
     }
 
     val teamKeyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -295,7 +364,7 @@ fun TeamWorkspaceScreen(
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .size(34.dp)
-                            .clickable { onBackToFolders() },
+                            .clickable { navigateWorkspaceBack() },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -307,7 +376,9 @@ fun TeamWorkspaceScreen(
                         }
                     }
                     Text(
-                        text = when (activeTab) {
+                        text = if (showLiveLogsOverlay) {
+                            "Live Logs"
+                        } else when (activeTab) {
                             TeamWorkspaceTab.CHAT -> stringResource(R.string.tab_chat)
                             TeamWorkspaceTab.FILES -> stringResource(R.string.tab_files)
                             TeamWorkspaceTab.TERMINAL -> stringResource(R.string.tab_terminal)
@@ -329,7 +400,13 @@ fun TeamWorkspaceScreen(
                             0.8.dp,
                             if (showLiveLogsOverlay || liveWorkingCount > 0) Color(0xFF22C55E).copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
                         ),
-                        modifier = Modifier.clickable { showLiveLogsOverlay = !showLiveLogsOverlay },
+                        modifier = Modifier.clickable {
+                            if (showLiveLogsOverlay) {
+                                navigateWorkspaceBack()
+                            } else {
+                                navigateWorkspaceTo(tab = activeTab, liveLogsOpen = true, mcpSettingsOpen = false)
+                            }
+                        },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
@@ -395,8 +472,12 @@ fun TeamWorkspaceScreen(
                             TeamWorkspaceTab.SETTINGS -> stringResource(R.string.tab_settings)
                         }
                         NavigationBarItem(
-                            selected = activeTab == tab,
-                            onClick = { if (activeTab != tab) activeTab = tab },
+                            selected = !showLiveLogsOverlay && activeTab == tab,
+                            onClick = {
+                                if (showLiveLogsOverlay || activeTab != tab || showTeamMcpSettings) {
+                                    navigateWorkspaceTo(tab = tab, liveLogsOpen = false, mcpSettingsOpen = false)
+                                }
+                            },
                             icon = { Icon(tab.icon, contentDescription = labelText) },
                             label = { Text(labelText, fontSize = 10.sp, maxLines = 1) },
                             colors = NavigationBarItemDefaults.colors(
@@ -432,20 +513,25 @@ fun TeamWorkspaceScreen(
                     isTeamRunning = isTeamRunning && runningTeamProjectId == project.id,
                     supervisorSnapshot = activeSnap,
                     modelVerificationStates = modelVerificationStates,
-                    onClose = { showLiveLogsOverlay = false },
+                    onRetestAgentModel = onRetestAgentModel,
+                    onClose = { navigateWorkspaceBack() },
                 )
             } else when (activeTab) {
                 TeamWorkspaceTab.CHAT -> {
-                    val hasDisconnectedAgent = remember(agents, teamAgentAntigravityAuth, defaultAntigravityAuth, providerConfigs) {
+                    val hasDisconnectedAgent = remember(agents, teamAgentAntigravityAuth, defaultAntigravityAuth, providerConfigs, modelVerificationStates) {
                         agents.filter { it.config.isEnabled }.any { agent ->
-                            val cfg = providerConfigs.firstOrNull { it.id == agent.config.providerId }
-                            val isAgy = agent.config.providerId == "preset-antigravity" || cfg?.type?.name == "ANTIGRAVITY"
-                            if (isAgy) {
-                                val own = teamAgentAntigravityAuth[agent.config.slot]
-                                val eff = if (own != null && own.status != com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT) own else defaultAntigravityAuth
-                                eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT || eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.ERROR
+                            if (modelVerificationStates[agent.config.slot.id]?.phase == ModelVerificationPhase.READY) {
+                                false
                             } else {
-                                !hasProviderApiKey(agent.config.providerId)
+                                val cfg = providerConfigs.firstOrNull { it.id == agent.config.providerId }
+                                val isAgy = agent.config.providerId == "preset-antigravity" || cfg?.type?.name == "ANTIGRAVITY"
+                                if (isAgy) {
+                                    val own = teamAgentAntigravityAuth[agent.config.slot]
+                                    val eff = if (own != null && own.status != com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT) own else defaultAntigravityAuth
+                                    eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT || eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.ERROR
+                                } else {
+                                    !hasProviderApiKey(agent.config.providerId)
+                                }
                             }
                         }
                     }
@@ -463,6 +549,8 @@ fun TeamWorkspaceScreen(
                         teamBannerHealth = effectiveHealth,
                         teamBannerMessage = teamBannerMessage,
                         teamBannerDetail = teamBannerDetail,
+                        modelVerificationStates = modelVerificationStates,
+                        onRetestAgentModel = onRetestAgentModel,
                         ownerName = ownerName,
                         typingAgentName = typingAgentName,
                         typingAgentSlot = typingAgentSlot,
@@ -489,10 +577,10 @@ fun TeamWorkspaceScreen(
                         apkDeliveryState = apkDeliveryState,
                         onRetryApkDelivery = onRetryApkDelivery,
                         onDismissApkDelivery = onDismissApkDelivery,
-                        onOpenPreview = { activeTab = TeamWorkspaceTab.PREVIEW },
+                        onOpenPreview = { navigateWorkspaceTo(tab = TeamWorkspaceTab.PREVIEW) },
                         onOpenFile = { path ->
                             pendingFileToOpen = path
-                            activeTab = TeamWorkspaceTab.FILES
+                            navigateWorkspaceTo(tab = TeamWorkspaceTab.FILES)
                         },
                         draftConversationKey = "team:${project.id}",
                         initialDraftText = initialChatDraft,
@@ -555,6 +643,9 @@ fun TeamWorkspaceScreen(
                     hasProviderApiKey = hasProviderApiKey,
                     activeSupervisedTaskId = activeSupervisedTaskId,
                     supervisorSnapshots = supervisorSnapshots,
+                    queueSnapshot = managerQueueSnapshot,
+                    modelVerificationStates = modelVerificationStates,
+                    onRetestAgentModel = onRetestAgentModel,
                     isTeamRunning = isTeamRunning || awaitingStartConfirmation,
                     awaitingStartConfirmation = awaitingStartConfirmation,
                     ownerName = ownerName,
@@ -567,10 +658,10 @@ fun TeamWorkspaceScreen(
                     onOpenAgentDetail = onOpenAgentDetail,
                     onOpenPlanFile = { rel ->
                         pendingFileToOpen = rel
-                        activeTab = TeamWorkspaceTab.FILES
+                        navigateWorkspaceTo(tab = TeamWorkspaceTab.FILES)
                     },
-                    onOpenChat = { activeTab = TeamWorkspaceTab.CHAT },
-                    onBack = onBackToFolders,
+                    onOpenChat = { navigateWorkspaceTo(tab = TeamWorkspaceTab.CHAT) },
+                    onBack = { navigateWorkspaceBack() },
                 )
 
                 TeamWorkspaceTab.PREVIEW -> TeamDualPreviewTab(
@@ -578,9 +669,9 @@ fun TeamWorkspaceScreen(
                     workspaceDir = workspaceDir,
                     onRunInTerminal = { cmd ->
                         onRunTeamTerminalCommand(cmd)
-                        activeTab = TeamWorkspaceTab.TERMINAL
+                        navigateWorkspaceTo(tab = TeamWorkspaceTab.TERMINAL)
                     },
-                    onBack = onBackToFolders,
+                    onBack = { navigateWorkspaceBack() },
                 )
 
                 TeamWorkspaceTab.SETTINGS -> if (showTeamMcpSettings && mcpManager != null) {
@@ -593,7 +684,7 @@ fun TeamWorkspaceScreen(
                             showTeamMcpSettings = false
                             onOpenGlobalMcpSettings()
                         },
-                        onBack = { showTeamMcpSettings = false },
+                        onBack = { navigateWorkspaceBack() },
                     )
                 } else TeamDashboardScreen(
                     teamName = project.name,
@@ -634,6 +725,7 @@ fun TeamWorkspaceScreen(
                     activeSupervisedTaskId = activeSupervisedTaskId,
                     supervisorSnapshots = supervisorSnapshots,
                     modelVerificationStates = modelVerificationStates,
+                    onRetestAgentModel = onRetestAgentModel,
                     onBackToProjects = onBackToFolders,
                     onJumpToRunningProject = onJumpToRunningProject,
                     onSelectProject = onSelectProject,

@@ -147,8 +147,14 @@
     <string name="agent_detail_save_verify_resume_btn">บันทึก ตรวจสอบ และทำงานต่อทันที</string>
     <string name="agent_detail_instant_resume_hint">เมื่อกดบันทึก ระบบจะตรวจสอบโมเดลนี้ทันที และเริ่มทำงานต่อทันทีหากพร้อมใช้งาน</string>
     <string name="model_verify_checking_label">กำลังตรวจสอบโมเดลใหม่...</string>
-    <string name="model_verify_ready_label">โมเดลพร้อมใช้งาน — ทำงานต่อทันที</string>
+    <string name="model_verify_ready_label">ต่อโมเดลสำเร็จ — พร้อมทำงานต่อทันที</string>
     <string name="model_verify_unusable_label">โมเดลยังไม่พร้อมใช้งาน</string>
+    <string name="model_test_btn">ทดสอบโมเดล</string>
+    <string name="model_retest_btn">ทดสอบอีกครั้ง</string>
+    <string name="model_testing_short">กำลังทดสอบ...</string>
+    <string name="model_test_and_resume_btn">ทดสอบโมเดลและเชื่อมต่อใหม่ทันที</string>
+    <string name="model_connected_green_badge">ต่อโมเดลสำเร็จ</string>
+    <string name="model_connected_resumed_detail">ต่อโมเดลสำเร็จ · พร้อมทำงานต่อทันที</string>
 
     <!-- Quota Management Screen (ภาษาไทย) -->
     <string name="quota_mgmt_title">ระบบติดตามโควตาและค่าใช้จ่าย</string>

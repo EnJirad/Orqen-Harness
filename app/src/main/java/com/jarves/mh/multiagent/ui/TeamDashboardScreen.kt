@@ -35,6 +35,7 @@ import com.jarves.mh.R
 import com.jarves.mh.model.Project
 import com.jarves.mh.multiagent.locks.FileLock
 import com.jarves.mh.multiagent.model.*
+import com.jarves.mh.multiagent.supervisor.AgentHealthRecord
 import com.jarves.mh.multiagent.supervisor.ContinuousExecutionConfig
 import com.jarves.mh.multiagent.tasks.ProjectPart
 import com.jarves.mh.multiagent.tasks.TeamTask
@@ -90,6 +91,7 @@ fun TeamDashboardScreen(
     activeSupervisedTaskId: String? = null,
     supervisorSnapshots: Map<String, com.jarves.mh.multiagent.supervisor.SupervisorUiSnapshot> = emptyMap(),
     modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    onRetestAgentModel: ((AgentSlot) -> Unit)? = null,
     onBackToProjects: () -> Unit = {},
     onJumpToRunningProject: () -> Unit = {},
     onSelectProject: (Project) -> Unit = {},
@@ -697,6 +699,8 @@ fun TeamDashboardScreen(
             }
 
             // 4. Agent Cards List (2 to 4 Agents)
+            val activeSupervisorSnap = activeSupervisedTaskId?.let { supervisorSnapshots[it] }
+                ?: supervisorSnapshots.values.lastOrNull()
             items(agents, key = { it.config.slot.id }) { agent ->
                 val providerCfg = providerConfigs.firstOrNull { it.id == agent.config.providerId }
                 val isAgy = agent.config.providerId == "preset-antigravity" || providerCfg?.type == ProviderType.ANTIGRAVITY
@@ -718,17 +722,20 @@ fun TeamDashboardScreen(
                     else -> null
                 }
                 val connLoading = isAgy && (effectiveAuth.status == AntigravityAuthStatus.STARTING || effectiveAuth.status == AntigravityAuthStatus.COMPLETING)
+                val agentHealthRecord = activeSupervisorSnap?.agentHealth?.get(agent.config.slot.id)
                 AgentCard(
                     agent = agent,
                     connectionLevel = connStatus,
                     connectionDetail = connDetail,
                     connectionLoading = connLoading,
                     modelVerificationState = modelVerificationStates[agent.config.slot.id] ?: ModelVerificationState(),
+                    healthRecord = agentHealthRecord,
                     canRemove = agents.size > 1,
                     onCardClick = { onOpenAgentDetail(agent.config.slot) },
                     onChatClick = { onOpenAgentChat(agent.config.slot) },
                     onToggleEnabled = { onToggleAgentEnabled(agent.config.slot) },
                     onRemoveClick = { onRemoveAgent(agent.config.slot) },
+                    onRetestModel = onRetestAgentModel?.let { cb -> { cb(agent.config.slot) } },
                 )
             }
 
@@ -867,15 +874,38 @@ fun AgentCard(
     connectionDetail: String? = null,
     connectionLoading: Boolean = false,
     modelVerificationState: ModelVerificationState = ModelVerificationState(),
+    healthRecord: AgentHealthRecord? = null,
     canRemove: Boolean = false,
     onCardClick: () -> Unit,
     onChatClick: () -> Unit,
     onToggleEnabled: () -> Unit,
     onRemoveClick: () -> Unit = {},
+    onRetestModel: (() -> Unit)? = null,
 ) {
+    val resolvedStatus = remember(agent, healthRecord, modelVerificationState, connectionLevel) {
+        ModelHealthUiResolver.resolveAgentStatus(
+            agent = agent,
+            healthRecord = healthRecord,
+            verificationState = modelVerificationState,
+            isProviderConnected = connectionLevel > 0,
+        )
+    }
     val activity = agent.activityState.activity
-    val activityColor = ActivityVisuals.colorFor(activity)
-    val activityIcon = ActivityVisuals.iconFor(activity)
+    val activityColor = if (resolvedStatus.showRecoveredGreenBanner) {
+        OrqenSemanticColors.ConnectedGreen
+    } else {
+        ActivityVisuals.colorFor(activity)
+    }
+    val activityIcon = if (resolvedStatus.showRecoveredGreenBanner) {
+        Icons.Default.CheckCircle
+    } else {
+        ActivityVisuals.iconFor(activity)
+    }
+    val effectiveConnLevel = if (resolvedStatus.showRecoveredGreenBanner || resolvedStatus.severity == AgentModelVisualSeverity.CONNECTED_GREEN) {
+        2
+    } else {
+        minOf(connectionLevel, resolvedStatus.effectiveConnectionLevel)
+    }
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -937,16 +967,16 @@ fun AgentCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.height(4.dp))
-                        val (connColor, connText) = when (connectionLevel) {
-                            2 -> OrqenSemanticColors.Success to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
-                            1 -> OrqenSemanticColors.Warning to if (connectionLoading) stringResource(R.string.conn_status_connecting) else stringResource(R.string.conn_status_waiting_network)
-                            else -> OrqenSemanticColors.Error to stringResource(R.string.conn_status_disconnected)
+                        val (connColor, connText) = when (effectiveConnLevel) {
+                            2 -> OrqenSemanticColors.ConnectedGreen to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
+                            1 -> OrqenSemanticColors.TestingAmber to if (connectionLoading || resolvedStatus.isTestingNow) stringResource(R.string.conn_status_connecting) else stringResource(R.string.conn_status_waiting_network)
+                            else -> OrqenSemanticColors.AlertRed to stringResource(R.string.conn_status_disconnected)
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            if (connectionLoading) {
+                            if (connectionLoading || resolvedStatus.isTestingNow) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(10.dp),
                                     strokeWidth = 1.6.dp,
@@ -989,7 +1019,33 @@ fun AgentCard(
 
             if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
                 Spacer(Modifier.height(8.dp))
-                ModelVerificationStatusChip(state = modelVerificationState)
+                ModelVerificationStatusChip(
+                    state = modelVerificationState,
+                    onRetestModel = onRetestModel,
+                )
+            }
+
+            if (resolvedStatus.canRetestModel && onRetestModel != null && modelVerificationState.phase != ModelVerificationPhase.UNUSABLE) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = resolvedStatus.detailMessage,
+                        fontSize = 11.sp,
+                        color = OrqenSemanticColors.AlertRed,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    )
+                    ModelRetestActionButton(
+                        isTesting = resolvedStatus.isTestingNow,
+                        onClick = onRetestModel,
+                        compact = true,
+                    )
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1009,12 +1065,24 @@ fun AgentCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = stringResource(activity.labelRes),
+                    text = if (resolvedStatus.showRecoveredGreenBanner) {
+                        stringResource(R.string.model_connected_green_badge)
+                    } else {
+                        stringResource(activity.labelRes)
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = activityColor,
                 )
-                if (agent.activityState.currentTask.isNotBlank()) {
+                if (resolvedStatus.showRecoveredGreenBanner) {
+                    Text(
+                        text = " · ${resolvedStatus.detailMessage}",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (agent.activityState.currentTask.isNotBlank()) {
                     Text(
                         text = " · ${agent.activityState.currentTask}",
                         fontSize = 12.sp,

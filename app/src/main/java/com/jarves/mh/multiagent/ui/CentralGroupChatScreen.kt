@@ -78,6 +78,8 @@ import com.jarves.mh.multiagent.chat.GroupChatMessage
 import com.jarves.mh.multiagent.chat.GroupMessageType
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
 import com.jarves.mh.ui.theme.OrqenMint
 import java.text.SimpleDateFormat
 import java.util.*
@@ -100,6 +102,8 @@ fun CentralGroupChatScreen(
     teamBannerHealth: TeamBannerHealth = TeamBannerHealth.RUNNING,
     teamBannerMessage: String? = null,
     teamBannerDetail: String? = null,
+    modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    onRetestAgentModel: ((AgentSlot) -> Unit)? = null,
     ownerName: String = "",
     typingAgentName: String? = null,
     typingAgentSlot: AgentSlot? = null,
@@ -468,62 +472,39 @@ fun CentralGroupChatScreen(
                 var bannerExpanded by remember { mutableStateOf(false) }
                 val activeWorkingAgents = agents.filter { it.isWorking && it.config.slot != typingAgentSlot }
                 val isAnyTyping = typingAgentSlot != null && agents.any { it.config.slot == typingAgentSlot }
-                val pausedAgentsCount = agents.count { !it.config.isEnabled || it.activityState.activity == ActivityType.PAUSED }
-                val errorAgentsCount = agents.count { it.activityState.activity == ActivityType.ERROR }
-                val hasIssueDetail = teamBannerHealth != TeamBannerHealth.RUNNING && !teamBannerDetail.isNullOrBlank()
-                val (bannerBg, bannerFg, bannerText) = when {
-                    teamBannerHealth == TeamBannerHealth.DISCONNECTED -> Triple(
-                        OrqenSemanticColors.Error.copy(alpha = 0.14f),
-                        OrqenSemanticColors.Error,
-                        teamBannerMessage?.takeIf { it.isNotBlank() } ?: stringResource(R.string.team_status_disconnected_agent),
-                    )
-                    teamBannerHealth == TeamBannerHealth.WARNING -> Triple(
-                        OrqenSemanticColors.Warning.copy(alpha = 0.16f),
-                        OrqenSemanticColors.Warning,
-                        teamBannerMessage?.takeIf { it.isNotBlank() } ?: stringResource(R.string.team_status_warning_network),
-                    )
-                    isAnyTyping && activeWorkingAgents.isEmpty() -> Triple(
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                        MaterialTheme.colorScheme.primary,
-                        "${typingAgentName ?: "AI"} กำลังคิด...",
-                    )
-                    activeWorkingAgents.isNotEmpty() -> {
-                        val lead = activeWorkingAgents.first()
-                        val actLabel = stringResource(lead.activityState.activity.labelRes)
-                        Triple(
-                            OrqenSemanticColors.Success.copy(alpha = 0.14f),
-                            OrqenSemanticColors.Success,
-                            "กำลังทำงาน ${activeWorkingAgents.size}/${agents.size} · ${lead.config.name}: $actLabel" +
-                                if (pendingDirectivesCount > 0) " (+$pendingDirectivesCount)" else "",
-                        )
-                    }
-                    awaitingStartConfirmation -> Triple(
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                        MaterialTheme.colorScheme.primary,
-                        "SPV รอยืนยันการทำงานต่อจากเจ้าของบริษัท",
-                    )
-                    errorAgentsCount > 0 -> Triple(
-                        OrqenSemanticColors.Error.copy(alpha = 0.14f),
-                        OrqenSemanticColors.Error,
-                        "พบข้อผิดพลาด ($errorAgentsCount ตัว) · แตะเพื่อดูรายละเอียด",
-                    )
-                    pausedAgentsCount > 0 && !isTeamRunning -> Triple(
-                        OrqenSemanticColors.Warning.copy(alpha = 0.14f),
-                        OrqenSemanticColors.Warning,
-                        "พักงาน (${pausedAgentsCount}/${agents.size} ตัว)",
-                    )
-                    isTeamRunning -> Triple(
-                        OrqenSemanticColors.Info.copy(alpha = 0.14f),
-                        OrqenSemanticColors.Info,
-                        stringResource(R.string.team_status_running_short) +
-                            if (pendingDirectivesCount > 0) " ($pendingDirectivesCount)" else "",
-                    )
-                    else -> Triple(
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        MaterialTheme.colorScheme.onSurfaceVariant,
-                        "ทีมพร้อมรับคำสั่ง (${agents.count { it.config.isEnabled }}/${agents.size} AI)",
-                    )
+                val leadWorking = activeWorkingAgents.firstOrNull()
+                val leadActivityLabel = leadWorking?.let { stringResource(it.activityState.activity.labelRes) }
+                val resolvedBanner = ModelHealthUiResolver.resolveChatBannerState(
+                    agents = agents,
+                    isTeamRunning = isTeamRunning,
+                    teamBannerHealth = teamBannerHealth,
+                    teamBannerMessage = teamBannerMessage,
+                    teamBannerDetail = teamBannerDetail,
+                    activeWorkingCount = activeWorkingAgents.size,
+                    leadWorkingName = leadWorking?.config?.name,
+                    leadWorkingActivityLabel = leadActivityLabel,
+                    isAnyTyping = isAnyTyping,
+                    typingAgentName = typingAgentName,
+                    hasStreaming = hasStreaming,
+                    awaitingStartConfirmation = awaitingStartConfirmation,
+                    pendingDirectivesCount = pendingDirectivesCount,
+                    verificationStates = modelVerificationStates,
+                )
+                val (bannerBg, bannerFg) = when (resolvedBanner.kind) {
+                    ChatBannerVisualKind.CONNECTED_RECOVERED_GREEN,
+                    ChatBannerVisualKind.ACTIVE_WORKING_GREEN,
+                    -> OrqenSemanticColors.ConnectedGreen.copy(alpha = 0.14f) to OrqenSemanticColors.ConnectedGreen
+                    ChatBannerVisualKind.TESTING_MODEL_AMBER,
+                    ChatBannerVisualKind.WARNING_AMBER,
+                    -> OrqenSemanticColors.TestingAmber.copy(alpha = 0.15f) to OrqenSemanticColors.TestingAmber
+                    ChatBannerVisualKind.ERROR_RED ->
+                        OrqenSemanticColors.AlertRed.copy(alpha = 0.14f) to OrqenSemanticColors.AlertRed
+                    ChatBannerVisualKind.AWAITING_CONFIRM_PRIMARY ->
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) to MaterialTheme.colorScheme.primary
+                    ChatBannerVisualKind.IDLE_NEUTRAL ->
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f) to MaterialTheme.colorScheme.onSurfaceVariant
                 }
+                val bannerText = resolvedBanner.headline
                 Surface(
                     color = bannerBg,
                     modifier = Modifier
@@ -538,6 +519,21 @@ fun CentralGroupChatScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             when {
+                                resolvedBanner.kind == ChatBannerVisualKind.TESTING_MODEL_AMBER -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = bannerFg,
+                                    )
+                                }
+                                resolvedBanner.kind == ChatBannerVisualKind.CONNECTED_RECOVERED_GREEN -> {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = bannerText,
+                                        tint = bannerFg,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
                                 isAnyTyping && activeWorkingAgents.isEmpty() -> {
                                     ThinkingPulseSpark(color = bannerFg, size = 14.dp)
                                 }
@@ -561,6 +557,17 @@ fun CentralGroupChatScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (resolvedBanner.slotsNeedingTest.isNotEmpty() && onRetestAgentModel != null) {
+                                ModelRetestActionButton(
+                                    isTesting = false,
+                                    onClick = {
+                                        resolvedBanner.slotsNeedingTest.forEach { slot ->
+                                            onRetestAgentModel(slot)
+                                        }
+                                    },
+                                    compact = true,
+                                )
+                            }
                             Icon(
                                 imageVector = if (bannerExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                                 contentDescription = "Toggle AI Status",
@@ -579,16 +586,21 @@ fun CentralGroupChatScreen(
                                 agents.forEach { agent ->
                                     val slot = agent.config.slot
                                     val accent = agentAccentColor(slot)
+                                    val vState = modelVerificationStates[slot.id] ?: ModelVerificationState()
                                     val isTypingThis = effectiveTypingAgents.containsKey(slot)
                                     val isWorkingThis = agent.isWorking && !isTypingThis
                                     val act = agent.activityState.activity
-                                    val statusLabel = com.jarves.mh.skills.PlayfulAgentStatus.format(
-                                        activity = act,
-                                        isWorking = isWorkingThis,
-                                        isTyping = isTypingThis,
-                                        isEnabled = agent.config.isEnabled,
-                                        slot = slot,
-                                    )
+                                    val statusLabel = if (vState.phase == ModelVerificationPhase.READY && !isWorkingThis && !isTypingThis) {
+                                        stringResource(R.string.model_connected_green_badge)
+                                    } else {
+                                        com.jarves.mh.skills.PlayfulAgentStatus.format(
+                                            activity = act,
+                                            isWorking = isWorkingThis,
+                                            isTyping = isTypingThis,
+                                            isEnabled = agent.config.isEnabled,
+                                            slot = slot,
+                                        )
+                                    }
                                     val currentTaskDesc = agent.activityState.currentTask.ifBlank { agent.activityState.lastAction }
                                         .takeIf { it.isNotBlank() && !it.equals("Idle", ignoreCase = true) }
                                     Row(
@@ -597,6 +609,17 @@ fun CentralGroupChatScreen(
                                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                                     ) {
                                         when {
+                                            vState.phase == ModelVerificationPhase.CHECKING -> CircularProgressIndicator(
+                                                modifier = Modifier.size(11.dp),
+                                                strokeWidth = 1.6.dp,
+                                                color = OrqenSemanticColors.TestingAmber,
+                                            )
+                                            vState.phase == ModelVerificationPhase.READY -> Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = null,
+                                                tint = OrqenSemanticColors.ConnectedGreen,
+                                                modifier = Modifier.size(13.dp),
+                                            )
                                             isTypingThis -> ThinkingPulseSpark(color = accent, size = 13.dp)
                                             isWorkingThis -> CircularProgressIndicator(
                                                 modifier = Modifier.size(11.dp),
@@ -621,11 +644,34 @@ fun CentralGroupChatScreen(
                                         Text(
                                             text = "· $statusLabel" + if (currentTaskDesc != null) " — $currentTaskDesc" else "",
                                             fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                                            color = if (vState.phase == ModelVerificationPhase.READY) {
+                                                OrqenSemanticColors.ConnectedGreen
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+                                            },
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
+                                        if (vState.phase == ModelVerificationPhase.READY) {
+                                            OrqenStatusBadge(
+                                                label = stringResource(R.string.model_connected_green_badge),
+                                                color = OrqenSemanticColors.ConnectedGreen,
+                                            )
+                                        } else if (vState.phase == ModelVerificationPhase.CHECKING) {
+                                            Text(
+                                                text = stringResource(R.string.model_testing_short),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = OrqenSemanticColors.TestingAmber,
+                                            )
+                                        } else if ((act == ActivityType.ERROR || act == ActivityType.PAUSED || agent.isPaused || vState.phase == ModelVerificationPhase.UNUSABLE) && onRetestAgentModel != null) {
+                                            ModelRetestActionButton(
+                                                isTesting = false,
+                                                onClick = { onRetestAgentModel(slot) },
+                                                compact = true,
+                                            )
+                                        }
                                     }
                                 }
                                 if (onToggleParallelSwarm != null) {
@@ -669,7 +715,7 @@ fun CentralGroupChatScreen(
                                         }
                                     }
                                 }
-                                if (hasIssueDetail) {
+                                if (resolvedBanner.showIssueDetail && resolvedBanner.issueDetailText.isNotBlank()) {
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
@@ -677,7 +723,7 @@ fun CentralGroupChatScreen(
                                     ) {
                                         SelectionContainer {
                                             Text(
-                                                text = teamBannerDetail.orEmpty(),
+                                                text = resolvedBanner.issueDetailText,
                                                 fontSize = 10.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                                 color = MaterialTheme.colorScheme.onSurface,
@@ -782,7 +828,12 @@ fun CentralGroupChatScreen(
                             agentSlot = streamingAgentSlot,
                             agentIcon = streamAgent?.let { AgentIconCatalog.iconFor(it.config) },
                             text = streamingText,
-                            onStop = streamingAgentSlot?.let { slot -> { onCancelThinkingAgent(slot) } },
+                            onStop = {
+                                val target = streamingAgentSlot
+                                    ?: visibleThinkingAgents.firstOrNull()?.key
+                                    ?: AgentSlot.AGENT_1
+                                onCancelThinkingAgent(target)
+                            },
                         )
                     }
                 }
@@ -1178,11 +1229,19 @@ fun CentralGroupChatScreen(
                                 )
                             }
 
-                            // Bottom section inside the same frame: upload (left) & send (right), never overlapping typed text
+                            // Crisp thin divider separating the text input area from the action button bar
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            )
+
+                            // Bottom section inside the same frame: upload (left) & stop/send (right), never overlapping typed text
+                            val isAiReplyingNow = hasStreaming || visibleThinkingAgents.isNotEmpty()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 7.dp),
+                                    .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -1206,48 +1265,87 @@ fun CentralGroupChatScreen(
                                     )
                                 }
 
-                                IconButton(
-                                    onClick = {
-                                        if (canSend) {
-                                            pendingUserSendScroll = true
-                                            val finalPrompt = inputValue.text.ifBlank { "ช่วยวิเคราะห์รูปภาพ/ไฟล์ที่แนบมาและออกแบบ/สร้างตามนี้" }
-                                            val sendOk = runCatching {
-                                                if (selectedImageUris.isNotEmpty() && onSendMessageWithImages != null) {
-                                                    onSendMessageWithImages(finalPrompt, selectedType, targetSlot, selectedImageUris)
-                                                } else {
-                                                    onSendMessage(finalPrompt, selectedType, targetSlot)
-                                                }
-                                                true
-                                            }.getOrDefault(false)
-                                            if (sendOk) {
-                                                inputValue = androidx.compose.ui.text.input.TextFieldValue("")
-                                                onDraftTextChanged("")
-                                                selectedImageUris = emptyList()
-                                                selectedType = GroupMessageType.NORMAL
-                                                targetSlot = null
-                                            }
-                                        }
-                                    },
-                                    enabled = canSend,
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(OrqenShapes.IconMedium)
-                                        .background(
-                                            if (canSend) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                                        )
-                                        .border(
-                                            width = if (canSend) 0.dp else 0.8.dp,
-                                            color = if (canSend) Color.Transparent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                                            shape = OrqenShapes.IconMedium,
-                                        ),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Default.ArrowUpward,
-                                        contentDescription = "Send",
-                                        tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
+                                    if (isAiReplyingNow) {
+                                        IconButton(
+                                            onClick = {
+                                                val activeSlots = buildSet {
+                                                    streamingAgentSlot?.let { add(it) }
+                                                    visibleThinkingAgents.forEach { add(it.key) }
+                                                }
+                                                if (activeSlots.isEmpty()) {
+                                                    onCancelThinkingAgent(AgentSlot.AGENT_1)
+                                                } else {
+                                                    activeSlots.forEach { onCancelThinkingAgent(it) }
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(OrqenShapes.IconMedium)
+                                                .background(MaterialTheme.colorScheme.errorContainer)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.6f),
+                                                    shape = OrqenShapes.IconMedium,
+                                                ),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Stop,
+                                                contentDescription = "หยุดการตอบของ AI",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        }
+                                    }
+
+                                    if (!isAiReplyingNow || canSend) {
+                                        IconButton(
+                                            onClick = {
+                                                if (canSend) {
+                                                    pendingUserSendScroll = true
+                                                    val finalPrompt = inputValue.text.ifBlank { "ช่วยวิเคราะห์รูปภาพ/ไฟล์ที่แนบมาและออกแบบ/สร้างตามนี้" }
+                                                    val sendOk = runCatching {
+                                                        if (selectedImageUris.isNotEmpty() && onSendMessageWithImages != null) {
+                                                            onSendMessageWithImages(finalPrompt, selectedType, targetSlot, selectedImageUris)
+                                                        } else {
+                                                            onSendMessage(finalPrompt, selectedType, targetSlot)
+                                                        }
+                                                        true
+                                                    }.getOrDefault(false)
+                                                    if (sendOk) {
+                                                        inputValue = androidx.compose.ui.text.input.TextFieldValue("")
+                                                        onDraftTextChanged("")
+                                                        selectedImageUris = emptyList()
+                                                        selectedType = GroupMessageType.NORMAL
+                                                        targetSlot = null
+                                                    }
+                                                }
+                                            },
+                                            enabled = canSend,
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(OrqenShapes.IconMedium)
+                                                .background(
+                                                    if (canSend) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                                )
+                                                .border(
+                                                    width = if (canSend) 0.dp else 0.8.dp,
+                                                    color = if (canSend) Color.Transparent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                                    shape = OrqenShapes.IconMedium,
+                                                ),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ArrowUpward,
+                                                contentDescription = "Send",
+                                                tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1610,18 +1708,29 @@ private fun AiStreamingBubble(
             if (onStop != null) {
                 Surface(
                     shape = OrqenShapes.IconSmall,
-                    color = scheme.error.copy(alpha = 0.12f),
-                    border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
+                    color = scheme.error.copy(alpha = 0.14f),
+                    border = BorderStroke(0.9.dp, scheme.error.copy(alpha = 0.55f)),
                     modifier = Modifier
-                        .size(22.dp)
-                        .clickable(onClick = onStop),
+                        .heightIn(min = 28.dp)
+                        .clip(OrqenShapes.IconSmall)
+                        .clickable(role = Role.Button, onClick = onStop),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = "หยุด",
                             tint = scheme.error,
-                            modifier = Modifier.size(12.dp),
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "หยุด",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = scheme.error,
                         )
                     }
                 }
@@ -1633,15 +1742,16 @@ private fun AiStreamingBubble(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
-                    color = scheme.onSurface,
-                ),
-                modifier = Modifier.weight(1f, fill = false),
-            )
+            SelectionContainer(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                        color = scheme.onSurface,
+                    ),
+                )
+            }
             HarnessBlinkingCursor(color = accent, modifier = Modifier.padding(bottom = 3.dp))
         }
     }
@@ -1716,18 +1826,29 @@ private fun AiTypingWaveBubble(
             if (onCancel != null) {
                 Surface(
                     shape = OrqenShapes.IconSmall,
-                    color = scheme.error.copy(alpha = 0.12f),
-                    border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
+                    color = scheme.error.copy(alpha = 0.14f),
+                    border = BorderStroke(0.9.dp, scheme.error.copy(alpha = 0.55f)),
                     modifier = Modifier
-                        .size(22.dp)
-                        .clickable(onClick = onCancel),
+                        .heightIn(min = 28.dp)
+                        .clip(OrqenShapes.IconSmall)
+                        .clickable(role = Role.Button, onClick = onCancel),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = "หยุด",
                             tint = scheme.error,
-                            modifier = Modifier.size(12.dp),
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "หยุด",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = scheme.error,
                         )
                     }
                 }
@@ -2272,20 +2393,16 @@ fun GroupChatBubble(
                     }
                 }
 
-                androidx.compose.foundation.text.ClickableText(
-                    text = formattedText,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp,
-                        color = scheme.onSurface,
-                    ),
-                    onClick = { offset ->
-                        val fileAnn = formattedText.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset).firstOrNull()
-                        if (fileAnn != null && onOpenFile != null) {
-                            onOpenFile(fileAnn.item)
-                        }
-                    },
-                )
+                SelectionContainer {
+                    Text(
+                        text = formattedText,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp,
+                            color = scheme.onSurface,
+                        ),
+                    )
+                }
 
                 // Auto-collapse expand/collapse bar for long messages (reliable 40dp+ touch target)
                 if (isLongMessage) {

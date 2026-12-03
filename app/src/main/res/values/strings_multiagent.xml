@@ -147,8 +147,14 @@
     <string name="agent_detail_save_verify_resume_btn">Save, Verify &amp; Resume Immediately</string>
     <string name="agent_detail_instant_resume_hint">Saving verifies this model right away and resumes work immediately if usable.</string>
     <string name="model_verify_checking_label">Verifying new model...</string>
-    <string name="model_verify_ready_label">Model ready — resumed immediately</string>
+    <string name="model_verify_ready_label">Model connected — resumed immediately</string>
     <string name="model_verify_unusable_label">Model unavailable</string>
+    <string name="model_test_btn">Test Model</string>
+    <string name="model_retest_btn">Retest</string>
+    <string name="model_testing_short">Testing...</string>
+    <string name="model_test_and_resume_btn">Test Model &amp; Resume Immediately</string>
+    <string name="model_connected_green_badge">Model Connected</string>
+    <string name="model_connected_resumed_detail">Model connected — ready to resume immediately</string>
 
     <!-- Quota Management Screen -->
     <string name="quota_mgmt_title">Quota &amp; Expense Monitor</string>

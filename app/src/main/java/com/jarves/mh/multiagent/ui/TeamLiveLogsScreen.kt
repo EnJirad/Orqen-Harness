@@ -76,6 +76,7 @@ fun TeamLiveLogsScreen(
     isTeamRunning: Boolean,
     supervisorSnapshot: SupervisorUiSnapshot? = null,
     modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    onRetestAgentModel: ((AgentSlot) -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     var selectedFilter by remember { mutableStateOf<AgentSlot?>(null) }
@@ -265,6 +266,7 @@ fun TeamLiveLogsScreen(
                     logs = logs,
                     healthRecord = healthRecord,
                     modelVerificationState = modelVerificationStates[agent.config.slot.id] ?: ModelVerificationState(),
+                    onRetestModel = onRetestAgentModel?.let { cb -> { cb(agent.config.slot) } },
                     expanded = isExpanded,
                     onToggleExpand = {
                         expandedCards[agent.config.slot] = !isExpanded
@@ -321,40 +323,61 @@ private fun AgentLiveLogCard(
     logs: List<String>,
     healthRecord: AgentHealthRecord? = null,
     modelVerificationState: ModelVerificationState = ModelVerificationState(),
+    onRetestModel: (() -> Unit)? = null,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
 ) {
     val accent = agentSlotAccentColor(agent.config.slot)
+    val resolvedStatus = remember(agent, healthRecord, modelVerificationState) {
+        ModelHealthUiResolver.resolveAgentStatus(
+            agent = agent,
+            healthRecord = healthRecord,
+            verificationState = modelVerificationState,
+            isProviderConnected = healthRecord?.healthState != AgentHealthState.UNAVAILABLE,
+        )
+    }
     val act = agent.activityState.activity
-    val statusColor = when (act) {
-        ActivityType.WRITING_CODE,
-        ActivityType.REVIEWING,
-        ActivityType.FIXING_BUG,
-        ActivityType.ANALYZING,
-        ActivityType.PLANNING,
-        ActivityType.BUILDING_APK,
-        -> Color(0xFF4ADE80)
-        ActivityType.ERROR -> Color(0xFFF87171)
-        ActivityType.PAUSED -> Color(0xFFFBBF24)
-        else -> Color(0xFF94A3B8)
+    val statusColor = when {
+        resolvedStatus.showRecoveredGreenBanner -> OrqenSemanticColors.ConnectedGreenBright
+        resolvedStatus.isTestingNow -> OrqenSemanticColors.TestingAmber
+        else -> when (act) {
+            ActivityType.WRITING_CODE,
+            ActivityType.REVIEWING,
+            ActivityType.FIXING_BUG,
+            ActivityType.ANALYZING,
+            ActivityType.PLANNING,
+            ActivityType.BUILDING_APK,
+            -> Color(0xFF4ADE80)
+            ActivityType.ERROR -> Color(0xFFF87171)
+            ActivityType.PAUSED -> Color(0xFFFBBF24)
+            else -> Color(0xFF94A3B8)
+        }
     }
-    val statusLabel = when (act) {
-        ActivityType.WRITING_CODE -> "กำลังเขียนโค้ด"
-        ActivityType.REVIEWING -> "กำลังตรวจสอบ/QA"
-        ActivityType.FIXING_BUG -> "กำลังแก้บั๊ก"
-        ActivityType.ANALYZING -> "กำลังวิเคราะห์"
-        ActivityType.PLANNING -> "กำลังวางแผน"
-        ActivityType.BUILDING_APK -> "กำลังบิลด์ APK"
-        ActivityType.ERROR -> "เกิดข้อผิดพลาด"
-        ActivityType.PAUSED -> "หยุดชั่วคราว"
-        else -> "รอรับงาน"
+    val statusLabel = when {
+        resolvedStatus.showRecoveredGreenBanner -> resolvedStatus.statusBadgeLabel
+        resolvedStatus.isTestingNow -> resolvedStatus.statusBadgeLabel
+        else -> when (act) {
+            ActivityType.WRITING_CODE -> "กำลังเขียนโค้ด"
+            ActivityType.REVIEWING -> "กำลังตรวจสอบ/QA"
+            ActivityType.FIXING_BUG -> "กำลังแก้บั๊ก"
+            ActivityType.ANALYZING -> "กำลังวิเคราะห์"
+            ActivityType.PLANNING -> "กำลังวางแผน"
+            ActivityType.BUILDING_APK -> "กำลังบิลด์ APK"
+            ActivityType.ERROR -> "เกิดข้อผิดพลาด"
+            ActivityType.PAUSED -> "หยุดชั่วคราว"
+            else -> "รอรับงาน"
+        }
     }
-    val statusIcon = when (act) {
-        ActivityType.ERROR -> Icons.Default.ErrorOutline
-        ActivityType.PAUSED -> Icons.Default.PauseCircle
-        ActivityType.WAITING -> Icons.Default.HourglassEmpty
-        ActivityType.COMPLETED -> Icons.Default.CheckCircle
-        else -> Icons.Default.Build
+    val statusIcon = when {
+        resolvedStatus.showRecoveredGreenBanner -> Icons.Default.CheckCircle
+        resolvedStatus.isTestingNow -> Icons.Default.HourglassEmpty
+        else -> when (act) {
+            ActivityType.ERROR -> Icons.Default.ErrorOutline
+            ActivityType.PAUSED -> Icons.Default.PauseCircle
+            ActivityType.WAITING -> Icons.Default.HourglassEmpty
+            ActivityType.COMPLETED -> Icons.Default.CheckCircle
+            else -> Icons.Default.Build
+        }
     }
 
     Surface(
@@ -440,34 +463,46 @@ private fun AgentLiveLogCard(
             val lastAction = remember(agent.activityState.lastAction) {
                 UiDisplaySafety.sanitizeForDisplay(agent.activityState.lastAction).trim()
             }
-            val degradedHealth = healthRecord?.takeIf {
-                it.healthState in setOf(
-                    AgentHealthState.RECOVERING,
-                    AgentHealthState.RATE_LIMITED,
-                    AgentHealthState.TIMEOUT,
-                    AgentHealthState.SUSPECTED_STALL,
-                    AgentHealthState.PROVIDER_ERROR,
-                    AgentHealthState.UNAVAILABLE,
-                )
-            }
-            if (degradedHealth != null) {
-                val healthColor = when (degradedHealth.healthState) {
-                    AgentHealthState.RECOVERING -> Color(0xFFFBBF24)
-                    AgentHealthState.RATE_LIMITED,
-                    AgentHealthState.SUSPECTED_STALL,
-                    -> Color(0xFFF59E0B)
-                    else -> Color(0xFFF87171)
-                }
-                val healthLabel = remember(degradedHealth.healthState, degradedHealth.consecutiveFailures) {
-                    UiDisplaySafety.formatHealthBadgeLabel(
-                        state = degradedHealth.healthState,
-                        consecutiveFailures = degradedHealth.consecutiveFailures,
+            val degradedHealth = if (resolvedStatus.showRecoveredGreenBanner || !resolvedStatus.showProblemBanner) {
+                null
+            } else {
+                healthRecord?.takeIf {
+                    it.healthState in setOf(
+                        AgentHealthState.RECOVERING,
+                        AgentHealthState.RATE_LIMITED,
+                        AgentHealthState.TIMEOUT,
+                        AgentHealthState.SUSPECTED_STALL,
+                        AgentHealthState.PROVIDER_ERROR,
+                        AgentHealthState.UNAVAILABLE,
                     )
                 }
-                val recentErr = remember(degradedHealth.recentProviderErrors) {
-                    degradedHealth.recentProviderErrors.lastOrNull()?.let {
-                        UiDisplaySafety.sanitizeAndBoundLine(it, maxChars = 160)
-                    }.orEmpty()
+            }
+            if (degradedHealth != null || (resolvedStatus.showProblemBanner && modelVerificationState.phase != ModelVerificationPhase.UNUSABLE)) {
+                val healthColor = when (degradedHealth?.healthState) {
+                    AgentHealthState.RECOVERING -> OrqenSemanticColors.TestingAmber
+                    AgentHealthState.RATE_LIMITED,
+                    AgentHealthState.SUSPECTED_STALL,
+                    -> OrqenSemanticColors.TestingAmber
+                    else -> OrqenSemanticColors.AlertRed
+                }
+                val healthLabel = if (degradedHealth != null) {
+                    remember(degradedHealth.healthState, degradedHealth.consecutiveFailures) {
+                        UiDisplaySafety.formatHealthBadgeLabel(
+                            state = degradedHealth.healthState,
+                            consecutiveFailures = degradedHealth.consecutiveFailures,
+                        )
+                    }
+                } else {
+                    resolvedStatus.statusBadgeLabel
+                }
+                val recentErr = if (degradedHealth != null) {
+                    remember(degradedHealth.recentProviderErrors) {
+                        degradedHealth.recentProviderErrors.lastOrNull()?.let {
+                            UiDisplaySafety.sanitizeAndBoundLine(it, maxChars = 160)
+                        }.orEmpty()
+                    }
+                } else {
+                    resolvedStatus.detailMessage
                 }
                 Row(
                     modifier = Modifier
@@ -501,10 +536,20 @@ private fun AgentLiveLogCard(
                             )
                         }
                     }
+                    if (onRetestModel != null && resolvedStatus.canRetestModel) {
+                        ModelRetestActionButton(
+                            isTesting = resolvedStatus.isTestingNow,
+                            onClick = onRetestModel,
+                            compact = true,
+                        )
+                    }
                 }
             }
             if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
-                ModelVerificationStatusChip(state = modelVerificationState)
+                ModelVerificationStatusChip(
+                    state = modelVerificationState,
+                    onRetestModel = onRetestModel,
+                )
             }
             if (currentTask.isNotBlank() || lastAction.isNotBlank()) {
                 Column(

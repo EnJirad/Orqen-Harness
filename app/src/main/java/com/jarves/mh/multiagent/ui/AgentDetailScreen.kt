@@ -60,6 +60,7 @@ fun AgentDetailScreen(
     antigravityModelsLoading: Boolean = false,
     antigravityAuth: AntigravityAuthState = AntigravityAuthState(),
     modelVerificationState: ModelVerificationState = ModelVerificationState(),
+    onRetestModel: (() -> Unit)? = null,
     canRemoveAgent: Boolean = false,
     onDiscoverProviderModels: suspend (String) -> List<ModelInfo> = { emptyList() },
     onTestProviderConnection: suspend (String) -> ConnectionTestResult = { ConnectionTestResult(false, message = "") },
@@ -928,7 +929,71 @@ fun AgentDetailScreen(
 
                         if (modelVerificationState.phase != ModelVerificationPhase.IDLE) {
                             Spacer(Modifier.height(10.dp))
-                            ModelVerificationStatusBanner(state = modelVerificationState)
+                            ModelVerificationStatusBanner(
+                                state = modelVerificationState,
+                                onRetestModel = onRetestModel,
+                            )
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        val isRetestingNow = modelVerificationState.isInProgress || testingApi
+                        OutlinedButton(
+                            onClick = {
+                                if (onRetestModel != null) {
+                                    onRetestModel()
+                                } else if (!isAntigravityProvider) {
+                                    testingApi = true
+                                    apiTestResult = null
+                                    scope.launch {
+                                        apiTestResult = onTestProviderConnection(selectedProvider)
+                                        testingApi = false
+                                    }
+                                } else {
+                                    val probeConfig = agentState.config.copy(
+                                        name = name.trim().ifBlank { agentState.config.slot.defaultName },
+                                        role = agentState.config.role.copy(
+                                            type = selectedRoleType,
+                                            title = selectedRoleType.defaultTitle,
+                                            systemInstructions = systemPrompt,
+                                        ),
+                                        modelId = selectedModel.trim().ifBlank { agentState.config.modelId },
+                                        providerId = selectedProvider,
+                                        isEnabled = isEnabled,
+                                        temperature = temperature,
+                                        maxTokens = maxTokens,
+                                        customPrompt = systemPrompt,
+                                        personality = employeePersonality.trim(),
+                                        iconKey = iconKey.trim(),
+                                    )
+                                    onSaveConfig(probeConfig)
+                                }
+                            },
+                            enabled = !isRetestingNow,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            if (isRetestingNow) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = OrqenSemanticColors.TestingAmber,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.model_testing_short), fontSize = 12.sp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.NetworkCheck,
+                                    contentDescription = null,
+                                    tint = OrqenSemanticColors.ConnectedGreen,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.model_test_and_resume_btn),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))
@@ -977,14 +1042,22 @@ fun AgentDetailScreen(
                             color = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(Modifier.height(8.dp))
+                        val isVerifiedConnected = modelVerificationState.phase == ModelVerificationPhase.READY
+                        val lifecycleColor = if (isVerifiedConnected) OrqenSemanticColors.ConnectedGreen else activityColor
+                        val lifecycleBadgeText = if (isVerifiedConnected) "CONNECTED" else agentState.lifecycleState.name
+                        val lifecycleSummaryText = if (isVerifiedConnected) {
+                            stringResource(R.string.model_connected_resumed_detail)
+                        } else {
+                            stringResource(activity.labelRes)
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = activityColor.copy(alpha = 0.2f),
+                                color = lifecycleColor.copy(alpha = 0.2f),
                             ) {
                                 Text(
-                                    text = agentState.lifecycleState.name,
-                                    color = activityColor,
+                                    text = lifecycleBadgeText,
+                                    color = lifecycleColor,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -992,9 +1065,10 @@ fun AgentDetailScreen(
                             }
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = stringResource(activity.labelRes),
+                                text = lifecycleSummaryText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
+                                color = if (isVerifiedConnected) OrqenSemanticColors.ConnectedGreen else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                         if (agentState.activityState.currentTask.isNotBlank()) {
