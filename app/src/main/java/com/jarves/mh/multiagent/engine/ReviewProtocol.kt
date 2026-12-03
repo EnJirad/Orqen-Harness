@@ -58,15 +58,37 @@ object ReviewProtocol {
         """(?:TESTS_PASSED|BUILD_OK)\s*[.!]?$""",
         RegexOption.IGNORE_CASE,
     )
-    private val APPROVED_LINE = Regex("""^[^\p{L}\p{N}]*REVIEW_APPROVED[^\p{L}\p{N}]*$""", RegexOption.IGNORE_CASE)
-    private val APPROVED_WITH_NOTE = Regex(
-        """^REVIEW_APPROVED\s*[:—-]\s*(.*)$""",
-        RegexOption.IGNORE_CASE,
-    )
     private val REJECTED_TOKEN = Regex("""\b(REVIEW_REJECTED|CHANGES_REQUESTED)\b""", RegexOption.IGNORE_CASE)
     private val SENTENCE_SPLIT_IN_LINE = Regex("""[.!?]\s+""")
+    /**
+     * Matches the label a reviewer puts in front of the verdict — `Verdict:`, `Final verdict:`,
+     * `**Verdict**:`, `Review status:`, `Outcome —`. Markdown decoration between the label word and
+     * the separator is tolerated because real reviews are written in Markdown.
+     */
     private val VERDICT_LABEL_PREFIX = Regex(
-        """^(?:(?:final|review)\s+)?(?:verdict|status|outcome|result)[*`_]*\s*[:—–-]\s*""",
+        """^(?:[\p{L}\p{N}][\p{L}\p{N} ._`*/-]{0,40}?\s+)?(?:final\s+|review\s+)?""" +
+            """(?:verdict|status|outcome|result|decision)[\s*`_]*[:—–-=→>]\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Words that turn a tail ("REVIEW_APPROVED (pending CI)", "REVIEW_APPROVED but the build
+     * failed") into a refusal, so an annotated verdict is only credited when the note is not
+     * itself a rejection. `nothing`/`none` are deliberately excluded: "REVIEW_APPROVED — nothing
+     * blocking" is an approval, and misreading it as a refusal is what forces reviewers into
+     * endless "mentioned but never emitted" rework loops.
+     */
+    private val NON_APPROVING_TAIL = Regex(
+        """\b(?:not(?!hing)|never|unless|pending|blocked|until|fail(?:s|ed|ing)?|missing|reject\w*)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * A tail that attaches a condition to the verdict ("REVIEW_APPROVED if the suite is green",
+     * "Verdict: REVIEW_APPROVED once CI passes"): verdict position is not enough on its own.
+     */
+    private val CONDITIONAL_TAIL = Regex(
+        """^(?:\(?\s*)(?:if|unless|once|when|after|until|pending|provided|assuming|contingent|subject)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val REJECTION_VERDICT_PREFIX = Regex(
@@ -121,18 +143,24 @@ object ReviewProtocol {
             )
         }
 
-        for (sentence in SENTENCE_BOUNDARY.split(visible)) {
-            if (isStandaloneVerdict(sentence)) {
+        for (candidate in approvalCandidates(visible)) {
+            if (isStandaloneVerdict(candidate)) {
                 return ParsedReview(approved = true, blocked = false, reason = null)
             }
         }
 
-        val mentionedInProse = visible.contains("REVIEW_APPROVED", ignoreCase = true)
+        val mentionLine = visible.lines()
+            .firstOrNull { it.contains("REVIEW_APPROVED", ignoreCase = true) }
+            ?.trim()
+            ?.take(160)
         return ParsedReview(
             approved = false,
             blocked = true,
-            reason = if (mentionedInProse) {
-                "Reviewer mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line."
+            reason = if (mentionLine != null) {
+                // Quote the line so the next rework round can see exactly which shape was not
+                // credited instead of guessing (this message used to loop developers forever).
+                "Reviewer mentioned REVIEW_APPROVED but never emitted it as a standalone verdict " +
+                    "line (found: \"$mentionLine\")."
             } else {
                 "Reviewer output did not include an explicit approval."
             },
@@ -208,7 +236,7 @@ object ReviewProtocol {
      * trailing conditional ("is not needed") is not.
      */
     private fun isStandaloneVerdict(sentence: String): Boolean {
-        val body = sentence.trim().replace(LEADING_DECORATION, "")
+        val body = stripVerdictLabel(sentence)
         if (body.length < VERDICT_TOKEN_LENGTH) return false
         if (!body.regionMatches(0, "REVIEW_APPROVED", 0, VERDICT_TOKEN_LENGTH, ignoreCase = true)) {
             return false
@@ -218,11 +246,58 @@ object ReviewProtocol {
         if (next != null && (next.isLetter() || next == '_')) return false
 
         val rest = body.substring(VERDICT_TOKEN_LENGTH).trim()
+            .replace(CLOSING_INLINE_DECORATION, "")
+            .trim()
         if (rest.isEmpty()) return true
         // A bare decoration tail ("REVIEW_APPROVED**") is still the token on its own.
         if (rest.none { it.isLetterOrDigit() }) return true
-        if (rest.startsWith(":") || rest.startsWith("—") || rest.startsWith("–") || rest.startsWith("-")) return true
-        return OTHER_VERDICT_TOKENS.matches(rest)
+        if (OTHER_VERDICT_TOKENS.matches(rest)) return true
+        // A conditional or refusing tail disqualifies the verdict whatever the separator is:
+        // "REVIEW_APPROVED (pending CI)", "REVIEW_APPROVED once CI is green",
+        // "REVIEW_APPROVED is not needed because the tests fail". `nothing`/`none` are not
+        // refusals, so "REVIEW_APPROVED — nothing blocking" still counts.
+        if (NON_APPROVING_TAIL.containsMatchIn(rest)) return false
+        if (CONDITIONAL_TAIL.containsMatchIn(stripNoteSeparator(rest))) return false
+        // The token already occupies verdict position (line start, sentence start, or after a
+        // `Verdict:`/`Status:` label). A trailing note — with or without `:`/`—`/`(` — is a remark
+        // about the decision, not a retraction of it. Refusing to credit that shape is what kept
+        // reporting "mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line"
+        // and sent correct work back for rework.
+        return true
+    }
+
+    /** Drops leading `:`/`—`/`(`/decoration so a conditional tail is matched from its first word. */
+    private fun stripNoteSeparator(rest: String): String =
+        rest.trimStart(':', '—', '–', '-', '=', '→', '>', '(', ')', '*', '`', '_', ' ', '\t')
+
+    /**
+     * Stops the sentence at the reviewer's label so `Verdict: REVIEW_APPROVED`, `**Verdict**:
+     * `REVIEW_APPROVED`` and `Review status — REVIEW_APPROVED` all read as the token on its own.
+     *
+     * Reviewers label their verdicts in practice; treating a labelled verdict as a prose mention
+     * forced approvals into endless "mentioned but never emitted" rework loops.
+     */
+    private fun stripVerdictLabel(sentence: String): String {
+        var body = sentence.trim().replace(LEADING_DECORATION, "")
+        val withoutLabel = body.replace(VERDICT_LABEL_PREFIX, "")
+        if (withoutLabel.length != body.length) {
+            body = withoutLabel.replace(LEADING_DECORATION, "")
+        }
+        return body
+    }
+
+    /**
+     * Everything that can carry a verdict, one entry per line/sentence plus one per Markdown table
+     * cell, because `| **Verdict** | REVIEW_APPROVED |` is a common review layout.
+     */
+    private fun approvalCandidates(visible: String): List<String> = buildList {
+        for (line in visible.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("|") && trimmed.count { it == '|' } >= 2) {
+                trimmed.split('|').forEach { cell -> add(cell.trim()) }
+            }
+            SENTENCE_BOUNDARY.split(line).forEach { sentence -> add(sentence) }
+        }
     }
 
     /**

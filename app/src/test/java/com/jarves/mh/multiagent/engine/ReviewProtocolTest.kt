@@ -2,6 +2,7 @@ package com.jarves.mh.multiagent.engine
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -215,6 +216,67 @@ class ReviewProtocolTest {
             REVIEW_APPROVED
         """.trimIndent()
         assertFalse("the echoed prompt section is stripped before scanning", ReviewProtocol.parse(echo).approved)
+    }
+
+    @Test
+    fun labelledVerdictLineIsAnApproval() {
+        val outputs = listOf(
+            "Checked the formatter and the suite.\n\n**Verdict**: `REVIEW_APPROVED`\n",
+            "Verdict: REVIEW_APPROVED\n",
+            "Final verdict: REVIEW_APPROVED\n",
+            "Review status — REVIEW_APPROVED\n",
+            "## Verdict\nStatus: **REVIEW_APPROVED**\n",
+        )
+        for (output in outputs) {
+            val parsed = ReviewProtocol.parse(output)
+            assertTrue("a labelled verdict is the verdict:\n$output", parsed.approved)
+            assertFalse("a labelled verdict must not stay blocked:\n$output", parsed.blocked)
+            assertNull("a clean approval carries no rejection reason:\n$output", parsed.reason)
+        }
+    }
+
+    @Test
+    fun verdictInAMarkdownTableCellIsAnApproval() {
+        val output = """
+            | Check | Result |
+            | --- | --- |
+            | Build | PASS |
+            | Verdict | `REVIEW_APPROVED` |
+        """.trimIndent()
+        val parsed = ReviewProtocol.parse(output)
+        assertTrue("a table cell is a verdict position", parsed.approved)
+        assertNull(parsed.reason)
+    }
+
+    @Test
+    fun verdictWithADecoratedClosingLineIsAnApproval() {
+        assertTrue(ReviewProtocol.parse("Verdict: REVIEW_APPROVED — 13/13 tests green").approved)
+        assertTrue(ReviewProtocol.parse("REVIEW_APPROVED (Part 1 scope)").approved)
+    }
+
+    @Test
+    fun conditionalOrNegatedTailStillBlocks() {
+        assertFalse(
+            "a parenthetical condition is not an approval",
+            ReviewProtocol.parse("Verdict: REVIEW_APPROVED (pending CI)").approved,
+        )
+        assertFalse(
+            "a negated annotation is not an approval",
+            ReviewProtocol.parse("Status — REVIEW_APPROVED (not verified on device)").approved,
+        )
+    }
+
+    @Test
+    fun labelledRejectionStillBeatsLabelledApproval() {
+        val parsed = ReviewProtocol.parse(
+            """
+            Verdict: REVIEW_APPROVED
+            Verdict: REVIEW_REJECTED: the copy engine drops the fence language tag
+            """.trimIndent(),
+        )
+        assertFalse("an explicit rejection wins over a labelled approval", parsed.approved)
+        assertFalse(parsed.blocked)
+        assertEquals("the copy engine drops the fence language tag", parsed.reason)
     }
 
     @Test
