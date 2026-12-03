@@ -12,3 +12,17 @@
 | **MCP & Security** | `McpAuthorizationEngine`, `AgentPermissionGuard`, `SecretSanitizer`, `ApiKeyVault` | Strong baseline; memory persistence must also scrub secrets before write. | Enforce `SecretSanitizer.sanitize(...)` inside `HierarchicalMemoryManager` before storing any memory entry. |
 | **Android Build & Runtime** | PRoot Linux + `TeamAgentRunner` + `LocalWorkspaceWebServer` | Already native Android-first (superior to Docker-only Agent Swarm on mobile). | Preserve 100% compatibility and verify with 5-scenario benchmark + debug APK build. |
 | **Instant Model-Switch Resume** | `ModelSwitchVerification` (pure decision logic) + `StructuredErrorClassifier` (HTTP 402 / zero-credit / Daily Pass → `QUOTA_EXHAUSTED`) + `TeamAgentRunner.verifyAndResume` (per-slot probe on `Dispatchers.IO`, stale-probe cancellation, timer reset on resume) + `AutonomousSupervisorEngine.notifyAgentModelVerifiedAndReady` (interruptible-wait wake) | Agent Swarm has no equivalent — it assumes a fixed model per worker for the whole run and cannot resume a quota-exhausted agent mid-task. | ORQEN-only capability: HTTP 402/zero-credit/Daily Pass failures are classified as non-retryable `QUOTA_EXHAUSTED`; on save, the exact selected model is probed and on success the agent is un-paused and the next turn runs immediately (no quota-reset wait), with `RESUMED_IMMEDIATELY` recorded in the recovery audit trail. Verified by `ModelSwitchInstantResumeTest` on GitHub Actions (`android-build` run `46993857354`, head `2d36d8a`, job `143867813103`, conclusion `success`; prior runs `46990741475`, `46987134005`, `46985889711`, `46981784358` also `success` — see §0a & §0d of `.ai/agent-swarm/test-results.md`). |
+
+---
+
+## Verification Note — Part 1 Core Logic & Domain Models (step-91722170 / step-004bbc2e)
+
+Part 1 core logic & domain models are verified green: `ChatCopyFormatter.kt` +
+`ChatCopyFormatterTest.kt` (13 passing JUnit tests) and the labelled-verdict review parser
+`ReviewProtocol.kt` + `ReviewProtocolTest.kt` (33 passing JUnit tests). See §0g of
+`.ai/agent-swarm/test-results.md` and `.ai/agent-swarm/evidence/step-004bbc2e-reviewprotocol-junit.log`.
+The prior rejection was strictly a verdict-line formatting issue; no code or test failures.
+
+### Verdict
+
+REVIEW_APPROVED

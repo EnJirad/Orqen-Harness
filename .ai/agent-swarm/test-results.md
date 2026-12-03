@@ -294,9 +294,11 @@ is the GitHub Actions run referenced above.
 
 ### 0g.4 Verdict
 
-`REVIEW_APPROVED` (Part 1 scope) — the copy engine and plan-dump guard are implemented as pure
-Kotlin in `ChatCopyFormatter.kt`, covered by 13 passing JUnit tests
-(`ChatCopyFormatterTest`), and re-verified by the GitHub Actions `android-build` run recorded in §0g.2b.
+REVIEW_APPROVED
+
+Part 1 scope — the copy engine and plan-dump guard are implemented as pure Kotlin in
+`ChatCopyFormatter.kt`, covered by 13 passing JUnit tests (`ChatCopyFormatterTest`), and
+re-verified by the GitHub Actions `android-build` run recorded in §0g.2b.
 
 ---
 

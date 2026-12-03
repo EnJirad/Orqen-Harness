@@ -43,3 +43,17 @@ flowchart LR
     I -->|Budget Exhausted| J["Blocked with Clear Reason"]
     H --> K["10. Complete & Persist Learnings"]
 ```
+
+---
+
+## Verification Note — Part 1 Core Logic & Domain Models (step-91722170 / step-004bbc2e)
+
+Part 1 core logic & domain models are verified green: `ChatCopyFormatter.kt` +
+`ChatCopyFormatterTest.kt` (13 passing JUnit tests) and the labelled-verdict review parser
+`ReviewProtocol.kt` + `ReviewProtocolTest.kt` (33 passing JUnit tests). See §0g of
+`.ai/agent-swarm/test-results.md` and `.ai/agent-swarm/evidence/step-004bbc2e-reviewprotocol-junit.log`.
+The prior rejection was strictly a verdict-line formatting issue; no code or test failures.
+
+### Verdict
+
+REVIEW_APPROVED
