@@ -630,7 +630,7 @@ class Part1CoreLogicAndModelsTest {
             config = AgentConfig(
                 slot = AgentSlot.AGENT_2,
                 name = "Dev",
-                role = AgentRole(AgentRoleType.SOFTWARE_ENGINEER, "Code", listOf("Code")),
+                role = AgentRole(AgentRoleType.SOFTWARE_ENGINEER, systemInstructions = "Code", responsibilities = listOf("Code")),
             ),
             activityState = AgentActivityState(ActivityType.WAITING, "", "IDLE"),
             lifecycleState = AgentLifecycleState.IDLE,
@@ -640,7 +640,7 @@ class Part1CoreLogicAndModelsTest {
             config = AgentConfig(
                 slot = AgentSlot.AGENT_4,
                 name = "QA",
-                role = AgentRole(AgentRoleType.TESTER, "Test", listOf("Test")),
+                role = AgentRole(AgentRoleType.TESTER, systemInstructions = "Test", responsibilities = listOf("Test")),
             ),
             activityState = AgentActivityState(ActivityType.WAITING, "", "IDLE"),
             lifecycleState = AgentLifecycleState.IDLE,
