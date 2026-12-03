@@ -215,4 +215,43 @@ class AiOfficeIntegrationTest {
             snapEnd.recentEvents.any { it.type == OfficeEventType.INTERACTION_COMPLETED },
         )
     }
+
+    @Test
+    fun `conversation target holds position and talks instead of wandering off`() {
+        val engine = OfficeWorldEngine()
+        val dev = makeAgent(AgentSlot.AGENT_2, "Dev", AgentRoleType.SOFTWARE_ENGINEER)
+        val qa = makeAgent(AgentSlot.AGENT_4, "QA", AgentRoleType.TESTER)
+        engine.synchronizeWithRuntime(
+            OfficeRuntimeInput(agents = listOf(dev, qa), ownerName = "En", nowMs = 1_000L),
+        )
+
+        assertTrue(
+            engine.triggerAgentConversation(
+                initiatorAgentId = AgentSlot.AGENT_2.id,
+                targetAgentId = AgentSlot.AGENT_4.id,
+                message = "Reviewing ApkDeliveryManager",
+                type = OfficeInteractionType.CODE_REVIEW,
+            ),
+        )
+
+        var conversationTicks = 0
+        repeat(400) {
+            engine.tick(50L)
+            val snap = engine.snapshot.value
+            val live = snap.activeInteractions
+                .firstOrNull { it.phase == OfficeInteractionPhase.IN_CONVERSATION } ?: return@repeat
+            conversationTicks += 1
+            val qaChar = snap.characters.first { it.agentId == AgentSlot.AGENT_4.id }
+            assertEquals(
+                "A conversation target must answer, not walk away mid-conversation",
+                CharacterAnimationState.TALKING,
+                qaChar.animationState,
+            )
+            assertTrue(
+                "A conversation target must not be routed anywhere while the conversation is live",
+                qaChar.currentPath.isEmpty(),
+            )
+        }
+        assertTrue("The live conversation must actually happen", conversationTicks > 0)
+    }
 }

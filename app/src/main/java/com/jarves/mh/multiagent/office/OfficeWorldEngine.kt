@@ -607,8 +607,12 @@ class OfficeWorldEngine(
 
     private fun startInteraction(interaction: OfficeInteraction, nowMs: Long) {
         val initiator = charactersById[interaction.initiatorAgentId] ?: return
-        // Prefer live position adjacent to target agent so Agent A walks right up to where Agent B actually is
-        val liveTargetChar = interaction.targetAgentId?.let { charactersById[it] }
+        // Prefer live position adjacent to target agent so Agent A walks right up to where Agent B actually is.
+        // Any decorative idle stroll the target happened to be on is cancelled first: otherwise it keeps
+        // walking away while the initiator talks to it, and the conversation never settles into TALKING.
+        val liveTargetChar = interaction.targetAgentId?.let { targetId ->
+            clearDecorativeMovement(charactersById[targetId])
+        }
         val resolvedMeetingCoord = if (liveTargetChar != null) {
             roomManager.findAdjacentWalkableTile(liveTargetChar.position.toGridCoord())
                 ?: interaction.meetingCoord
@@ -666,7 +670,8 @@ class OfficeWorldEngine(
     private fun syncConversationTarget(ix: OfficeInteraction, initiatorId: String) {
         val targetId = ix.targetAgentId ?: return
         val initiator = charactersById[initiatorId] ?: return
-        val target = charactersById[targetId] ?: return
+        // Defensive: if the target is only walking because of decorative idle life, stop it here too.
+        val target = clearDecorativeMovement(charactersById[targetId]) ?: return
         if (target.currentPath.isNotEmpty()) return
         val targetFacing = CharacterDirection.fromDelta(
             initiator.position.x - target.position.x,
@@ -686,6 +691,44 @@ class OfficeWorldEngine(
             interactionTargetId = initiatorId,
         )
     }
+
+    /**
+     * Stops a character that is walking only because of decorative autonomous idle life
+     * (coffee run, lounge, bookshelf, corridor stroll).
+     *
+     * Runtime-driven movement is deliberately left untouched, so real work is unaffected. This is
+     * what lets a conversation target stay where it is and answer instead of wandering off while
+     * the initiator is talking to it.
+     */
+    private fun clearDecorativeMovement(character: OfficeCharacter?): OfficeCharacter? {
+        if (character == null) return null
+        if (character.autonomousActivity == AutonomousIdleActivity.NONE || character.currentPath.isEmpty()) {
+            return character
+        }
+        navigationEngine.releaseReservation(character.agentId)
+        val idleAnim = CharacterAnimationEngine.resolveAnimationState(
+            status = character.status,
+            activityType = latestActivityByAgentId[character.agentId],
+            isMoving = false,
+            isAtDesk = false,
+            activeInteraction = null,
+        )
+        val stopped = character.copy(
+            currentPath = emptyList(),
+            targetPosition = null,
+            autonomousActivity = AutonomousIdleActivity.NONE,
+            currentThought = "",
+            animationState = idleAnim,
+            animationFrame = 0,
+            animationElapsedMs = 0L,
+        )
+        charactersById[character.agentId] = stopped
+        return stopped
+    }
+
+    /** True when [agentId] is the target of a live interaction. */
+    private fun isInteractionTarget(agentId: String): Boolean =
+        interactionsById.values.any { it.targetAgentId == agentId }
 
     private fun advanceInteractions() {
         val completedIds = mutableListOf<String>()
@@ -847,6 +890,10 @@ class OfficeWorldEngine(
             if (char.status != OfficeAgentStatus.IDLE ||
                 !char.isRuntimeConnected ||
                 char.activeInteractionId != null ||
+                // A conversation target must hold its ground and talk instead of drifting off to a
+                // coffee spot mid-exchange. Targets carry no activeInteractionId of their own, so
+                // they need this separate guard.
+                isInteractionTarget(agentId) ||
                 char.currentPath.isNotEmpty()
             ) {
                 continue
