@@ -126,6 +126,9 @@ class ManagerWorkspaceAndParallelCoderTest {
             objective = "Build a complete multi-module dashboard with backend API, frontend UI, state management, and automated tests.",
             workspaceDir = ws,
             coderAgentIds = listOf("agent-02", "agent-03"),
+            // Parallel splitting is an owner decision: the lean policy only fans out when the
+            // Parallel switch is on *and* the task is genuinely complex enough to be split.
+            forceParallelAllAgents = true,
         )
         assertTrue("Expected at least 2 parts", plan.parts.size >= 2)
         val assignedCoders = plan.parts.map { it.assignedAgentId }.toSet()

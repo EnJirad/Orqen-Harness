@@ -39,6 +39,9 @@ data class GitHubRepoCoordinates(
     val repo: String,
 ) {
     val slug: String get() = "$owner/$repo"
+
+    /** `owner/repo`, the form GitHub's API and chat summaries use. */
+    val fullName: String get() = slug
 }
 
 data class GitHubWorkflowRunInfo(
@@ -456,6 +459,45 @@ class ApkDeliveryManager(
         /**
          * Parses `owner` and `repo` from HTTPS or SSH GitHub remote URLs.
          */
+        /**
+         * Reads the workspace's own git remote and resolves it to GitHub coordinates.
+         *
+         * This is deliberately a local, deterministic lookup: post-push APK delivery must not cost a
+         * model call just to find out which repository it already lives in.
+         */
+        fun detectGitHubRepoFromWorkspace(workspaceDir: File): GitHubRepoCoordinates? {
+            val configFile = File(workspaceDir, ".git/config")
+            if (!configFile.isFile) return null
+            val text = runCatching { configFile.readText() }.getOrDefault("")
+            val url = text.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("url =", ignoreCase = true) && it.contains("github", ignoreCase = true) }
+                ?.substringAfter("url =", "")
+                ?.trim()
+            return url?.let { parseGitHubRepoSlug(it) }
+        }
+
+        /** Accepts `owner/repo`, an HTTPS clone URL, an SSH remote, or a GitHub web URL. */
+        fun parseGitHubRepoSlug(raw: String?): GitHubRepoCoordinates? {
+            val value = raw?.trim().orEmpty()
+            if (value.isBlank()) return null
+            parseGitHubRemoteUrl(value)?.let { return it }
+            val cleaned = value
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .removePrefix("git@")
+                .removeSuffix(".git")
+                .replace(':', '/')
+                .substringAfter("github.com/", "")
+                .trim('/')
+            val parts = cleaned.split('/').filter { it.isNotBlank() }
+            if (parts.size < 2) return null
+            val owner = parts[0]
+            val repo = parts[1]
+            if (owner.isBlank() || repo.isBlank() || owner.contains(' ')) return null
+            return GitHubRepoCoordinates(owner, repo)
+        }
+
         fun parseGitHubRemoteUrl(remoteUrl: String): GitHubRepoCoordinates? {
             val cleaned = remoteUrl.trim().removeSuffix("/")
             if (cleaned.isBlank()) return null

@@ -128,6 +128,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import com.jarves.mh.multiagent.ui.waitForBuildAndDownloadApk
+import com.jarves.mh.multiagent.ui.toUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -8831,7 +8834,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }.trim()
                     val structuredMarkdownSummary = if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
                         val evidenceList = withContext(Dispatchers.IO) {
-                            orqenTaskStore.listEvidenceForTask(result.taskId)
+                            orqenTaskStore.listVerificationEvidenceForTask(result.taskId)
                         }
                         com.jarves.mh.multiagent.engine.TaskCompletionSummaryBuilder.build(
                             task = result,
@@ -8866,7 +8869,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         withContext(Dispatchers.IO) {
                             com.jarves.mh.multiagent.engine.MultiPartPlanManager.markExecutionCompleted(
                                 workspaceDir = wsDir,
-                                planIdFallback = result.planId.ifBlank { "plan-${result.taskId}" },
+                                planIdFallback = result.planId.orEmpty().ifBlank { "plan-${result.taskId}" },
                             )
                             orqenTaskStore.listTasksForProject(activeProj.id)
                                 .filter { old ->
@@ -9761,7 +9764,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ghCliToken = if (savedPat == null && installer.isGitHubCliInstalled()) {
                 runCatching {
                     val out = gitHubApkShell().run(wsDir, canonical.guestMountPath, "gh auth token 2>/dev/null || true")
-                    out.output.trim().lines().lastOrNull { it.isNotBlank() && !it.startsWith("!") }?.trim()
+                    out.second.trim().lines().lastOrNull { it.isNotBlank() && !it.startsWith("!") }?.trim()
                 }.getOrNull()
             } else null
             val token = savedPat ?: ghCliToken

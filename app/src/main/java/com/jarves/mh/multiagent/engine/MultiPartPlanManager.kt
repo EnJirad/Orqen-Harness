@@ -179,6 +179,12 @@ object MultiPartPlanManager {
         qaAgentId: String = "agent-03",
         coderAgentIds: List<String> = listOf(devAgentId),
         forceParallelAllAgents: Boolean = false,
+        /**
+         * Explicit owner/team decision about independent review. `null` keeps the tier default, so
+         * callers that already know better (a team with `requireIndependentReview`, completion
+         * criteria that demand reviewer approval) can override without changing the objective text.
+         */
+        requireIndependentReviewOverride: Boolean? = null,
     ): MultiPartExecutionPlan {
         val cleanObj = objective.trim()
         val inspection = com.jarves.mh.runtime.SharedWorkspaceExecutionService(workspaceDir, projectId).inspectWorkspaceSummary()
@@ -203,21 +209,36 @@ object MultiPartPlanManager {
             ?.ifBlank { projectName }
             ?: projectName
         val effectiveCoders = coderAgentIds.filter { it.isNotBlank() }.distinct().ifEmpty { listOf(devAgentId) }
-        val rawPartDefs: List<Pair<String, String>> = when {
+        // The owner's Parallel Swarm switch is necessary but no longer sufficient: a request that is
+        // small must stay one Part even with the switch on. Splitting a one-line fix across three
+        // agents duplicated the whole shared context and bought no parallelism.
+        val shape = LeanExecutionPolicy.shape(
+            objective = cleanObj,
+            explicitSubtasks = explicitSubtasks,
+            requestedParallel = forceParallelAllAgents,
+            enabledCoderCount = effectiveCoders.size,
+        )
+        val generatedPartDefs: List<Pair<String, String>> = when {
+            // Explicit owner subtasks are honoured verbatim (and are never silently capped).
             explicitSubtasks.isNotEmpty() -> explicitSubtasks.mapIndexed { idx, sub ->
                 "Part ${idx + 1}: ${sub.take(48)}" to sub
             }
-            forceParallelAllAgents && effectiveCoders.size >= 2 -> buildParallelSwarmBreakdown(
+            shape.allowParallelFanOut -> buildParallelSwarmBreakdown(
                 objective = cleanObj,
                 isAndroidProject = isAndroidProject,
-                agentCount = effectiveCoders.size,
+                agentCount = minOf(effectiveCoders.size, shape.maxParts),
             )
             complexity == TaskComplexityTier.LARGE -> buildDefaultMultiPartBreakdown(cleanObj, isAndroidProject)
             complexity == TaskComplexityTier.MEDIUM -> buildMediumMultiPartBreakdown(cleanObj, isAndroidProject)
             else -> listOf(shortObjTitle to cleanObj)
         }
+        val rawPartDefs = if (explicitSubtasks.isNotEmpty()) {
+            generatedPartDefs
+        } else {
+            generatedPartDefs.take(shape.maxParts.coerceAtLeast(1))
+        }
 
-        val enableParallelCoders = effectiveCoders.size >= 2 && rawPartDefs.size >= 2
+        val enableParallelCoders = effectiveCoders.size >= 2 && rawPartDefs.size >= 2 && shape.allowParallelFanOut
 
         val parts = mutableListOf<MultiPartSpec>()
         rawPartDefs.forEachIndexed { idx, (partTitle, partObjective) ->
@@ -298,7 +319,10 @@ object MultiPartPlanManager {
                     add(reportPath)
                     if (isAndroidProject && isFinal) add("app/build/outputs/apk/debug/*.apk")
                 },
-                requireIndependentReview = true,
+                // Lean execution: a trivial single-part task does not pay for a separate reviewer.
+                // Owner teams that require independent review pass an explicit override here, which
+                // takes precedence over the tier default.
+                requireIndependentReview = requireIndependentReviewOverride ?: shape.independentReview,
                 requireTestsPass = true,
                 requireBuildPass = isAndroidProject && isFinal,
                 status = if (prevDeps.isEmpty()) ExecutionPartStatus.READY else ExecutionPartStatus.PENDING,

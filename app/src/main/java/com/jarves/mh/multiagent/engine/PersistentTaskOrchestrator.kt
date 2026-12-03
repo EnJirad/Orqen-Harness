@@ -450,6 +450,19 @@ class PersistentTaskOrchestrator(
                                 )
                             }
                             supervisor.transition(taskId, ExecutionLifecycleState.COMPLETED, "All criteria satisfied")
+                            // Record the outcome next to the token spend so "cheap but broken" can
+                            // never look like a win. Real provider usage stays separate inside the
+                            // analytics store; this only links cost to completion.
+                            runCatching {
+                                com.jarves.mh.context.TokenAnalytics.shared.recordTaskOutcome(
+                                    taskId = taskId,
+                                    completed = true,
+                                    // Not inferred: only the completion gate knows whether tests
+                                    // were actually required and executed for this task.
+                                    testsPassed = null,
+                                    note = verificationResult?.second ?: "All ${allSteps.size} steps completed.",
+                                )
+                            }
                             task
                         }
                         hasFailedOrBlocked -> markBlocked(task, task.lastError ?: "Remaining steps are blocked by failed dependencies.")
@@ -909,6 +922,14 @@ class PersistentTaskOrchestrator(
     }
 
     private fun markBlocked(task: TaskEntity, reason: String): TaskEntity {
+        runCatching {
+            com.jarves.mh.context.TokenAnalytics.shared.recordTaskOutcome(
+                taskId = task.taskId,
+                completed = false,
+                testsPassed = false,
+                note = reason,
+            )
+        }
         val blocked = task.copy(
             status = PersistentTaskStatus.BLOCKED,
             lastError = reason,

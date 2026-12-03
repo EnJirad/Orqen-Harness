@@ -1700,12 +1700,29 @@ object AgenticToolLoop {
                         seed
                     }
                 },
+            // Economic tier input: how big this step actually is, measured from what is about to be
+            // sent. A short bug-fix step does not get a complex task's context allowance, and a
+            // multi-file implementation step is not squeezed into a simple one's.
+            complexity = com.jarves.mh.context.TaskComplexityInput(
+                stepCount = 1,
+                stepDescriptionChars = initialPrompt.length.coerceAtMost(24_000),
+                targetFileCount = 0,
+                pendingStepCount = 0,
+                toolCount = tools.size,
+                memoryChars = (initialTaskState?.fileReferences?.sumOf { it.length } ?: 0),
+            ),
         )
         // A second attempt at the same step reuses the session's durable task state instead of
         // rebuilding the context from scratch; count it honestly rather than restarting.
         ctxSession?.enterStep(stepId)
         val contextMetrics = mutableListOf<com.jarves.mh.context.ContextRequestMetrics>()
         val toolSchemaChars = tools.sumOf { it.name.length + it.description.length + it.parameters.toString().length }
+        // Observable facts used to decide whether this task genuinely needs a bigger context.
+        // No guesswork: a failed test run, repeated failing tools, or turns that produced nothing
+        // new are all recorded by the loop itself.
+        var stepFailedToolCalls = 0
+        var stepFailingTestRuns = 0
+        var stepNoInfoTurns = 0
 
         var budgetExhausted = false
         val stepDeadlineMs = System.currentTimeMillis() + stepBudgetMs
@@ -1963,6 +1980,26 @@ object AgenticToolLoop {
                     ),
                 )
             }
+            // Adaptive escalation: a failed verification or a turn that produced no new information
+            // is proof that the current context is insufficient. Expand the economic ceiling by one
+            // bounded step instead of retrying with the same too-small window.
+            val failedThisTurn = executed.count { !it.first.success }
+            val failingTestsThisTurn = executed.count {
+                val outcome = it.second?.outcome
+                outcome == TestExecutionOutcome.TESTS_FAILED || outcome == TestExecutionOutcome.TESTS_ERROR
+            }
+            stepFailedToolCalls += failedThisTurn
+            stepFailingTestRuns += failingTestsThisTurn
+            val noNewInformation = renderedResults.isNotEmpty() && renderedResults.all { rendered ->
+                rendered.contains("reuse_of") || (rendered.length < 96 && !rendered.contains("error", ignoreCase = true))
+            }
+            stepNoInfoTurns = if (noNewInformation) stepNoInfoTurns + 1 else 0
+            ctxSession?.escalateContext(
+                failedToolCalls = stepFailedToolCalls,
+                failingTestRuns = stepFailingTestRuns,
+                turnsWithoutNewInformation = stepNoInfoTurns,
+            )
+
             // Adaptive governance: token budget first, message ceiling as a floor. The manager
             // compacts older turns into durable task state instead of dropping them silently.
             val governance = ctxSession?.govern(messages, maxContextMessages, turn)

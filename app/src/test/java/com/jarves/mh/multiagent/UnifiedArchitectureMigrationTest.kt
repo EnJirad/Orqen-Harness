@@ -59,7 +59,10 @@ class UnifiedArchitectureMigrationTest {
         assertEquals(1, smallMp.parts.size)
         assertTrue(MultiPartPlanManager.persistPlan(wsSmall, smallMp).valid)
         val smallPlan = compiler.planFromMultiPart(projSmall, smallMp, wsSmall)
-        assertEquals(2, smallPlan.steps.size) // 1 impl + 1 review/QA
+        // Lean execution: a trivial request is one implementation step. The plan compiler only adds
+        // a separate reviewer when the task tier (or the team/completion criteria) asks for one.
+        assertEquals(1, smallPlan.steps.size)
+        assertFalse(smallPlan.steps.any { it.requiresReview })
 
         // Large task -> multiple Parts
         val largeMp = MultiPartPlanManager.createPlan(
