@@ -67,8 +67,12 @@ The request never decides whether planning/review is warranted; the workflow doe
 4. and finally applies `.take(maxChars)` with `maxChars = 16_000` (`:210`), which cuts from the
    **end** — exactly where `Target Files`, `Expected Output` and the review-output format live.
 
-So the largest block of every worker request is paid for three times, and the section that actually
-tells the agent what to do is the first thing silently deleted when the budget binds.
+Measured on the audit fixture (`BENCH|spec_marker_repetitions`): a distinctive line of the Part
+specification appears **3 times** inside one implementation context. The final `.take(16_000)` is a
+second, latent defect: it cuts from the end, so on a long step it removes `Instructions:`,
+`Target Files:` and `Expected Output:` before it removes a byte of the triplicated spec. The audit
+fixture measured `impl_context_chars=13527`, i.e. it did **not** reach the cap, so the truncation
+was confirmed by reading the code, not just by the fixture.
 
 ### RC4 — Static prompt and every tool schema re-sent on every request
 
@@ -152,6 +156,30 @@ Before/after numbers are taken from the same test on the same runner: the baseli
 
 ## 6. Measured before/after
 
-See the final report; the raw `BENCH|` lines are in the `unit-test-reports` artifact of the
-`android-build` run for each branch. No number in the final report is estimated unless it is
-labelled `ESTIMATED_LOCAL`.
+Same test, same runner, two branches:
+
+- before: `feat/lean-baseline` (build repair + harness only), run `47103825676`
+- after: `feat/lean-agent-execution`, run `47108211304`
+
+| Metric (`BENCH|` key) | Before | After |
+|---|---|---|
+| `simple_parts_forced_parallel` (parts for a one-line fix with Parallel Swarm on) | 3 | 1 |
+| `simple_steps_forced_parallel` (compiled model-executed steps) | 6 | 1 |
+| `complex_parts_forced_parallel` (3-Part app) | 3 | 3 |
+| `complex_steps_forced_parallel` | 6 | 6 |
+| `spec_marker_repetitions` (spec copies per worker context) | 3 | 1 |
+| `impl_context_chars` | 13,527 | 8,600 |
+| `impl_context_tokens_est` (chars/4, local estimate) | 3,381 | 2,150 |
+| `review_context_chars` | 7,892 | 7,848 |
+| `static_request_chars` (protocol + tool instructions + schemas) | 5,978 | 5,978 |
+
+`impl_context_tokens_est` is a local estimate (`chars/4`), not provider-reported usage; real usage
+requires live provider keys and is labelled separately everywhere in the app.
+
+The simple-task delta is the headline: 3 Parts / 6 model-executed steps became 1 Part / 1 step
+(2 steps when the team explicitly requires an independent reviewer, which is the default team
+configuration and is enforced by the supervisor's override). The surviving context is 36% smaller
+because the specification is carried once instead of three times.
+
+Test suites: baseline `870 tests / 0 failures`; after `898 tests / 0 failures` (28 new regression
+tests, none removed).
