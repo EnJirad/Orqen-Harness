@@ -238,11 +238,7 @@ class WorkspaceFileTreeAndEditorSyncTest {
 
         val oldTime = 1_700_000_000_000L
         val recentTime = 1_700_050_000_000L
-        topDir.setLastModified(oldTime)
-        File(topDir, "src").setLastModified(oldTime)
-        File(topDir, "src/main").setLastModified(oldTime)
-        File(topDir, "src/main/java").setLastModified(oldTime)
-        deepDir.setLastModified(oldTime)
+        topDir.walkTopDown().filter { it.isDirectory }.forEach { it.setLastModified(oldTime) }
         deepFile.setLastModified(recentTime)
 
         // Load tree with ALL folders collapsed
