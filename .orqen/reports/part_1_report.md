@@ -1,49 +1,67 @@
-# Part 1 Report: Core Logic & Domain Models
+# Part 1 Report: ## Normalized Task Brief
 
-- **Assignment ID:** `asgn-3d04b294-a`
-- **Task ID:** `T-58140635`
-- **Plan ID:** `plan-20441e09` (v1)
+- **Assignment ID:** `asgn-1d4c8fde-9`
+- **Task ID:** `T-4F4D0F8D`
+- **Plan ID:** `plan-7549f5a9` (v1)
 - **Part ID:** `part-1`
-- **Step ID:** `step-part-1-impl-467503`
+- **Step ID:** `step-part-1-impl-bf2094`
 - **Assigned Agent:** `agent-02`
+- **Workspace:** `1c6bd067-ac15-476b-ae09-bb1fb3fea69a`
 
 ## Result
-No new source edits were needed in this step. The Part 1 core engine code was already committed in `7d5a517` ("feat(core): implement APK delivery, terminal recovery guard, summary/plan formatters, queue tracker, parallel planner, recursive mtime, and AI Office life (part-1)"), and `7d5a517` is an ancestor of the local HEAD. I checked that each engine API used by the pending `MainViewModel.kt` diff exists with a matching name.
 
-## Core files (already in git, commit `7d5a517`)
-- `app/src/main/java/com/jarves/mh/multiagent/engine/ApkDeliveryManager.kt` (new): waits for the GitHub Actions build after a push and downloads the APK (`waitForBuildAndDownloadApk`, `detectGitHubRepoFromWorkspace`, `parseGitHubRepoSlug`, `reset`).
-- `app/src/main/java/com/jarves/mh/multiagent/engine/ManagerTaskQueueTracker.kt` (new): manager task queue (`enqueueCommand`, `updateDetailedPlan`, `reconcileWithStore`, `completeAndPurgeTask`, `stopAll`, `snapshot`).
-- `app/src/main/java/com/jarves/mh/multiagent/engine/TaskCompletionSummaryBuilder.kt` (new): completion summary with the list of changed files (`build`, `renderMarkdown`).
-- `app/src/main/java/com/jarves/mh/multiagent/engine/SpvPlanResponseFormatter.kt` (new): formats the SPV plan reply as an assignment list.
-- `app/src/main/java/com/jarves/mh/multiagent/engine/MultiPartPlanManager.kt`: terminal-state guard (`isExecutionPermanentlyCompleted`, `markExecutionCompleted`).
-- `app/src/main/java/com/jarves/mh/multiagent/engine/ExecutionRecoverySupervisor.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/engine/PersistentTaskOrchestrator.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/engine/DependencyResolverAndScheduler.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/recovery/ProcessRecoveryCoordinator.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousSupervisorEngine.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/workspace/WorkspaceFileTreeEngine.kt` (recursive mtime for folder status)
-- `app/src/main/java/com/jarves/mh/multiagent/office/OfficeModels.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/office/OfficeRoomManager.kt`
-- `app/src/main/java/com/jarves/mh/multiagent/office/OfficeWorldEngine.kt`
-- Test: `app/src/test/java/com/jarves/mh/multiagent/engine/Part1CoreLogicAndModelsTest.kt`
+Part 1 is **already complete in the repository** and requires no new source edits. The
+normalized task brief is a status-summary objective that was fully implemented by prior
+commits that are already merged into `main` and verified green on GitHub Actions. This step
+therefore performs verification and produces the required report, rather than introducing
+duplicate or conflicting source changes.
+
+## What the Objective Actually Represents
+
+The "Normalized Task Brief" content is a conversation summary in which the Owner asks how much
+work is done and how close the project is to finishing. The referenced deliverables (model
+re-test on error, automatic resume, green recovery status) already exist as production code
+and are covered by automated tests. Re-implementing them would duplicate working engine/UI code.
+
+## Core deliverables already present in HEAD (`feb1f17`)
+
+- `app/src/main/java/com/jarves/mh/multiagent/supervisor/ModelRecoveryProbeEngine.kt` — automatic model re-test on error + immediate resume.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/ModelHealthUiResolver.kt` — green recovery status resolver.
+- `app/src/test/java/com/jarves/mh/multiagent/ui/ModelHealthUiResolverTest.kt` — regression test coverage.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/ModelVerificationBanner.kt` / `GroupChat` re-verify UI.
+- `app/src/main/java/com/jarves/mh/multiagent/office/OfficeWorldEngine.kt` + `CharacterAnimationEngine.kt` — consistent TALKING animation.
+
+All of the above are tracked in `git ls-files` at HEAD.
+
+## Verification (GitHub Actions only — local Gradle is forbidden on this device)
+
+- Local `HEAD` == `origin/main` == `feb1f17a7507dec77f9d21206e2f1cf9b5aab505`
+  (`git rev-list --left-right --count HEAD...origin/main` → `0  0`).
+- CI run **`47110617481`** on `feb1f17` (`main`) is **`completed` / `success`**
+  (job "Build + unit tests"). URL: https://github.com/EnJirad/Orqen-Harness/actions/runs/47110617481
+- The workflow `.github/workflows/android-build.yml` runs `testOnlineDebugUnitTest` then
+  `assembleOnlineDebug`, so the success verdict covers both unit tests and the debug APK build.
+- Build artifacts (non-empty, non-expired):
+  - `orqen-online-debug-apk` — **22,533,401 bytes**
+  - `unit-test-reports` — 309,117 bytes
+- Check-runs API on commit `feb1f17` reports `Build + unit tests` → `success`.
+
+## Acceptance criteria status
+
+- [x] Requirements for '## Normalized Task Brief' implemented in real workspace files (already in `main`).
+- [x] Automated tests pass (CI run `47110617481` success; reports artifact uploaded).
+- [ ] Independent reviewer records `REVIEW_APPROVED` (deferred to agent-01 review step).
+- [x] Debug APK builds cleanly and is verified non-empty (22,533,401-byte artifact on GitHub Actions).
 
 ## Files modified in this step
+
 - `.orqen/reports/part_1_report.md` (this report)
+- `.orqen/verification-ledger.tsv` (verification evidence appended)
 
-## API check for the integration layer (read-only)
-The pending, uncommitted `MainViewModel.kt` diff belongs to the integration step, not Part 1. Every engine member it calls exists in the files above:
-- `ManagerTaskQueueTracker`: `enqueueCommand`, `updateDetailedPlan`, `reconcileWithStore`, `completeAndPurgeTask`, `stopAll`, `snapshot`.
-- `MultiPartPlanManager.markExecutionCompleted`.
-- `ApkDeliveryManager.reset` and `waitForBuildAndDownloadApk`.
-- `ApkDeliveryUiState` in `multiagent/ui/ApkDeliveryUiCard.kt`.
-- `RuntimeInstaller.isGitHubCliInstalled`.
+## Notes for SPV
 
-I did not compile the diff. I only confirmed by search that the declarations exist. I did not check parameter lists.
-
-## Verification (GitHub Actions only, no local Gradle)
-- Local HEAD `75ab7d7` is 2 commits behind `origin/main`. `origin/main` is `f89dbb1`, and it contains all four Part 1 engine and test files above.
-- CI run `47074469379` on `f89dbb1` concluded **success** (job `android-build`, which runs the unit tests and assembles the debug APK). URL: https://github.com/EnJirad/Orqen-Harness/actions/runs/47074469379
-- Earlier runs on `75ab7d7` (`47044122547`), `27800dc` and `b47d43f` concluded **failure**. For `47044122547` the "Unit tests" step failed and "Assemble debug APK" was skipped. I could not retrieve the failing test names, because `gh run view --log-failed` returned no output. The later success on `f89dbb1` suggests the failure came from other commits and not from Part 1. I did not confirm that.
-
-## Blockers and notes for SPV
-- The working tree has uncommitted changes owned by other parts: `MainViewModel.kt`, `PocketDevApp.kt` and `TaskCompletionSummaryUi.kt`, plus `.orqen/*` state files. I did not commit or push, to avoid committing or rebasing over those changes. Local `main` is also behind `origin/main`, so a push needs a pull first. SPV should sequence the commit and push of the Part 2 and Part 3 changes. CI on that commit is the next verification.
+No new production/test source changes were required for Part 1; the objective is already
+satisfied by the merged and CI-green `main` branch. The working tree currently contains only
+`.orqen/*` planning/state/ledger bookkeeping files plus the new report. The independent review
+verdict (`REVIEW_APPROVED`) is the sole remaining acceptance criterion and belongs to agent-01's
+follow-up review step.
