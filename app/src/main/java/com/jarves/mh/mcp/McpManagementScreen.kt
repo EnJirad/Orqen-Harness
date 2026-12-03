@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -395,7 +394,7 @@ private fun McpServersTab(
                 ) {
                     Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(Modifier.size(9.dp).clip(CircleShape).background(statusColor))
+                            Box(Modifier.size(9.dp).clip(RoundedCornerShape(3.dp)).background(statusColor))
                             Column(Modifier.weight(1f)) {
                                 Text(srv.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
@@ -494,7 +493,7 @@ private fun McpToolsTab(
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (tool.available) McpEmerald else McpRed))
+                        Box(Modifier.size(8.dp).clip(RoundedCornerShape(3.dp)).background(if (tool.available) McpEmerald else McpRed))
                         Text(
                             text = tool.namespacedToolId,
                             fontSize = 12.sp,

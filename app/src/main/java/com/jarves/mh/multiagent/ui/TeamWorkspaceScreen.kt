@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -186,6 +185,9 @@ fun TeamWorkspaceScreen(
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
     onInstallApk: (String) -> Unit = {},
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
+    apkDeliveryState: ApkDeliveryUiState? = null,
+    onRetryApkDelivery: (() -> Unit)? = null,
+    onDismissApkDelivery: (() -> Unit)? = null,
     onToggleAutoPushGit: (Boolean) -> Unit = {},
     onRunTeamTerminalCommand: (String) -> Unit,
     onClearTeamTerminal: () -> Unit,
@@ -288,7 +290,7 @@ fun TeamWorkspaceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
-                        shape = CircleShape,
+                        shape = OrqenShapes.IconMedium,
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
@@ -321,7 +323,7 @@ fun TeamWorkspaceScreen(
                     val liveWorkingCount = remember(agents) { agents.count { it.config.isEnabled && it.isWorking } }
                     val liveEnabledCount = remember(agents) { agents.count { it.config.isEnabled } }
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = OrqenShapes.Badge,
                         color = if (showLiveLogsOverlay) PocketOrange.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface,
                         border = BorderStroke(
                             0.8.dp,
@@ -337,7 +339,7 @@ fun TeamWorkspaceScreen(
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
-                                    .clip(CircleShape)
+                                    .clip(OrqenShapes.StatusIndicator)
                                     .background(if (liveWorkingCount > 0) Color(0xFF4ADE80) else Color(0xFF94A3B8)),
                             )
                             Text(
@@ -349,7 +351,7 @@ fun TeamWorkspaceScreen(
                         }
                     }
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = OrqenShapes.Badge,
                         color = MaterialTheme.colorScheme.primaryContainer,
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
                         modifier = Modifier.clickable { onOpenLiveVoice() },
@@ -484,6 +486,9 @@ fun TeamWorkspaceScreen(
                             pendingChatApkDownloadPath = apkPath
                             chatApkDownloadLauncher.launch(File(apkPath).name.ifBlank { "app-debug.apk" })
                         },
+                        apkDeliveryState = apkDeliveryState,
+                        onRetryApkDelivery = onRetryApkDelivery,
+                        onDismissApkDelivery = onDismissApkDelivery,
                         onOpenPreview = { activeTab = TeamWorkspaceTab.PREVIEW },
                         onOpenFile = { path ->
                             pendingFileToOpen = path
@@ -721,6 +726,7 @@ private fun TeamFilesTab(
     var renameEntryInput by remember { mutableStateOf("") }
     var pendingDeleteRelPath by remember { mutableStateOf<String?>(null) }
     var pendingDownloadSingleRelPath by remember { mutableStateOf<String?>(null) }
+    var pendingDownloadSingleAbsPath by remember { mutableStateOf<String?>(null) }
     var pendingZipPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var showGitStatusDialog by remember { mutableStateOf(false) }
     var gitStatusSnapshot by remember(workspaceDir.canonicalPath) {
@@ -788,9 +794,14 @@ private fun TeamFilesTab(
     }
     val saveSingleFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val rel = pendingDownloadSingleRelPath
+        val abs = pendingDownloadSingleAbsPath
         pendingDownloadSingleRelPath = null
-        if (uri != null && !rel.isNullOrBlank()) {
-            onSaveFileCopy(rel, uri)
+        pendingDownloadSingleAbsPath = null
+        if (uri != null) {
+            when {
+                !abs.isNullOrBlank() -> onSaveAbsoluteFileCopy(abs, uri)
+                !rel.isNullOrBlank() -> onSaveFileCopy(rel, uri)
+            }
         }
     }
     val saveZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
@@ -1504,6 +1515,7 @@ private fun TeamFilesTab(
         },
     ) { pad ->
         val filteredNodes = treeNodes
+        val filesTabContext = LocalContext.current
         var deliverables by remember(workspaceDir.canonicalPath) { mutableStateOf<List<File>>(emptyList()) }
         LaunchedEffect(workspaceDir.canonicalPath, refreshTick) {
             deliverables = withContext(Dispatchers.IO) {
@@ -1519,6 +1531,14 @@ private fun TeamFilesTab(
                         .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) && it.length() > 0L }
                         .take(3)
                         .forEach { found += it }
+                }
+                val downloadsDir = File(filesTabContext.filesDir, "downloads")
+                if (downloadsDir.isDirectory) {
+                    downloadsDir.listFiles()
+                        ?.filter { it.isFile && it.extension.equals("apk", ignoreCase = true) && it.length() > 0L }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.take(2)
+                        ?.forEach { found += it }
                 }
                 workspaceDir.listFiles()
                     ?.filter { it.isFile && it.extension.lowercase() in setOf("apk", "zip") && it.length() > 0L }
@@ -1596,7 +1616,8 @@ private fun TeamFilesTab(
                         if (isApk) {
                             AssistChip(
                                 onClick = {
-                                    pendingDownloadSingleRelPath = rel
+                                    pendingDownloadSingleRelPath = null
+                                    pendingDownloadSingleAbsPath = del.absolutePath
                                     saveSingleFileLauncher.launch(del.name)
                                 },
                                 leadingIcon = {
@@ -1704,17 +1725,55 @@ private fun TeamFilesTab(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                    Text(
-                                        text = node.name,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (node.isDirectory) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (node.isDirectory) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
                                     val relTime = formatRelativeUpdatedTime(node.lastModifiedMs, nowMs)
                                     val freshnessColor = fileFreshnessColor(node.lastModifiedMs, nowMs)
-                                    val isFresh = (nowMs - node.lastModifiedMs) in 0L..(15 * 60_000L)
+                                    val isFresh = WorkspaceFileTreeLoader.isRecentlyModified(node.lastModifiedMs, nowMs)
+                                    val gitModifiedCount = remember(node.relPath, node.isDirectory, gitStatusSnapshot.changes) {
+                                        if (node.isDirectory) {
+                                            WorkspaceFileTreeLoader.countModifiedDescendants(node.relPath, gitStatusSnapshot.changes)
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    val showFolderModifiedBadge = node.isDirectory && (gitModifiedCount > 0 || isFresh)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = node.name,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (node.isDirectory) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (node.isDirectory) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (showFolderModifiedBadge) {
+                                            val badgeColor = if (gitModifiedCount > 0) PocketOrange else freshnessColor
+                                            val isThai = Locale.getDefault().language.equals("th", ignoreCase = true)
+                                            val badgeLabel = when {
+                                                gitModifiedCount > 0 && isThai -> "แก้ล่าสุด · $gitModifiedCount"
+                                                gitModifiedCount > 0 -> "Modified · $gitModifiedCount"
+                                                isThai -> "แก้ล่าสุด"
+                                                else -> "Updated"
+                                            }
+                                            Surface(
+                                                shape = OrqenShapes.IconTiny,
+                                                color = badgeColor.copy(alpha = 0.14f),
+                                                border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.45f)),
+                                            ) {
+                                                Text(
+                                                    text = badgeLabel,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = badgeColor,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                        }
+                                    }
                                     val sizePrefix = if (node.isDirectory) "${node.childCount} items" else "${node.sizeBytes} bytes"
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1730,7 +1789,7 @@ private fun TeamFilesTab(
                                             Box(
                                                 modifier = Modifier
                                                     .size(5.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(OrqenShapes.StatusIndicator)
                                                     .background(freshnessColor),
                                             )
                                             Text(
@@ -1993,7 +2052,9 @@ private fun TeamTerminalTab(
                                 }
                             },
                             enabled = cmdInput.isNotBlank() && !isRunning,
-                            modifier = Modifier.background(PocketOrange, CircleShape),
+                            modifier = Modifier
+                                .clip(OrqenShapes.IconMedium)
+                                .background(PocketOrange, OrqenShapes.IconMedium),
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run", tint = Color.White)
                         }
@@ -2280,7 +2341,7 @@ private fun TeamDualPreviewTab(
                     Box(
                         modifier = Modifier
                             .size(8.dp)
-                            .clip(CircleShape)
+                            .clip(OrqenShapes.StatusIndicator)
                             .background(
                                 if (liveReloadEnabled) OrqenSemanticColors.Success.copy(alpha = liveDotAlpha)
                                 else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
@@ -2433,7 +2494,7 @@ private fun TeamDualPreviewTab(
                                                 modifier = Modifier
                                                     .width(64.dp)
                                                     .height(10.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(RoundedCornerShape(5.dp))
                                                     .background(Color(0xFF161F29)),
                                             )
                                             Text(
@@ -2498,7 +2559,7 @@ private fun TeamDualPreviewTab(
                                                     Modifier
                                                         .width(64.dp)
                                                         .height(6.dp)
-                                                        .clip(CircleShape)
+                                                        .clip(RoundedCornerShape(3.dp))
                                                         .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)),
                                                 )
                                             }

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -896,7 +895,7 @@ fun AgentCard(
                     Box(
                         modifier = Modifier
                             .size(36.dp)
-                            .clip(CircleShape)
+                            .clip(OrqenShapes.IconMedium)
                             .background(activityColor.copy(alpha = 0.2f)),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -957,7 +956,7 @@ fun AgentCard(
                                 Box(
                                     modifier = Modifier
                                         .size(8.dp)
-                                        .clip(CircleShape)
+                                        .clip(OrqenShapes.StatusIndicator)
                                         .background(connColor),
                                 )
                             }
@@ -1005,7 +1004,7 @@ fun AgentCard(
                 Box(
                     modifier = Modifier
                         .size(8.dp)
-                        .clip(CircleShape)
+                        .clip(OrqenShapes.StatusIndicator)
                         .background(activityColor),
                 )
                 Spacer(Modifier.width(8.dp))

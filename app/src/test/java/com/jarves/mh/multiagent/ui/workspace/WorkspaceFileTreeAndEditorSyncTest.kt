@@ -228,4 +228,74 @@ class WorkspaceFileTreeAndEditorSyncTest {
             assertFalse("UI label must not contain emojis: $label", hasEmoji)
         }
     }
+
+    @Test
+    fun `top-level collapsed folder bubbles recursive lastModifiedMs from deeply nested file`() {
+        val workspace = tempFolder.newFolder("ws-recursive-mtime")
+        val topDir = File(workspace, "app").apply { mkdirs() }
+        val deepDir = File(topDir, "src/main/java/com/example").apply { mkdirs() }
+        val deepFile = File(deepDir, "Feature.kt").apply { writeText("class Feature") }
+
+        val oldTime = 1_700_000_000_000L
+        val recentTime = 1_700_050_000_000L
+        topDir.setLastModified(oldTime)
+        File(topDir, "src").setLastModified(oldTime)
+        File(topDir, "src/main").setLastModified(oldTime)
+        File(topDir, "src/main/java").setLastModified(oldTime)
+        deepDir.setLastModified(oldTime)
+        deepFile.setLastModified(recentTime)
+
+        // Load tree with ALL folders collapsed
+        val snapshot = WorkspaceFileTreeLoader.loadVisibleTree(
+            workspaceDir = workspace,
+            expandedDirs = emptyList(),
+        )
+        val topNode = snapshot.nodes.firstOrNull { it.relPath == "app" }
+        assertNotNull("Top-level folder 'app' must be present", topNode)
+        assertEquals(
+            "Top-level folder lastModifiedMs must bubble up from deeply nested child file",
+            recentTime,
+            topNode!!.lastModifiedMs,
+        )
+        assertEquals(
+            "app/src/main/java/com/example/Feature.kt",
+            topNode.latestModifiedDescendantRelPath,
+        )
+        assertTrue(WorkspaceFileTreeLoader.isRecentlyModified(topNode.lastModifiedMs, nowMs = recentTime + 60_000L))
+        assertFalse(WorkspaceFileTreeLoader.isRecentlyModified(oldTime, nowMs = recentTime + 60_000L))
+    }
+
+    @Test
+    fun `countModifiedDescendants matches nested git changes without prefix collisions`() {
+        val changes = listOf(
+            LocalGitFileChange(
+                relPath = "app/src/main/java/Main.kt",
+                changeType = LocalGitChangeType.MODIFIED,
+                isStaged = false,
+                isUnstaged = true,
+            ),
+            LocalGitFileChange(
+                relPath = "app/build.gradle.kts",
+                changeType = LocalGitChangeType.MODIFIED,
+                isStaged = true,
+                isUnstaged = false,
+            ),
+            LocalGitFileChange(
+                relPath = "app2/README.md",
+                changeType = LocalGitChangeType.ADDED,
+                isStaged = true,
+                isUnstaged = false,
+            ),
+            LocalGitFileChange(
+                relPath = "docs/guide.md",
+                changeType = LocalGitChangeType.UNTRACKED,
+                isStaged = false,
+                isUnstaged = true,
+            ),
+        )
+        assertEquals(2, WorkspaceFileTreeLoader.countModifiedDescendants("app", changes))
+        assertEquals(1, WorkspaceFileTreeLoader.countModifiedDescendants("app2", changes))
+        assertEquals(1, WorkspaceFileTreeLoader.countModifiedDescendants("docs", changes))
+        assertEquals(0, WorkspaceFileTreeLoader.countModifiedDescendants("gradle", changes))
+    }
 }

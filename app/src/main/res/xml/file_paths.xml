@@ -3,5 +3,6 @@
     <files-path name="workspaces" path="workspaces/" />
     <files-path name="team_workspaces" path="team_workspaces/" />
     <files-path name="updates" path="updates/" />
+    <files-path name="downloads" path="downloads/" />
     <cache-path name="camera" path="camera/" />
 </paths>

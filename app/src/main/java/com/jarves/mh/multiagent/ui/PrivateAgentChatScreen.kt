@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -58,7 +57,7 @@ fun PrivateAgentChatScreen(
                         Box(
                             modifier = Modifier
                                 .size(32.dp)
-                                .clip(CircleShape)
+                                .clip(OrqenShapes.IconMedium)
                                 .background(activityColor.copy(alpha = 0.2f)),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -174,7 +173,7 @@ fun PrivateAgentChatScreen(
                         enabled = inputText.isNotBlank(),
                         modifier = Modifier
                             .size(44.dp)
-                            .clip(CircleShape)
+                            .clip(OrqenShapes.IconMedium)
                             .background(if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant),
                     ) {
                         Icon(

@@ -13,6 +13,12 @@ data class WorkspaceFileNode(
     val childCount: Int,
     val sizeBytes: Long,
     val lastModifiedMs: Long,
+    val latestModifiedDescendantRelPath: String? = null,
+)
+
+data class DirectoryModificationSummary(
+    val latestModifiedMs: Long,
+    val latestModifiedRelPath: String?,
 )
 
 data class WorkspaceTreeSnapshot(
@@ -32,6 +38,87 @@ data class WorkspaceTreeSnapshot(
 object WorkspaceFileTreeLoader {
     const val DEFAULT_PAGE_SIZE: Int = 200
     const val MAX_TREE_DEPTH: Int = 32
+    const val RECENTLY_MODIFIED_WINDOW_MS: Long = 15L * 60_000L
+
+    fun isRecentlyModified(
+        lastModifiedMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = RECENTLY_MODIFIED_WINDOW_MS,
+    ): Boolean {
+        if (lastModifiedMs <= 0L) return false
+        val diff = nowMs - lastModifiedMs
+        return diff in 0L..windowMs
+    }
+
+    /**
+     * Counts how many local Git-modified files live under [folderRelPath] (recursively).
+     */
+    fun countModifiedDescendants(
+        folderRelPath: String,
+        changes: List<LocalGitFileChange>,
+    ): Int {
+        val normalizedFolder = folderRelPath.replace('\\', '/').trim('/')
+        if (normalizedFolder.isEmpty() || changes.isEmpty()) return 0
+        val prefix = "$normalizedFolder/"
+        return changes.count { change ->
+            val p = change.relPath.replace('\\', '/').trimStart('/')
+            p == normalizedFolder || p.startsWith(prefix)
+        }
+    }
+
+    /**
+     * Recursively computes the latest modification timestamp across [dir] and all non-ignored
+     * nested descendants so top-level folders accurately reflect edits made deep inside them.
+     */
+    fun computeRecursiveLastModified(
+        workspaceRoot: File,
+        dir: File,
+        ignoredDirs: Set<String> = LocalWorkspaceFileWatcher.DEFAULT_IGNORED_DIRS,
+        ignoredFiles: Set<String> = LocalWorkspaceFileWatcher.DEFAULT_IGNORED_FILES,
+        maxDepth: Int = MAX_TREE_DEPTH,
+        currentDepth: Int = 0,
+        cache: MutableMap<String, DirectoryModificationSummary>? = null,
+    ): DirectoryModificationSummary {
+        val key = dir.path
+        cache?.get(key)?.let { return it }
+
+        var latestMs = dir.lastModified()
+        var latestRel: String? = null
+        if (dir.isDirectory && currentDepth < maxDepth) {
+            val children = dir.listFiles()
+                ?.filter { !shouldIgnoreEntry(it, ignoredDirs, ignoredFiles) }
+                .orEmpty()
+            for (child in children) {
+                if (child.isDirectory) {
+                    val nested = computeRecursiveLastModified(
+                        workspaceRoot = workspaceRoot,
+                        dir = child,
+                        ignoredDirs = ignoredDirs,
+                        ignoredFiles = ignoredFiles,
+                        maxDepth = maxDepth,
+                        currentDepth = currentDepth + 1,
+                        cache = cache,
+                    )
+                    if (nested.latestModifiedMs > latestMs) {
+                        latestMs = nested.latestModifiedMs
+                        latestRel = nested.latestModifiedRelPath ?: resolveRelativePath(workspaceRoot, child)
+                    }
+                } else {
+                    val m = child.lastModified()
+                    if (m > latestMs) {
+                        latestMs = m
+                        latestRel = resolveRelativePath(workspaceRoot, child)
+                    }
+                }
+            }
+        }
+        val summary = DirectoryModificationSummary(
+            latestModifiedMs = latestMs,
+            latestModifiedRelPath = latestRel,
+        )
+        cache?.put(key, summary)
+        return summary
+    }
 
     fun resolveRelativePath(workspaceDir: File, file: File): String {
         val rootCanonical = runCatching { workspaceDir.canonicalFile }.getOrDefault(workspaceDir)
@@ -116,6 +203,7 @@ object WorkspaceFileTreeLoader {
         val expandedSet = validExpanded.toSet()
 
         val nodes = ArrayList<WorkspaceFileNode>(minOf(effectiveLimit, 256))
+        val dirModCache = HashMap<String, DirectoryModificationSummary>(64)
         var totalVisibleCount = 0
 
         fun collect(dir: File, depth: Int) {
@@ -135,15 +223,18 @@ object WorkspaceFileTreeLoader {
                     } else {
                         emptyList()
                     }
-                    val dirLatestMod = if (isDir) {
-                        var latest = child.lastModified()
-                        for (grandChild in immediateChildren) {
-                            val m = grandChild.lastModified()
-                            if (m > latest) latest = m
-                        }
-                        latest
+                    val recursiveSummary = if (isDir) {
+                        computeRecursiveLastModified(
+                            workspaceRoot = root,
+                            dir = child,
+                            ignoredDirs = ignoredDirs,
+                            ignoredFiles = ignoredFiles,
+                            maxDepth = maxDepth,
+                            currentDepth = depth,
+                            cache = dirModCache,
+                        )
                     } else {
-                        child.lastModified()
+                        null
                     }
                     nodes += WorkspaceFileNode(
                         file = child,
@@ -153,7 +244,8 @@ object WorkspaceFileTreeLoader {
                         depth = depth,
                         childCount = immediateChildren.size,
                         sizeBytes = if (isDir) 0L else child.length(),
-                        lastModifiedMs = dirLatestMod,
+                        lastModifiedMs = recursiveSummary?.latestModifiedMs ?: child.lastModified(),
+                        latestModifiedDescendantRelPath = recursiveSummary?.latestModifiedRelPath,
                     )
                 }
                 if (isDir && rel in expandedSet) {
@@ -190,6 +282,7 @@ object WorkspaceFileTreeLoader {
         if (!root.isDirectory) return emptyList()
 
         val results = mutableListOf<WorkspaceFileNode>()
+        val dirModCache = HashMap<String, DirectoryModificationSummary>(32)
         fun visit(dir: File, depth: Int) {
             if (depth > maxDepth || results.size >= maxResults) return
             val children = dir.listFiles()
@@ -207,6 +300,19 @@ object WorkspaceFileTreeLoader {
                     } else {
                         0
                     }
+                    val recursiveSummary = if (isDir) {
+                        computeRecursiveLastModified(
+                            workspaceRoot = root,
+                            dir = child,
+                            ignoredDirs = ignoredDirs,
+                            ignoredFiles = ignoredFiles,
+                            maxDepth = maxDepth,
+                            currentDepth = depth,
+                            cache = dirModCache,
+                        )
+                    } else {
+                        null
+                    }
                     results += WorkspaceFileNode(
                         file = child,
                         relPath = rel,
@@ -215,7 +321,8 @@ object WorkspaceFileTreeLoader {
                         depth = depth,
                         childCount = count,
                         sizeBytes = if (isDir) 0L else child.length(),
-                        lastModifiedMs = child.lastModified(),
+                        lastModifiedMs = recursiveSummary?.latestModifiedMs ?: child.lastModified(),
+                        latestModifiedDescendantRelPath = recursiveSummary?.latestModifiedRelPath,
                     )
                 }
                 if (isDir) {

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -26,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarves.mh.multiagent.ui.OrqenSemanticColors
+import com.jarves.mh.multiagent.ui.OrqenShapes
 import com.jarves.mh.ui.theme.OrqenObsidian
 import com.jarves.mh.ui.theme.PocketOrange
 import java.text.SimpleDateFormat
@@ -88,7 +88,7 @@ fun WorkspaceSyncStatusBar(
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .clip(CircleShape)
+                    .clip(OrqenShapes.StatusIndicator)
                     .background(modeColor),
             )
             Column(Modifier.weight(1f)) {
@@ -104,7 +104,7 @@ fun WorkspaceSyncStatusBar(
                     )
                     if (timeLabel.isNotBlank()) {
                         Text(
-                            text = "Local · $timeLabel",
+                            text = "Local Primary · $timeLabel",
                             fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -129,7 +129,7 @@ fun WorkspaceSyncStatusBar(
                 else -> "${gitStatus.branch} · Clean"
             }
             Surface(
-                shape = RoundedCornerShape(999.dp),
+                shape = OrqenShapes.Badge,
                 color = gitColor.copy(alpha = 0.14f),
                 border = BorderStroke(0.8.dp, gitColor.copy(alpha = 0.45f)),
                 modifier = Modifier.clickable(onClick = onOpenGitStatus),

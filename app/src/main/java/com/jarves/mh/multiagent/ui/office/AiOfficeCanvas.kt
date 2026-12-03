@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -328,7 +327,7 @@ fun AiOfficeCanvas(
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
-                                    .clip(CircleShape)
+                                    .clip(RoundedCornerShape(2.dp))
                                     .background(accent),
                             )
                             Text(
@@ -399,7 +398,7 @@ fun AiOfficeCanvas(
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
-                                    .clip(CircleShape)
+                                    .clip(RoundedCornerShape(2.dp))
                                     .background(statusColor),
                             )
                             Text(

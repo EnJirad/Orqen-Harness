@@ -1147,7 +1147,7 @@ private fun SettingsAccordion(
                         Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                         if (showDot) {
                             Spacer(Modifier.width(6.dp))
-                            Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.error, CircleShape))
+                            Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.error, RoundedCornerShape(3.dp)))
                         }
                     }
                     Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1325,7 +1325,7 @@ private fun ConnectionSettings(
                     ApiPingStatus.FAILED -> MaterialTheme.colorScheme.error
                     ApiPingStatus.PINGING -> PocketOrange
                     ApiPingStatus.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
-                }, CircleShape,
+                }, RoundedCornerShape(3.dp),
             ))
             Spacer(Modifier.width(9.dp))
             Column(Modifier.weight(1f)) {

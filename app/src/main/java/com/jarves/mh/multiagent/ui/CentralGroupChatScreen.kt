@@ -28,7 +28,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -121,6 +120,9 @@ fun CentralGroupChatScreen(
     onPushToGit: ((gitUrl: String?, apiKey: String?) -> Unit)? = null,
     onInstallApk: ((String) -> Unit)? = null,
     onDownloadApk: ((String) -> Unit)? = null,
+    apkDeliveryState: ApkDeliveryUiState? = null,
+    onRetryApkDelivery: (() -> Unit)? = null,
+    onDismissApkDelivery: (() -> Unit)? = null,
     onOpenPreview: (() -> Unit)? = null,
     onOpenFile: ((String) -> Unit)? = null,
     draftConversationKey: String = "",
@@ -547,7 +549,7 @@ fun CentralGroupChatScreen(
                                     )
                                 }
                                 else -> {
-                                    Box(Modifier.size(8.dp).clip(CircleShape).background(bannerFg))
+                                    Box(Modifier.size(8.dp).clip(OrqenShapes.StatusIndicator).background(bannerFg))
                                 }
                             }
                             Text(
@@ -658,7 +660,7 @@ fun CentralGroupChatScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .size(7.dp)
-                                                    .clip(CircleShape)
+                                                    .clip(OrqenShapes.StatusIndicator)
                                                     .background(
                                                         if (parallelSwarmEnabled) OrqenSemanticColors.Success
                                                         else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
@@ -796,6 +798,18 @@ fun CentralGroupChatScreen(
                 }
             }
 
+            // Live post-push GitHub Actions APK Build & Download Delivery Card
+            if (apkDeliveryState != null && apkDeliveryState.phase != ApkDeliveryPhase.IDLE) {
+                ApkDeliveryStatusCard(
+                    state = apkDeliveryState,
+                    onInstallApk = onInstallApk,
+                    onDownloadApk = onDownloadApk,
+                    onRetry = onRetryApkDelivery,
+                    onDismiss = onDismissApkDelivery,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+            }
+
             // Quick Mention Bar (Shows ONLY actual agents in this team with their custom names & distinct colors!)
             if (agents.isNotEmpty()) {
                 LazyRow(
@@ -831,7 +845,7 @@ fun CentralGroupChatScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(8.dp)
-                                        .clip(CircleShape)
+                                        .clip(OrqenShapes.StatusIndicator)
                                         .background(slotColor),
                                 )
                             },
@@ -997,7 +1011,7 @@ fun CentralGroupChatScreen(
                                             .align(Alignment.TopEnd)
                                             .padding(2.dp)
                                             .size(18.dp)
-                                            .clip(CircleShape)
+                                            .clip(OrqenShapes.IconTiny)
                                             .background(Color.Black.copy(alpha = 0.7f))
                                             .clickable { selectedImageUris = selectedImageUris.filterNot { it == uri } },
                                         contentAlignment = Alignment.Center,
@@ -1175,9 +1189,14 @@ fun CentralGroupChatScreen(
                                 IconButton(
                                     onClick = { showUploadSheet = true },
                                     modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)),
+                                        .size(38.dp)
+                                        .clip(OrqenShapes.IconMedium)
+                                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f))
+                                        .border(
+                                            width = 0.8.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                            shape = OrqenShapes.IconMedium,
+                                        ),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.AttachFile,
@@ -1211,11 +1230,16 @@ fun CentralGroupChatScreen(
                                     },
                                     enabled = canSend,
                                     modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
+                                        .size(38.dp)
+                                        .clip(OrqenShapes.IconMedium)
                                         .background(
                                             if (canSend) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                            else MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                        )
+                                        .border(
+                                            width = if (canSend) 0.dp else 0.8.dp,
+                                            color = if (canSend) Color.Transparent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                            shape = OrqenShapes.IconMedium,
                                         ),
                                 ) {
                                     Icon(
@@ -1268,7 +1292,7 @@ internal fun BouncingWaveDots(
                 modifier = Modifier
                     .offset(y = offsetState.value.dp)
                     .size(dotSize)
-                    .clip(CircleShape)
+                    .clip(OrqenShapes.StatusIndicator)
                     .background(color),
             )
         }
@@ -1585,7 +1609,7 @@ private fun AiStreamingBubble(
             )
             if (onStop != null) {
                 Surface(
-                    shape = CircleShape,
+                    shape = OrqenShapes.IconSmall,
                     color = scheme.error.copy(alpha = 0.12f),
                     border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
                     modifier = Modifier
@@ -1691,7 +1715,7 @@ private fun AiTypingWaveBubble(
             Spacer(Modifier.weight(1f))
             if (onCancel != null) {
                 Surface(
-                    shape = CircleShape,
+                    shape = OrqenShapes.IconSmall,
                     color = scheme.error.copy(alpha = 0.12f),
                     border = BorderStroke(0.75.dp, scheme.error.copy(alpha = 0.45f)),
                     modifier = Modifier
@@ -2203,93 +2227,104 @@ fun GroupChatBubble(
                 }
             }
 
-            // Top collapse control when a long message is expanded so user never has to scroll past hundreds of lines to collapse it
-            if (isLongMessage && messageExpanded) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = scheme.surfaceContainer,
-                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button) { messageExpanded = false },
-                ) {
-                    Row(
+            val isCompletionReport = !isUser && message.messageType == GroupMessageType.COMPLETION_REPORT
+            if (isCompletionReport) {
+                val parsedSummary = remember(message.id, message.text, mentionedFiles) {
+                    parseCompletionSummary(message.text, extraPaths = mentionedFiles)
+                }
+                TaskCompletionSummaryCard(
+                    summary = parsedSummary,
+                    onOpenFile = onOpenFile,
+                )
+            } else {
+                // Top collapse control when a long message is expanded so user never has to scroll past hundreds of lines to collapse it
+                if (isLongMessage && messageExpanded) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = scheme.surfaceContainer,
+                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
+                            .heightIn(min = 40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { messageExpanded = false },
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowUp,
-                            contentDescription = "ย่อข้อความ",
-                            tint = if (isUser) scheme.onSurfaceVariant else agentColor,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "ย่อข้อความ",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isUser) scheme.onSurfaceVariant else agentColor,
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowUp,
+                                contentDescription = "ย่อข้อความ",
+                                tint = if (isUser) scheme.onSurfaceVariant else agentColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "ย่อข้อความ",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isUser) scheme.onSurfaceVariant else agentColor,
+                            )
+                        }
                     }
                 }
-            }
 
-            androidx.compose.foundation.text.ClickableText(
-                text = formattedText,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
-                    color = scheme.onSurface,
-                ),
-                onClick = { offset ->
-                    val fileAnn = formattedText.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset).firstOrNull()
-                    if (fileAnn != null && onOpenFile != null) {
-                        onOpenFile(fileAnn.item)
-                    }
-                },
-            )
+                androidx.compose.foundation.text.ClickableText(
+                    text = formattedText,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                        color = scheme.onSurface,
+                    ),
+                    onClick = { offset ->
+                        val fileAnn = formattedText.getStringAnnotations(tag = "FILE_LINK", start = offset, end = offset).firstOrNull()
+                        if (fileAnn != null && onOpenFile != null) {
+                            onOpenFile(fileAnn.item)
+                        }
+                    },
+                )
 
-            // Auto-collapse expand/collapse bar for long messages (reliable 40dp+ touch target)
-            if (isLongMessage) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = scheme.surfaceContainer,
-                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button) { messageExpanded = !messageExpanded },
-                ) {
-                    Row(
+                // Auto-collapse expand/collapse bar for long messages (reliable 40dp+ touch target)
+                if (isLongMessage) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = scheme.surfaceContainer,
+                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
+                            .heightIn(min = 40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { messageExpanded = !messageExpanded },
                     ) {
-                        Icon(
-                            imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                            contentDescription = if (messageExpanded) "ย่อข้อความ" else "ดูเพิ่มเติม",
-                            tint = if (isUser) scheme.onSurfaceVariant else agentColor,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = if (messageExpanded) {
-                                "ย่อข้อความ"
-                            } else if (hiddenLineCount > 0) {
-                                "ดูเพิ่มเติม (+$hiddenLineCount บรรทัด)"
-                            } else {
-                                "ดูข้อความเต็ม (${message.text.length} ตัวอักษร)"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isUser) scheme.onSurfaceVariant else agentColor,
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (messageExpanded) "ย่อข้อความ" else "ดูเพิ่มเติม",
+                                tint = if (isUser) scheme.onSurfaceVariant else agentColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (messageExpanded) {
+                                    "ย่อข้อความ"
+                                } else if (hiddenLineCount > 0) {
+                                    "ดูเพิ่มเติม (+$hiddenLineCount บรรทัด)"
+                                } else {
+                                    "ดูข้อความเต็ม (${message.text.length} ตัวอักษร)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isUser) scheme.onSurfaceVariant else agentColor,
+                            )
+                        }
                     }
                 }
             }
@@ -2338,14 +2373,22 @@ fun GroupChatBubble(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Android,
-                                contentDescription = "APK",
-                                tint = Color(0xFF6B8F78),
-                                modifier = Modifier.size(22.dp),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(OrqenShapes.IconMedium)
+                                    .background(Color(0xFF6B8F78).copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Android,
+                                    contentDescription = "APK",
+                                    tint = Color(0xFF6B8F78),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     text = apkFile.name,
@@ -2488,37 +2531,35 @@ private fun extractMentionedFiles(message: GroupChatMessage): List<String> {
     return found.take(8)
 }
 
-private fun stripMarkdownAndLinksForHumans(raw: String): Pair<String, Map<String, String>> {
-    // Track display basename -> real relative path so tapping ANY highlighted filename opens the exact file!
+internal fun stripMarkdownAndLinksForHumans(raw: String): Pair<String, Map<String, String>> {
+    // Track display path -> real relative path so tapping ANY highlighted path opens the exact file!
     val fileTargetMap = linkedMapOf<String, String>()
 
-    // 1. Replace markdown file links like [swift-build.gradle.kts](file:///workspace/swift-build.gradle.kts)
-    //    or bare (file:///workspace/...) with just the clean basename!
+    // 1. Replace markdown file links like [ReviewProtocol.kt](file:///workspace/<id>/app/src/.../ReviewProtocol.kt)
+    //    or bare (file:///workspace/...) with clean relative folder/folder/file paths!
     val mdFileLinkRegex = Regex("""\[([^\]]+)\]\(file:///[^)]+\)""")
     var text = mdFileLinkRegex.replace(raw) { match ->
         val fullMatch = match.value
         val pathPart = fullMatch.substringAfter("file:///").substringBefore(")").substringBefore("#")
-        val cleanRel = pathPart.removePrefix("workspace/").substringAfter("/", pathPart)
-        val display = match.groupValues[1].substringAfterLast('/').trim()
-        if (display.isNotBlank()) fileTargetMap[display] = cleanRel
+        val cleanRel = pathPart.removePrefix("workspace/").substringAfter("/", pathPart).trimStart('/')
+        val display = cleanRel.ifBlank { match.groupValues[1].trim() }
+        if (display.isNotBlank()) fileTargetMap[display] = cleanRel.ifBlank { display }
         display
     }
     val bareFileUriRegex = Regex("""\(?file:///([^\s)]+)\)?""")
     text = bareFileUriRegex.replace(text) { match ->
         val rawPath = match.groupValues[1].substringBefore("#")
-        val cleanRel = rawPath.removePrefix("workspace/").substringAfter("/", rawPath)
-        val base = rawPath.substringAfterLast('/').trim()
-        if (base.isNotBlank()) fileTargetMap[base] = cleanRel
-        base
+        val cleanRel = rawPath.removePrefix("workspace/").substringAfter("/", rawPath).trimStart('/')
+        val display = cleanRel.ifBlank { rawPath.substringAfterLast('/').trim() }
+        if (display.isNotBlank()) fileTargetMap[display] = cleanRel.ifBlank { display }
+        display
     }
 
-    // 2. Simplify verbose nested paths like ".ai/automation-reports/plugin-ecosystem-audit.md" -> "plugin-ecosystem-audit.md"
-    val deepPathRegex = Regex("""(?<![:/\w])((?:\.?[A-Za-z0-9_.-]+/){2,}([A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}))""")
-    text = deepPathRegex.replace(text) { match ->
+    // 2. Preserve relative folder/folder/file paths intact so the Owner always sees exact file locations
+    val relPathRegex = Regex("""(?<![:/\w])((?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})""")
+    relPathRegex.findAll(text).forEach { match ->
         val full = match.groupValues[1]
-        val base = match.groupValues[2]
-        fileTargetMap.putIfAbsent(base, full)
-        base
+        fileTargetMap.putIfAbsent(full, full)
     }
 
     // 3. Remove distracting raw markdown symbols (###, ##, #, ***, **, backticks, horizontal rules ---)

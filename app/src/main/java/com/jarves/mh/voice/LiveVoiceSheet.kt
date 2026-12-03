@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -114,7 +113,7 @@ fun LiveVoiceSheet(
                     Box(
                         modifier = Modifier
                             .size(10.dp)
-                            .clip(CircleShape)
+                            .clip(RoundedCornerShape(3.dp))
                             .background(stateColor(uiState.state)),
                     )
                     Column {
@@ -135,7 +134,7 @@ fun LiveVoiceSheet(
                     onClick = onDisconnect,
                     modifier = Modifier
                         .size(36.dp)
-                        .clip(CircleShape)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                 ) {
                     Icon(
@@ -239,7 +238,7 @@ fun LiveVoiceSheet(
                 // Mic Mute Toggle
                 OutlinedButton(
                     onClick = onToggleMute,
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.size(54.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
                 ) {
@@ -273,7 +272,7 @@ fun LiveVoiceSheet(
                 // End Call Button
                 Button(
                     onClick = onDisconnect,
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                     modifier = Modifier.size(54.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp),
@@ -328,7 +327,7 @@ private fun VoiceVisualizer(
             modifier = Modifier
                 .size(130.dp)
                 .scale(scale)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(30.dp))
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
@@ -344,9 +343,9 @@ private fun VoiceVisualizer(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(90.dp)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(24.dp))
                 .background(stateColor(state))
-                .border(2.dp, Color.White.copy(alpha = 0.4f), CircleShape),
+                .border(2.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(24.dp)),
         ) {
             when (state) {
                 LiveVoiceState.SPEAKING -> {
@@ -411,7 +410,7 @@ private fun StateBadge(state: LiveVoiceState, toolCall: String?) {
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .clip(CircleShape)
+                    .clip(RoundedCornerShape(3.dp))
                     .background(stateColor(state)),
             )
             Text(

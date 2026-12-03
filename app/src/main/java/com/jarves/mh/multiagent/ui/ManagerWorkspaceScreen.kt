@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -379,9 +378,14 @@ private fun ManagerStatusTab(
     ) {
         // Section 1: ภาพรวมงานและสถานะทีม (Human-readable Project Overview & Progress)
         item {
+            val isCompletedSnapshot = activeSnapshot?.status == SupervisorOperationalStatus.COMPLETED
             OrqenSectionHeader(
                 title = "ภาพรวมโปรเจกต์และการสั่งงาน",
-                subtitle = if (isTeamRunning) "ทีมกำลังทำงาน" else "พร้อมรับคำสั่ง",
+                subtitle = when {
+                    isCompletedSnapshot -> "งานล่าสุดเสร็จสมบูรณ์แล้ว"
+                    isTeamRunning -> "ทีมกำลังทำงาน"
+                    else -> "พร้อมรับคำสั่ง"
+                },
             )
         }
         item {
@@ -407,7 +411,7 @@ private fun ManagerStatusTab(
                             if (isTeamRunning && activeSnapshot?.status != SupervisorOperationalStatus.COMPLETED) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = statusColor)
                             } else {
-                                Box(Modifier.size(10.dp).clip(CircleShape).background(statusColor))
+                                Box(Modifier.size(10.dp).clip(OrqenShapes.StatusIndicator).background(statusColor))
                             }
                             Text(statusHeadline, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = statusColor)
                         }
@@ -431,10 +435,10 @@ private fun ManagerStatusTab(
                     ) {
                         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                text = if (!activeSnapshot?.activeAgentName.isNullOrBlank()) {
-                                    "กำลังดำเนินการโดย: ${activeSnapshot!!.activeAgentName}"
-                                } else {
-                                    "สถานะล่าสุด"
+                                text = when {
+                                    activeSnapshot?.status == SupervisorOperationalStatus.COMPLETED -> "สรุปผลการทำงานล่าสุด"
+                                    !activeSnapshot?.activeAgentName.isNullOrBlank() -> "กำลังดำเนินการโดย: ${activeSnapshot!!.activeAgentName}"
+                                    else -> "สถานะล่าสุด"
                                 },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -615,7 +619,7 @@ private fun ManagerStatusTab(
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
-                                    .clip(CircleShape)
+                                    .clip(OrqenShapes.StatusIndicator)
                                     .background(if (isConnected) OrqenSemanticColors.Success else OrqenSemanticColors.Error),
                             )
                             Text(

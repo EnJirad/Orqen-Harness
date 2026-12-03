@@ -561,7 +561,7 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
-                                .clip(CircleShape)
+                                .clip(RoundedCornerShape(3.dp))
                                 .background(MaterialTheme.colorScheme.primary),
                         )
                         Icon(
@@ -2227,7 +2227,7 @@ private fun StartupLoadingScreen(
                                     Color.Transparent,
                                 ),
                             ),
-                            shape = CircleShape,
+                            shape = RoundedCornerShape(22.dp),
                         ),
                 )
                 BrandMark(
@@ -3986,7 +3986,7 @@ private fun ProviderCredentialsStep(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.provider_step_of, 3, 3), color = PocketOrange, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 Spacer(Modifier.weight(1f))
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = CircleShape) {
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Key, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(6.dp))
@@ -4147,7 +4147,7 @@ private fun ClaudeSubscriptionCredentialsStep(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.provider_step_of, 3, 3), color = PocketOrange, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 Spacer(Modifier.weight(1f))
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = CircleShape) {
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Key, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(6.dp))
@@ -4425,7 +4425,7 @@ private fun ProjectsScreen(
                         border = BorderStroke(1.dp, PocketOrange.copy(alpha = 0.45f)),
                     ) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Surface(shape = CircleShape, color = PocketOrange.copy(alpha = 0.18f), modifier = Modifier.size(46.dp)) {
+                            Surface(shape = RoundedCornerShape(14.dp), color = PocketOrange.copy(alpha = 0.18f), modifier = Modifier.size(46.dp)) {
                                 Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Download, null, tint = PocketOrange) }
                             }
                             Spacer(Modifier.width(12.dp))
@@ -4544,7 +4544,7 @@ private fun ProjectsScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Surface(
-                                shape = CircleShape,
+                                shape = RoundedCornerShape(16.dp),
                                 color = PocketOrange.copy(alpha = 0.15f),
                                 modifier = Modifier.size(56.dp),
                             ) {
@@ -6230,7 +6230,7 @@ private fun ProfessionalAndroidOverview(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Surface(
                             modifier = Modifier.size(54.dp),
-                            shape = CircleShape,
+                            shape = RoundedCornerShape(16.dp),
                             color = when {
                                 state.androidBuildStage == AndroidBuildStage.FAILED -> MaterialTheme.colorScheme.errorContainer
                                 apk?.stale == true -> PocketOrange.copy(alpha = 0.18f)
@@ -7236,7 +7236,7 @@ private fun ChatTab(
                                 )
                             }
                         },
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(12.dp),
                     shadowElevation = 4.dp,
                     color = MaterialTheme.colorScheme.surfaceVariant,
                 ) {
@@ -7390,7 +7390,10 @@ private fun ChatTab(
                             IconButton(
                                 onClick = { attachMenuOpen = true },
                                 enabled = pendingAttachments.size < 5,
-                                modifier = Modifier.size(40.dp),
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.AttachFile,
@@ -7457,9 +7460,10 @@ private fun ChatTab(
                             Box(
                                 modifier = Modifier
                                     .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(
                                         color = MaterialTheme.colorScheme.error,
-                                        shape = CircleShape,
+                                        shape = RoundedCornerShape(12.dp),
                                     )
                                     .clickable(onClick = onStop),
                                 contentAlignment = Alignment.Center,
@@ -7477,9 +7481,10 @@ private fun ChatTab(
                             Box(
                                 modifier = Modifier
                                     .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(
                                         color = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                        shape = CircleShape,
+                                        shape = RoundedCornerShape(12.dp),
                                     )
                                     .clickable(
                                         enabled = canSend,
@@ -8555,13 +8560,14 @@ private fun EmptyState(icon: ImageVector, title: String, body: String) {
 private fun BrandMark(modifier: Modifier = Modifier, compact: Boolean = false) {
     val size = if (compact) 32.dp else 52.dp
     val iconSize = if (compact) 18.dp else 28.dp
+    val cornerRadius = if (compact) 10.dp else 16.dp
 
     Box(
         modifier = modifier
             .size(size)
             .background(
                 color = MaterialTheme.colorScheme.primary,
-                shape = CircleShape,
+                shape = RoundedCornerShape(cornerRadius),
             ),
         contentAlignment = Alignment.Center,
     ) {

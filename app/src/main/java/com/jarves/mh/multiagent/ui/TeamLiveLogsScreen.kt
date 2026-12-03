@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -104,7 +103,7 @@ fun TeamLiveLogsScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Surface(
-                shape = CircleShape,
+                shape = OrqenShapes.IconMedium,
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier
                     .size(32.dp)
@@ -153,7 +152,7 @@ fun TeamLiveLogsScreen(
                     Box(
                         modifier = Modifier
                             .size(7.dp)
-                            .clip(CircleShape)
+                            .clip(OrqenShapes.StatusIndicator)
                             .background(if (isTeamRunning) Color(0xFF4ADE80) else Color(0xFF94A3B8)),
                     )
                     Text(
@@ -302,7 +301,7 @@ private fun LiveFilterChip(
                 Box(
                     modifier = Modifier
                         .size(6.dp)
-                        .clip(CircleShape)
+                        .clip(OrqenShapes.StatusIndicator)
                         .background(Color(0xFF4ADE80)),
                 )
             }
@@ -380,7 +379,7 @@ private fun AgentLiveLogCard(
                 Box(
                     modifier = Modifier
                         .size(10.dp)
-                        .clip(CircleShape)
+                        .clip(OrqenShapes.StatusIndicator)
                         .background(accent),
                 )
                 Column(modifier = Modifier.weight(1f)) {

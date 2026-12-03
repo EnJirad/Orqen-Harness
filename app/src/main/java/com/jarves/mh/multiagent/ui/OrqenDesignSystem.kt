@@ -44,6 +44,21 @@ object OrqenSpacing {
     val Xl = 24.dp
 }
 
+/**
+ * Canonical rounded-rectangle shapes used across all icon containers, chat action buttons,
+ * avatars, status indicators, and badges for a crisp, unified squircle aesthetic.
+ */
+object OrqenShapes {
+    val StatusIndicator = RoundedCornerShape(3.dp)
+    val IconTiny = RoundedCornerShape(6.dp)
+    val IconSmall = RoundedCornerShape(8.dp)
+    val IconMedium = RoundedCornerShape(12.dp)
+    val IconLarge = RoundedCornerShape(16.dp)
+    val IconHero = RoundedCornerShape(24.dp)
+    val Badge = RoundedCornerShape(10.dp)
+    val Chip = RoundedCornerShape(10.dp)
+}
+
 @Composable
 fun OrqenStatusBadge(
     label: String,
@@ -52,7 +67,7 @@ fun OrqenStatusBadge(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
+        shape = OrqenShapes.Badge,
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -183,7 +198,7 @@ fun OrqenFilterChipRow(
                 selected = selected,
                 onClick = { onSelect(key) },
                 label = { Text(label, fontSize = 11.5.sp) },
-                shape = RoundedCornerShape(999.dp),
+                shape = OrqenShapes.Chip,
             )
         }
     }

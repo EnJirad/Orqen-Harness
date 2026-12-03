@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -599,7 +598,7 @@ fun AiUniverse3DScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(5.dp)
-                                        .clip(CircleShape)
+                                        .clip(OrqenShapes.StatusIndicator)
                                         .background(
                                             when {
                                                 node.isError -> Color(0xFFEF4444)
@@ -1041,7 +1040,7 @@ fun Agent3DOrbAvatar(
     Box(
         modifier = Modifier
             .size(sizeDp)
-            .clip(CircleShape)
+            .clip(OrqenShapes.IconLarge)
             .background(
                 Brush.radialGradient(
                     colors = listOf(
@@ -1052,7 +1051,7 @@ fun Agent3DOrbAvatar(
                     ),
                 ),
             )
-            .border(1.2.dp, accent.copy(alpha = 0.85f), CircleShape),
+            .border(1.2.dp, accent.copy(alpha = 0.85f), OrqenShapes.IconLarge),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
