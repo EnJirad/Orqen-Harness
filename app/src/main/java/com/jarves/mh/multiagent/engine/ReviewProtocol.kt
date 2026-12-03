@@ -97,6 +97,31 @@ object ReviewProtocol {
         """^(REVIEW_REJECTED|CHANGES_REQUESTED)(?![\p{L}\p{N}_])""",
         RegexOption.IGNORE_CASE,
     )
+    /**
+     * Machine status tokens a reviewer legitimately writes *before* the verdict on the same line:
+     * `TESTS_PASSED — REVIEW_APPROVED`, `BUILD_OK: REVIEW_APPROVED`, `PASS REVIEW_APPROVED`.
+     *
+     * Real reviewers compose the closing line out of several verdict tokens, so requiring
+     * `REVIEW_APPROVED` to be the very first thing in the sentence reported a correct review as
+     * "mentioned REVIEW_APPROVED but never emitted it as a standalone verdict line" and looped the
+     * work back for rework.
+     *
+     * Only *passing* status tokens may be skipped, and only a pure run of them separated by
+     * punctuation/space. A prose mention ("TESTS_PASSED but the reviewer said REVIEW_APPROVED would
+     * be needed"), an instruction echo, and a self-contradicting `TESTS_FAILED — REVIEW_APPROVED`
+     * therefore stay uncredited (fail closed).
+     */
+    private const val OTHER_STATUS_TOKEN_WORDS =
+        "TESTS_PASSED|BUILD_OK|BUILD_PASSED|CI_GREEN|CI_PASSED" +
+            "|APK_BUILT|APK_READY|VERIFIED|PASSED|PASS|GREEN|DONE|OK"
+
+    private val LEADING_STATUS_TOKENS = Regex(
+        "^(?:[*`_>|\\-\\s]*(?:$OTHER_STATUS_TOKEN_WORDS)(?![\\p{L}\\p{N}_])" +
+            "[\\s*`_]*(?:[,;:/—–=|>→\\-]|\\s)[\\s*`_]*)+" +
+            "(?=[*`_]*(?:REVIEW_APPROVED|REVIEW_REJECTED|CHANGES_REQUESTED))",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val CLOSING_INLINE_DECORATION = Regex("""^[*`_]+""")
     private val REASON_SEPARATOR = Regex("""^[:—–-]\s*""")
     private val FENCED_BLOCK = Regex("```(?:json)?\\s*(.*?)```", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
@@ -195,6 +220,9 @@ object ReviewProtocol {
                 if (candidate.isEmpty()) continue
 
                 var body = candidate.replace(LEADING_DECORATION, "")
+                // `TESTS_PASSED — REVIEW_REJECTED: reason` is still an explicit rejection: drop the
+                // leading machine status tokens before looking for the rejection token.
+                body = stripLeadingStatusTokens(body)
                 val strippedLabel = body.replace(VERDICT_LABEL_PREFIX, "")
                 if (strippedLabel.length != body.length) {
                     body = strippedLabel.replace(LEADING_DECORATION, "")
@@ -238,7 +266,7 @@ object ReviewProtocol {
      * trailing conditional ("is not needed") is not.
      */
     private fun isStandaloneVerdict(sentence: String): Boolean {
-        val body = stripVerdictLabel(sentence)
+        val body = stripLeadingStatusTokens(stripVerdictLabel(sentence))
         if (body.length < VERDICT_TOKEN_LENGTH) return false
         if (!body.regionMatches(0, "REVIEW_APPROVED", 0, VERDICT_TOKEN_LENGTH, ignoreCase = true)) {
             return false
@@ -271,6 +299,18 @@ object ReviewProtocol {
     /** Drops leading `:`/`—`/`(`/decoration so a conditional tail is matched from its first word. */
     private fun stripNoteSeparator(rest: String): String =
         rest.trimStart(':', '—', '–', '-', '=', '→', '>', '(', ')', '*', '`', '_', ' ', '\t')
+
+    /**
+     * Drops a leading run of machine status tokens (`TESTS_PASSED — `, `BUILD_OK: `, `PASS `) so a
+     * composed closing line `TESTS_PASSED — REVIEW_APPROVED` still reads as the verdict token in
+     * verdict position. Only pure status tokens separated by punctuation/space are dropped; anything
+     * with real words in it fails to match and therefore stays a prose mention.
+     */
+    private fun stripLeadingStatusTokens(sentence: String): String {
+        val trimmed = sentence.trimStart()
+        val match = LEADING_STATUS_TOKENS.find(trimmed) ?: return trimmed
+        return trimmed.substring(match.range.last + 1).trimStart()
+    }
 
     /**
      * Stops the sentence at the reviewer's label so `Verdict: REVIEW_APPROVED`, `**Verdict**:

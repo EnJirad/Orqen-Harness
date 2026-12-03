@@ -187,6 +187,37 @@ class ReviewProtocolTest {
     }
 
     @Test
+    fun verdictComposedAfterStatusTokensIsAnApproval() {
+        val outputs = listOf(
+            "TESTS_PASSED — REVIEW_APPROVED",
+            "BUILD_OK: REVIEW_APPROVED",
+            "PASS REVIEW_APPROVED",
+            "TESTS_PASSED — BUILD_OK — REVIEW_APPROVED",
+        )
+        for (output in outputs) {
+            val parsed = ReviewProtocol.parse(output)
+            assertTrue("a composed closing line is still the verdict:\n$output", parsed.approved)
+            assertFalse("a composed closing line must not stay blocked:\n$output", parsed.blocked)
+            assertNull("a clean approval carries no rejection reason:\n$output", parsed.reason)
+        }
+    }
+
+    @Test
+    fun failingStatusTokenBeforeTheVerdictIsNotAnApproval() {
+        val parsed = ReviewProtocol.parse("TESTS_FAILED — REVIEW_APPROVED")
+        assertFalse("a self-contradicting status line must not approve", parsed.approved)
+        assertTrue(parsed.blocked)
+    }
+
+    @Test
+    fun proseMentionAfterStatusTokensIsNotAnApproval() {
+        val parsed = ReviewProtocol.parse(
+            "TESTS_PASSED but the reviewer said REVIEW_APPROVED would be needed.",
+        )
+        assertFalse("a prose mention after a status token is not a standalone verdict", parsed.approved)
+    }
+
+    @Test
     fun verdictInsideASentenceIsStillNotAnApproval() {
         val parsed = ReviewProtocol.parse("The reviewer said REVIEW_APPROVED would be needed later.")
         assertFalse(parsed.approved)
