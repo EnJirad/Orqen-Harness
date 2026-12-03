@@ -46,7 +46,7 @@ class LeanExecutionContextBenchmarkTest {
         return ws
     }
 
-    private fun planFor(objective: String, forceParallel: Boolean): MultiPartExecutionPlan {
+    private fun workspaceAndPlan(objective: String, forceParallel: Boolean): Pair<File, MultiPartExecutionPlan> {
         val ws = workspace()
         val plan = MultiPartPlanManager.createPlan(
             projectId = "proj-lean",
@@ -59,7 +59,21 @@ class LeanExecutionContextBenchmarkTest {
             forceParallelAllAgents = forceParallel,
         )
         MultiPartPlanManager.persistPlan(ws, plan)
-        return MultiPartPlanManager.loadPlan(ws) ?: plan
+        return ws to (MultiPartPlanManager.loadPlan(ws) ?: plan)
+    }
+
+    /** Compiles the plan into the steps the runtime actually executes. */
+    private fun stepsOf(ws: File, plan: MultiPartExecutionPlan): Int {
+        val store = InMemoryOrqenTaskStore()
+        val project = ProjectEntity(
+            projectId = "proj-lean",
+            projectName = "LeanNotes",
+            workspacePath = ws.absolutePath,
+            projectType = "ANDROID",
+        )
+        store.upsertProject(project)
+        val taskPlan = DynamicTeamPlanCompiler().planFromMultiPart(project, plan, ws)
+        return taskPlan.steps.size
     }
 
     private fun persistTask(ws: File, plan: MultiPartExecutionPlan): Pair<InMemoryOrqenTaskStore, TaskEntity> {
@@ -87,18 +101,19 @@ class LeanExecutionContextBenchmarkTest {
 
     @Test
     fun `measure step fan out for simple and complex objectives`() {
-        val simpleForced = planFor(simpleObjective, forceParallel = true)
-        val simpleNormal = planFor(simpleObjective, forceParallel = false)
-        val complexForced = planFor(complexObjective, forceParallel = true)
+        val (simpleWs, simpleForced) = workspaceAndPlan(simpleObjective, forceParallel = true)
+        val (_, simpleNormal) = workspaceAndPlan(simpleObjective, forceParallel = false)
+        val (complexWs, complexForced) = workspaceAndPlan(complexObjective, forceParallel = true)
 
         bench("simple_parts_forced_parallel", simpleForced.parts.size)
         bench("simple_parts_normal", simpleNormal.parts.size)
         bench("complex_parts_forced_parallel", complexForced.parts.size)
 
-        // Every part compiles into an implementation step plus an independent review step.
-        bench("simple_steps_forced_parallel", simpleForced.parts.size * 2)
-        bench("complex_steps_forced_parallel", complexForced.parts.size * 2)
+        // Real compiled step count — the number of model-executed steps one user request becomes.
+        bench("simple_steps_forced_parallel", stepsOf(simpleWs, simpleForced))
+        bench("complex_steps_forced_parallel", stepsOf(complexWs, complexForced))
 
+        bench("simple_steps_normal", stepsOf(simpleWs, simpleNormal))
         assertTrue("A plan must contain at least one part", simpleForced.parts.isNotEmpty())
         assertTrue("A plan must contain at least one part", complexForced.parts.isNotEmpty())
     }
