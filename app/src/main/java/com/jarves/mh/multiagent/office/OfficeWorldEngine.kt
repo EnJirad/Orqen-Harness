@@ -63,7 +63,7 @@ class OfficeWorldEngine(
             agentSlot = null,
             displayName = name.ifBlank { "Owner" },
             roleTitle = "Owner",
-            roleType = AgentRoleType.MANAGER,
+            roleType = AgentRoleType.TEAM_LEADER,
             appearance = CharacterAppearance(
                 spriteSheetKey = "owner_executive",
                 skinToneArgb = 0xFFF3C6A5L,

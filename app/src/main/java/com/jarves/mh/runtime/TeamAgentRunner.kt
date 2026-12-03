@@ -9,8 +9,12 @@ import com.jarves.mh.multiagent.model.ActivityType
 import com.jarves.mh.multiagent.model.AgentLifecycleState
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.model.ModelHealthStatusResolver
+import com.jarves.mh.multiagent.model.ModelProbeRawResult
 import com.jarves.mh.multiagent.model.ModelSwitchVerification
 import com.jarves.mh.multiagent.model.ModelVerificationState
+import com.jarves.mh.multiagent.model.ModelVerificationTrigger
+import com.jarves.mh.multiagent.supervisor.ModelProbeExecutor
 import com.jarves.mh.provider.core.AiMessage
 import com.jarves.mh.provider.core.ConnectionTestResult
 import com.jarves.mh.provider.core.ProviderConfig
@@ -140,6 +144,200 @@ class TeamAgentRunner(
             onState(outcome)
         }
         verificationJobs[slotId] = job
+    }
+
+    /**
+     * Runs a bounded live probe for [agent] and returns a [ModelProbeRawResult] with latency,
+     * HTTP status code, and error detail for [ModelRecoveryProbeEngine].
+     */
+    suspend fun probeModelForRecovery(
+        agent: AgentState,
+        providerConfig: ProviderConfig?,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+        timeoutMs: Long = 15_000L,
+    ): ModelProbeRawResult = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        try {
+            withTimeout(timeoutMs.coerceAtLeast(100L)) {
+                val isAntigravity = agent.config.providerId == "preset-antigravity" ||
+                    providerConfig?.type == ProviderType.ANTIGRAVITY
+                if (isAntigravity) {
+                    if (!installer.isAgentInstalled(AgentKind.ANTIGRAVITY)) {
+                        return@withTimeout ModelProbeRawResult(
+                            isSuccess = false,
+                            message = "Antigravity CLI is not installed",
+                            latencyMs = System.currentTimeMillis() - startedAt,
+                        )
+                    }
+                    val signedIn = isAntigravitySignedIn?.invoke(agent.config.slot) ?: run {
+                        val authCheck = runCatching {
+                            providerManager.testConnection(
+                                configId = agent.config.providerId.ifBlank { "preset-antigravity" },
+                                modelIdOverride = agent.config.modelId.takeIf { it.isNotBlank() },
+                            )
+                        }.getOrNull()
+                        authCheck?.isSuccess ?: true
+                    }
+                    val latency = System.currentTimeMillis() - startedAt
+                    return@withTimeout if (signedIn) {
+                        ModelProbeRawResult(
+                            isSuccess = true,
+                            message = "CLI ready",
+                            latencyMs = latency,
+                            httpStatusCode = 200,
+                        )
+                    } else {
+                        ModelProbeRawResult(
+                            isSuccess = false,
+                            message = "Antigravity account is not signed in",
+                            latencyMs = latency,
+                            httpStatusCode = 401,
+                        )
+                    }
+                }
+                val configId = agent.config.providerId.trim()
+                if (configId.isBlank()) {
+                    return@withTimeout ModelProbeRawResult(
+                        isSuccess = false,
+                        message = "No provider selected",
+                        latencyMs = System.currentTimeMillis() - startedAt,
+                    )
+                }
+                val selectedModel = agent.config.modelId.trim().takeIf { it.isNotEmpty() }
+                val result: ConnectionTestResult = providerManager.testConnection(
+                    configId = configId,
+                    modelIdOverride = selectedModel,
+                )
+                ModelProbeRawResult(
+                    isSuccess = result.isSuccess,
+                    message = result.message,
+                    latencyMs = if (result.latencyMs > 0L) result.latencyMs else (System.currentTimeMillis() - startedAt),
+                    httpStatusCode = result.httpStatusCode.takeIf { it > 0 },
+                    errorDetail = result.errorDetail,
+                )
+            }
+        } catch (_: TimeoutCancellationException) {
+            ModelProbeRawResult(
+                isSuccess = false,
+                message = "Model probe timed out after ${timeoutMs}ms",
+                latencyMs = System.currentTimeMillis() - startedAt,
+            )
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            ModelProbeRawResult(
+                isSuccess = false,
+                message = err.message ?: "Connection test failed",
+                latencyMs = System.currentTimeMillis() - startedAt,
+            )
+        }
+    }
+
+    /**
+     * Retests [agent]'s current (or switched) model with full recovery diagnostics and, when
+     * usable, reconciles [AgentState] to healthy/ready and resumes immediately.
+     */
+    fun retestAndResume(
+        agent: AgentState,
+        providerConfig: ProviderConfig?,
+        trigger: ModelVerificationTrigger = ModelVerificationTrigger.MANUAL_RETEST,
+        previousError: ClassifiedError? = null,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+        onState: (ModelVerificationState) -> Unit = {},
+        onVerifiedUsable: ((AgentState, ModelVerificationState) -> Unit)? = null,
+    ) {
+        val slotId = agent.config.slot.id
+        val providerId = agent.config.providerId.trim()
+        val modelId = ModelSwitchVerification.modelLabel(agent.config)
+        val checking = ModelSwitchVerification.checkingRetest(
+            providerId = providerId,
+            modelId = modelId,
+            trigger = trigger,
+        )
+        verificationJobs.remove(slotId)?.cancel()
+        verificationStates[slotId] = checking
+        onState(checking)
+
+        val job = verificationScope.launch {
+            val (resolvedState, resumedAgent) = runCatching {
+                val raw = probeModelForRecovery(agent, providerConfig, isAntigravitySignedIn)
+                val (resolved, _) = ModelSwitchVerification.resolveRetest(
+                    providerId = providerId,
+                    modelId = modelId,
+                    probeResult = raw,
+                    trigger = trigger,
+                    previousError = previousError,
+                    resumedImmediately = raw.isSuccess,
+                )
+                if (resolved.isUsable) {
+                    val reconciled = ModelHealthStatusResolver.reconcileAgentAfterSuccessfulProbe(
+                        agent = resumeAgent(agent),
+                        modelLabel = modelId,
+                    )
+                    resolved to reconciled
+                } else {
+                    resolved to null
+                }
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                val (failedState, _) = ModelSwitchVerification.resolveRetest(
+                    providerId = providerId,
+                    modelId = modelId,
+                    probeResult = ModelProbeRawResult(
+                        isSuccess = false,
+                        message = err.message ?: "Verification failed",
+                    ),
+                    trigger = trigger,
+                    previousError = previousError,
+                    resumedImmediately = false,
+                )
+                failedState to null
+            }
+            verificationStates[slotId] = resolvedState
+            if (resumedAgent != null) {
+                onVerifiedUsable?.invoke(resumedAgent, resolvedState)
+            }
+            onState(resolvedState)
+        }
+        verificationJobs[slotId] = job
+    }
+
+    /**
+     * Bridges [TeamAgentRunner.probeModelForRecovery] into [AutonomousSupervisorEngine] so
+     * error-triggered and periodic supervisor probes run real connection/CLI checks.
+     */
+    fun asModelProbeExecutor(
+        agentResolver: (String) -> AgentState?,
+        providerConfigResolver: (String) -> ProviderConfig?,
+        isAntigravitySignedIn: ((AgentSlot) -> Boolean)? = null,
+    ): ModelProbeExecutor = ModelProbeExecutor { providerId, modelId, agentId ->
+        val slot = agentId?.let { AgentSlot.fromId(it) } ?: AgentSlot.AGENT_1
+        val baseAgent = agentId?.let(agentResolver)
+            ?: AgentState(
+                config = com.jarves.mh.multiagent.model.AgentConfig(
+                    slot = slot,
+                    name = slot.defaultName,
+                    role = com.jarves.mh.multiagent.model.AgentRole(
+                        type = com.jarves.mh.multiagent.model.AgentRoleType.SOFTWARE_ENGINEER,
+                        systemInstructions = "",
+                        responsibilities = emptyList(),
+                    ),
+                    providerId = providerId,
+                    modelId = modelId,
+                ),
+            )
+        val probeAgent = baseAgent.copy(
+            config = baseAgent.config.copy(
+                providerId = providerId.ifBlank { baseAgent.config.providerId },
+                modelId = modelId.ifBlank { baseAgent.config.modelId },
+            ),
+        )
+        val cfg = providerConfigResolver(probeAgent.config.providerId)
+        probeModelForRecovery(
+            agent = probeAgent,
+            providerConfig = cfg,
+            isAntigravitySignedIn = isAntigravitySignedIn,
+        )
     }
 
     /**

@@ -4,7 +4,13 @@ import com.jarves.mh.multiagent.collab.*
 import com.jarves.mh.multiagent.engine.*
 import com.jarves.mh.multiagent.locks.FileLockManager
 import com.jarves.mh.multiagent.model.AgentSlot
+import com.jarves.mh.multiagent.model.HealthBannerTone
 import com.jarves.mh.multiagent.model.LockAcquisitionResult
+import com.jarves.mh.multiagent.model.ModelProbeDiagnosis
+import com.jarves.mh.multiagent.model.ModelProbeOutcome
+import com.jarves.mh.multiagent.model.ModelVerificationPhase
+import com.jarves.mh.multiagent.model.ModelVerificationState
+import com.jarves.mh.multiagent.model.ModelVerificationTrigger
 import com.jarves.mh.multiagent.persistence.*
 import com.jarves.mh.multiagent.recovery.ExecutionLivenessMonitor
 import kotlinx.coroutines.CancellationException
@@ -51,6 +57,8 @@ data class SupervisorUiSnapshot(
     val efficiencyMetrics: TaskEfficiencyMetrics = TaskEfficiencyMetrics(),
     val spvConnectionState: ModelConnectionState = ModelConnectionState.CONNECTED,
     val devConnectionState: ModelConnectionState = ModelConnectionState.CONNECTED,
+    val modelVerificationStates: Map<String, ModelVerificationState> = emptyMap(),
+    val healthBannerTone: HealthBannerTone = HealthBannerTone.GREEN_HEALTHY,
 )
 
 data class StepLifecycleUpdate(
@@ -126,6 +134,8 @@ class AutonomousSupervisorEngine(
     private val mcpManager: com.jarves.mh.mcp.McpConnectionManager? = null,
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
+    private val modelProbeExecutor: ModelProbeExecutor? = null,
+    private val modelProbeConfig: ModelRecoveryProbeConfig = ModelRecoveryProbeConfig(),
 ) {
     val registry = AgentRegistry(collabStore)
     val teamManager = AgentTeamManager(collabStore, registry)
@@ -149,6 +159,13 @@ class AutonomousSupervisorEngine(
         unavailableProviders = unavailableProviders,
         limits = limits,
     )
+    val modelRecoveryProbeEngine = ModelRecoveryProbeEngine(
+        probeExecutor = modelProbeExecutor,
+        config = modelProbeConfig,
+        nowProvider = nowProvider,
+    )
+    val modelVerificationStates: StateFlow<Map<String, ModelVerificationState>>
+        get() = modelRecoveryProbeEngine.verificationStates
 
     private val activeSupervisedTasks = ConcurrentHashMap.newKeySet<String>()
     private val snapshotLock = Any()
@@ -279,23 +296,102 @@ class AutonomousSupervisorEngine(
         if (isSupervisor) spvConnectionStates[taskId] ?: ModelConnectionState.CONNECTED
         else devConnectionStates[taskId] ?: ModelConnectionState.CONNECTED
 
+    private fun computeBannerTone(
+        status: SupervisorOperationalStatus,
+        spvConn: ModelConnectionState,
+        devConn: ModelConnectionState,
+        allHealth: Map<String, AgentHealthRecord>,
+        verStates: Map<String, ModelVerificationState>,
+    ): HealthBannerTone {
+        if (verStates.values.any { it.phase == ModelVerificationPhase.CHECKING }) {
+            return HealthBannerTone.AMBER_CHECKING
+        }
+        val anyHealthIssue = allHealth.values.any { rec ->
+            rec.healthState in setOf(
+                AgentHealthState.PROVIDER_ERROR,
+                AgentHealthState.RATE_LIMITED,
+                AgentHealthState.TIMEOUT,
+                AgentHealthState.UNAVAILABLE,
+            ) || rec.connectionState == ModelConnectionState.DISCONNECTED
+        }
+        if (status == SupervisorOperationalStatus.BLOCKED ||
+            spvConn == ModelConnectionState.DISCONNECTED ||
+            devConn == ModelConnectionState.DISCONNECTED ||
+            verStates.values.any { it.phase == ModelVerificationPhase.UNUSABLE } ||
+            anyHealthIssue
+        ) {
+            return HealthBannerTone.RED_ISSUE
+        }
+        return HealthBannerTone.GREEN_HEALTHY
+    }
+
     /**
-     * Marks an agent as healthy/connected (e.g. after a successful Chat Consultation reply)
-     * and refreshes active snapshots so the Supervisor UI never displays stale disconnect badges.
+     * Marks an agent as healthy/connected (e.g. after a successful Chat Consultation reply or
+     * recovery probe) and refreshes active snapshots so the Supervisor UI flips back to green and
+     * never displays stale disconnect/error badges.
      */
-    fun markAgentConnected(agentId: String, providerId: String = "", modelId: String = "") {
-        healthMonitor.markHealthy(agentId, providerId, modelId, nowProvider())
+    fun markAgentConnected(
+        agentId: String,
+        providerId: String = "",
+        modelId: String = "",
+        statusMessage: String? = null,
+    ) {
+        val now = nowProvider()
+        if (providerId.isNotBlank() || modelId.isNotBlank()) {
+            healthMonitor.markModelRecovered(agentId, providerId, modelId, now)
+        } else {
+            healthMonitor.markHealthy(agentId, providerId, modelId, now)
+        }
         val isSpv = agentId == AgentSlot.AGENT_1.id
+        val allHealth = healthMonitor.snapshotAll()
+        val verStates = modelRecoveryProbeEngine.verificationStates.value
+        val hasRemainingIssue = verStates.values.any { it.phase == ModelVerificationPhase.UNUSABLE } ||
+            allHealth.values.any { rec ->
+                rec.healthState in setOf(
+                    AgentHealthState.PROVIDER_ERROR,
+                    AgentHealthState.RATE_LIMITED,
+                    AgentHealthState.TIMEOUT,
+                    AgentHealthState.UNAVAILABLE,
+                ) || rec.connectionState == ModelConnectionState.DISCONNECTED
+            }
         synchronized(snapshotLock) {
             val current = LinkedHashMap(_snapshots.value)
             current.keys.forEach { tid ->
                 if (isSpv) spvConnectionStates[tid] = ModelConnectionState.CONNECTED
                 else devConnectionStates[tid] = ModelConnectionState.CONNECTED
                 val snap = current[tid] ?: return@forEach
+                val nextSpv = spvConnectionStates[tid] ?: snap.spvConnectionState
+                val nextDev = devConnectionStates[tid] ?: snap.devConnectionState
+                val shouldClearRecoveryBanner = !hasRemainingIssue && (
+                    snap.status == SupervisorOperationalStatus.RECOVERING ||
+                        snap.status == SupervisorOperationalStatus.BLOCKED ||
+                        snap.activePhase == "WAITING_QUOTA_RESET" ||
+                        snap.activePhase == "TESTING_MODEL" ||
+                        snap.healthBannerTone != HealthBannerTone.GREEN_HEALTHY
+                    )
+                val nextStatus = when {
+                    !shouldClearRecoveryBanner -> snap.status
+                    tid in activeSupervisedTasks -> SupervisorOperationalStatus.SUPERVISING
+                    snap.status in TERMINAL_SNAPSHOT_STATUSES && snap.status != SupervisorOperationalStatus.BLOCKED -> snap.status
+                    else -> SupervisorOperationalStatus.IDLE
+                }
+                val nextPhase = if (shouldClearRecoveryBanner) "CONNECTED" else snap.activePhase
+                val nextDetail = if (shouldClearRecoveryBanner) {
+                    statusMessage?.takeIf { it.isNotBlank() }
+                        ?: "เชื่อมต่อโมเดล ${modelId.ifBlank { agentId }} สำเร็จ — พร้อมทำงานต่อ"
+                } else {
+                    snap.statusDetail
+                }
+                val nextTone = computeBannerTone(nextStatus, nextSpv, nextDev, allHealth, verStates)
                 current[tid] = snap.copy(
-                    agentHealth = healthMonitor.snapshotAll(),
-                    spvConnectionState = spvConnectionStates[tid] ?: snap.spvConnectionState,
-                    devConnectionState = devConnectionStates[tid] ?: snap.devConnectionState,
+                    status = nextStatus,
+                    statusDetail = nextDetail,
+                    activePhase = nextPhase,
+                    agentHealth = allHealth,
+                    spvConnectionState = nextSpv,
+                    devConnectionState = nextDev,
+                    modelVerificationStates = verStates,
+                    healthBannerTone = nextTone,
                 )
             }
             _snapshots.value = current
@@ -303,34 +399,78 @@ class AutonomousSupervisorEngine(
     }
 
     /**
-     * Called immediately after a user-selected model/provider for [agentId] passes live verification.
-     * Updates the registered profile, clears stale provider/model cooldowns and quota-reset blocks,
-     * marks the agent healthy/connected, and wakes any sleeping quota-reset or retry backoff wait
-     * loops immediately so execution resumes on the verified model without waiting.
-     *
-     * @return true if at least one active sleeping wait loop was woken immediately.
+     * Called when a model retest probe succeeds (either automatic after an error, periodic during
+     * quota wait, or manual). Clears all stale error/cooldown/block state for [agentId], flips
+     * health/connection banners to GREEN, unblocks recoverable tasks/steps, and wakes any active
+     * sleeping wait loop immediately.
      */
-    fun notifyAgentModelVerifiedAndReady(
+    fun notifyAgentModelRetestPassed(
         agentId: String,
         providerId: String,
         modelId: String,
+        latencyMs: Long = 0L,
+        diagnosis: ModelProbeDiagnosis = ModelProbeDiagnosis.RECONNECTED_USABLE,
+        stepId: String? = null,
+        trigger: ModelVerificationTrigger = ModelVerificationTrigger.MANUAL_RETEST,
     ): Boolean {
         val cleanProvider = providerId.trim()
         val cleanModel = modelId.trim()
+        val now = nowProvider()
         if (cleanProvider.isNotEmpty() || cleanModel.isNotEmpty()) {
             registry.get(agentId)?.let { existing ->
                 registry.register(
                     existing.copy(
                         providerId = cleanProvider.ifBlank { existing.providerId },
                         modelId = cleanModel.ifBlank { existing.modelId },
-                        updatedAt = nowProvider(),
+                        updatedAt = now,
                     ),
                 )
             }
         }
-        recoveryEngine.onModelSwitchedAndVerified(cleanProvider, cleanModel)
+        recoveryEngine.onModelRetestVerified(cleanProvider, cleanModel, stepId)
         healthMonitor.clearProviderRateLimit(cleanProvider)
-        markAgentConnected(agentId, cleanProvider, cleanModel)
+        modelRecoveryProbeEngine.markExternalVerified(
+            agentId = agentId,
+            providerId = cleanProvider,
+            modelId = cleanModel,
+            trigger = trigger,
+            diagnosis = diagnosis,
+            latencyMs = latencyMs,
+            resumedImmediately = true,
+        )
+        val label = cleanModel.ifBlank { cleanProvider }.ifBlank { agentId }
+        val greenMsg = "เชื่อมต่อโมเดล $label สำเร็จ — กลับมาทำงานต่อทันที"
+        markAgentConnected(agentId, cleanProvider, cleanModel, statusMessage = greenMsg)
+
+        // Unblock any recoverable BLOCKED tasks/steps waiting on this agent so execution can resume immediately
+        taskStore.listAllTasks().forEach { task ->
+            if (!task.ownerStopRequested && !task.pauseRequested && !isHardOwnerBlock(task)) {
+                val steps = taskStore.listStepsForTask(task.taskId)
+                val agentStepsToReset = steps.filter {
+                    it.assignedAgentId == agentId &&
+                        (it.status == StepStatus.BLOCKED || it.status == StepStatus.FAILED)
+                }
+                if (task.status == PersistentTaskStatus.BLOCKED && agentStepsToReset.isNotEmpty()) {
+                    taskStore.runInTransaction {
+                        agentStepsToReset.forEach { st ->
+                            taskStore.upsertStep(st.copy(status = StepStatus.READY, retryCount = 0))
+                        }
+                        taskStore.upsertTask(
+                            task.copy(
+                                status = PersistentTaskStatus.RECOVERING,
+                                lastError = null,
+                                executionLeaseOwner = null,
+                                updatedAt = now,
+                            ),
+                        )
+                    }
+                } else if (!task.lastError.isNullOrBlank() &&
+                    task.status in setOf(PersistentTaskStatus.RUNNING, PersistentTaskStatus.RECOVERING)
+                ) {
+                    taskStore.upsertTask(task.copy(lastError = null, updatedAt = now))
+                }
+            }
+        }
 
         modelSwitchVersionByAgent
             .computeIfAbsent(agentId) { java.util.concurrent.atomic.AtomicLong(0L) }
@@ -348,6 +488,125 @@ class AutonomousSupervisorEngine(
         return wokeAny
     }
 
+    /**
+     * Called immediately after a user-selected model/provider for [agentId] passes live verification.
+     * Updates the registered profile, clears stale provider/model cooldowns and quota-reset blocks,
+     * marks the agent healthy/connected, and wakes any sleeping quota-reset or retry backoff wait
+     * loops immediately so execution resumes on the verified model without waiting.
+     *
+     * @return true if at least one active sleeping wait loop was woken immediately.
+     */
+    fun notifyAgentModelVerifiedAndReady(
+        agentId: String,
+        providerId: String,
+        modelId: String,
+    ): Boolean = notifyAgentModelRetestPassed(
+        agentId = agentId,
+        providerId = providerId,
+        modelId = modelId,
+        trigger = ModelVerificationTrigger.MANUAL_SWITCH,
+        diagnosis = ModelProbeDiagnosis.RECONNECTED_USABLE,
+    )
+
+    /**
+     * On-demand manual or recovery retest for [agentId]'s active (or specified) model.
+     * Probes the model immediately, updates [modelVerificationStates] and [AgentHealthMonitor],
+     * records audit decisions, wakes any waiting recovery loop, and flips banners to green on pass.
+     */
+    suspend fun retestAgentModelAndResumeNow(
+        agentId: String,
+        providerId: String? = null,
+        modelId: String? = null,
+        trigger: ModelVerificationTrigger = ModelVerificationTrigger.MANUAL_RETEST,
+        previousError: ClassifiedError? = null,
+        taskId: String? = null,
+        stepId: String? = null,
+    ): ModelProbeOutcome {
+        val registered = registry.get(agentId)
+        val effectiveProvider = providerId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: registered?.providerId.orEmpty()
+        val effectiveModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: registered?.modelId.orEmpty()
+
+        val outcome = modelRecoveryProbeEngine.probeModel(
+            agentId = agentId,
+            providerId = effectiveProvider,
+            modelId = effectiveModel,
+            trigger = trigger,
+            previousError = previousError,
+            stepId = stepId,
+        )
+
+        val resolvedTaskId = taskId ?: activeSupervisedTasks.firstOrNull()
+        val resolvedTask = resolvedTaskId?.let { taskStore.getTask(it) }
+
+        if (outcome.verificationState.isUsable) {
+            val woke = notifyAgentModelRetestPassed(
+                agentId = agentId,
+                providerId = effectiveProvider,
+                modelId = effectiveModel,
+                latencyMs = outcome.verificationState.latencyMs,
+                diagnosis = outcome.diagnosis,
+                stepId = stepId,
+                trigger = trigger,
+            )
+            if (resolvedTaskId != null) {
+                recoveryEngine.recordDecision(
+                    SupervisorDecisionRecord(
+                        taskId = resolvedTaskId,
+                        stepId = stepId,
+                        agentId = agentId,
+                        decisionType = SupervisorDecisionType.MODEL_RETEST_PASSED,
+                        reason = outcome.verificationState.message,
+                        evidence = "trigger=$trigger, diagnosis=${outcome.diagnosis}, latencyMs=${outcome.verificationState.latencyMs}, wokeWait=$woke",
+                        actionTaken = "Reconnected $effectiveProvider/$effectiveModel and resumed immediately",
+                        result = "RESUMED_IMMEDIATELY",
+                    ),
+                )
+                if (resolvedTask != null) {
+                    onStepLifecycleUpdate(
+                        StepLifecycleUpdate(
+                            projectId = resolvedTask.projectId,
+                            taskId = resolvedTaskId,
+                            stepId = stepId.orEmpty(),
+                            stepTitle = resolvedTask.title,
+                            agentId = agentId,
+                            agentDisplayName = registered?.displayName ?: agentId,
+                            phase = "MODEL_RECONNECTED",
+                            detail = "ทดสอบโมเดล ${effectiveModel.ifBlank { effectiveProvider }} ผ่านแล้ว — เชื่อมต่อสำเร็จและพร้อมทำงานต่อทันที",
+                        ),
+                    )
+                }
+            }
+            return outcome.copy(
+                resumedWorkImmediately = true,
+                wokeSleepingWait = woke,
+                verificationState = outcome.verificationState.copy(resumedImmediately = true),
+            )
+        }
+
+        if (resolvedTaskId != null) {
+            recoveryEngine.recordDecision(
+                SupervisorDecisionRecord(
+                    taskId = resolvedTaskId,
+                    stepId = stepId,
+                    agentId = agentId,
+                    decisionType = SupervisorDecisionType.MODEL_RETEST_FAILED,
+                    reason = outcome.verificationState.message,
+                    evidence = "trigger=$trigger, diagnosis=${outcome.diagnosis}",
+                    actionTaken = "Model probe failed; keeping issue state for fallback/recovery",
+                    result = "PROBE_FAILED",
+                ),
+            )
+            updateSnapshot(
+                taskId = resolvedTaskId,
+                status = snapshotFor(resolvedTaskId)?.status ?: SupervisorOperationalStatus.RECOVERING,
+                detail = "ทดสอบโมเดล ${effectiveModel.ifBlank { effectiveProvider }} ยังไม่ผ่าน: ${outcome.verificationState.message}",
+            )
+        }
+        return outcome
+    }
+
     private fun modelSwitchVersionFor(agentId: String?): Long =
         if (agentId == null) globalModelSwitchVersion.get()
         else modelSwitchVersionByAgent[agentId]?.get() ?: 0L
@@ -357,16 +616,17 @@ class AutonomousSupervisorEngine(
 
     /**
      * Sleeps up to [waitMs] in bounded slices, waking immediately (<1ms) whenever
-     * [notifyAgentModelVerifiedAndReady] fires for [watchedAgentId] (or any agent when null).
+     * [notifyAgentModelVerifiedAndReady] or [notifyAgentModelRetestPassed] fires for
+     * [watchedAgentId] (or any agent when null).
      *
-     * @return true if woken early by a verified model switch; false if the wait completed or
-     * [onSliceElapsed] requested an early stop.
+     * @return true if woken early by a verified model switch/retest; false if the wait completed
+     * or [onSliceElapsed] requested an early stop.
      */
     private suspend fun interruptibleWait(
         waitMs: Long,
         watchedAgentId: String? = null,
         sliceMs: Long = 5_000L,
-        onSliceElapsed: (() -> Boolean)? = null,
+        onSliceElapsed: (suspend () -> Boolean)? = null,
     ): Boolean {
         if (waitMs <= 0L) return false
         val startVersion = modelSwitchVersionFor(watchedAgentId)
@@ -400,7 +660,7 @@ class AutonomousSupervisorEngine(
             }
             remainingMs -= slice
             if (onSliceElapsed != null && !onSliceElapsed()) {
-                return false
+                return modelSwitchVersionFor(watchedAgentId) != startVersion
             }
         }
         return modelSwitchVersionFor(watchedAgentId) != startVersion
@@ -1143,6 +1403,13 @@ class AutonomousSupervisorEngine(
                                             idempotency = IdempotencyRecordEntity(runStep.idempotencyKey, taskId, runStep.stepId, "STEP_EXECUTION", out.summary.take(500)),
                                         )
                                         healthMonitor.markHealthy(prof.agentId, prof.providerId, prof.modelId, nowProvider())
+                                        recoveryEngine.resetProviderFailures(prof.providerId)
+                                        modelRecoveryProbeEngine.clearStepBudget(runStep.stepId)
+                                        if (prof.agentId == AgentSlot.AGENT_1.id || runStep.requiresReview) {
+                                            spvConnectionStates[taskId] = ModelConnectionState.CONNECTED
+                                        } else {
+                                            devConnectionStates[taskId] = ModelConnectionState.CONNECTED
+                                        }
                                         memoryManager.distillFromCompletedStep(
                                             projectId = project.projectId,
                                             taskId = taskId,
@@ -1365,7 +1632,7 @@ class AutonomousSupervisorEngine(
                                             }
                                         }
                                     } else {
-                                        val plannedRecovery = parallelRecoveryMutex.withLock {
+                                        val err = parallelRecoveryMutex.withLock {
                                             if (changed.isNotEmpty()) {
                                                 val partialCp = checkpointManager.buildCheckpoint(
                                                     taskId = taskId,
@@ -1376,7 +1643,7 @@ class AutonomousSupervisorEngine(
                                                 )
                                                 taskStore.insertCheckpoint(partialCp)
                                             }
-                                            val err = out.error ?: StructuredErrorClassifier.classify(
+                                            val classifiedErr = out.error ?: StructuredErrorClassifier.classify(
                                                 verOutcome?.details ?: out.summary.ifBlank { "Execution failed" },
                                             )
                                             healthMonitor.recordEvent(
@@ -1386,11 +1653,11 @@ class AutonomousSupervisorEngine(
                                                     agentId = prof.agentId,
                                                     executionId = execId,
                                                     eventType = ProgressEventType.FAILED,
-                                                    details = err.message,
+                                                    details = classifiedErr.message,
                                                     providerId = prof.providerId,
                                                     modelId = prof.modelId,
-                                                    errorCategory = err.category,
-                                                    retryAfterMs = err.retryAfterMs,
+                                                    errorCategory = classifiedErr.category,
+                                                    retryAfterMs = classifiedErr.retryAfterMs,
                                                     timestampMs = nowProvider(),
                                                 ),
                                             )
@@ -1398,71 +1665,165 @@ class AutonomousSupervisorEngine(
                                                 execRec.copy(
                                                     executionStatus = "FAILED",
                                                     completedAt = nowProvider(),
-                                                    errorType = err.category.name,
-                                                    errorMessage = err.message,
+                                                    errorType = classifiedErr.category.name,
+                                                    errorMessage = classifiedErr.message,
                                                 ),
                                             )
-                                            val requiredCaps = inferRequiredCapabilities(runStep)
-                                            val recoveryPlan = recoveryEngine.planRecovery(
-                                                task = task,
-                                                step = runStep,
-                                                failedAgent = prof,
-                                                executionId = execId,
+                                            classifiedErr
+                                        }
+                                        var autoRetestRecovered = false
+                                        if (modelRecoveryProbeEngine.shouldAutoProbeForError(
+                                                stepId = runStep.stepId,
+                                                agentId = prof.agentId,
+                                                providerId = prof.providerId,
+                                                modelId = prof.modelId,
                                                 error = err,
-                                                requiredCapabilities = requiredCaps,
-                                                teamCandidates = teamProfiles,
-                                                preservedFiles = changed,
                                                 nowMs = nowProvider(),
                                             )
-                                            when (recoveryPlan.strategy) {
-                                                RecoveryStrategyKind.RETRY_SAME_MODEL -> {
-                                                    updateMetrics(taskId) { it.copy(retryCount = it.retryCount + 1, recoveryCount = it.recoveryCount + 1) }
-                                                    recoveryPlan
-                                                }
-                                                RecoveryStrategyKind.WAIT_FOR_QUOTA_RESET -> {
+                                        ) {
+                                            recoveryEngine.recordDecision(
+                                                SupervisorDecisionRecord(
+                                                    taskId = taskId,
+                                                    stepId = runStep.stepId,
+                                                    agentId = prof.agentId,
+                                                    executionId = execId,
+                                                    decisionType = SupervisorDecisionType.MODEL_RETEST_STARTED,
+                                                    reason = "Testing ${prof.providerId}/${prof.modelId} immediately after ${err.category}",
+                                                    evidence = err.message.take(200),
+                                                    actionTaken = "Probe model before falling back or waiting",
+                                                    result = "PROBING",
+                                                ),
+                                            )
+                                            val probeOutcome = modelRecoveryProbeEngine.probeModel(
+                                                agentId = prof.agentId,
+                                                providerId = prof.providerId,
+                                                modelId = prof.modelId,
+                                                trigger = ModelVerificationTrigger.ERROR_AUTO_RETEST,
+                                                previousError = err,
+                                                stepId = runStep.stepId,
+                                            )
+                                            if (probeOutcome.verificationState.isUsable) {
+                                                notifyAgentModelRetestPassed(
+                                                    agentId = prof.agentId,
+                                                    providerId = prof.providerId,
+                                                    modelId = prof.modelId,
+                                                    latencyMs = probeOutcome.verificationState.latencyMs,
+                                                    diagnosis = probeOutcome.diagnosis,
+                                                    stepId = runStep.stepId,
+                                                    trigger = ModelVerificationTrigger.ERROR_AUTO_RETEST,
+                                                )
+                                                recoveryEngine.recordDecision(
+                                                    SupervisorDecisionRecord(
+                                                        taskId = taskId,
+                                                        stepId = runStep.stepId,
+                                                        agentId = prof.agentId,
+                                                        executionId = execId,
+                                                        decisionType = SupervisorDecisionType.MODEL_RETEST_PASSED,
+                                                        reason = probeOutcome.verificationState.message,
+                                                        evidence = "diagnosis=${probeOutcome.diagnosis}, latencyMs=${probeOutcome.verificationState.latencyMs}",
+                                                        actionTaken = "Model healthy; re-queued parallel step for immediate continuation without wait",
+                                                        result = "RESUMED_IMMEDIATELY",
+                                                    ),
+                                                )
+                                                onStepLifecycleUpdate(
+                                                    StepLifecycleUpdate(
+                                                        projectId = project.projectId,
+                                                        taskId = taskId,
+                                                        stepId = runStep.stepId,
+                                                        stepTitle = runStep.title,
+                                                        agentId = prof.agentId,
+                                                        agentDisplayName = prof.displayName,
+                                                        phase = "MODEL_RECONNECTED",
+                                                        detail = "ทดสอบโมเดล ${prof.modelId} ผ่านแล้ว — เชื่อมต่อสำเร็จและกลับมาทำงานต่อทันที",
+                                                    ),
+                                                )
+                                                parallelRecoveryMutex.withLock {
                                                     updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
-                                                    recoveryPlan
+                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = 0))
                                                 }
-                                                RecoveryStrategyKind.SWITCH_MODEL_SAME_PROVIDER,
-                                                RecoveryStrategyKind.SWITCH_PROVIDER_AND_MODEL -> {
-                                                    updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
-                                                    registry.register(
-                                                        prof.copy(
-                                                            providerId = recoveryPlan.targetProviderId,
-                                                            modelId = recoveryPlan.targetModelId,
-                                                            updatedAt = nowProvider(),
-                                                        ),
-                                                    )
-                                                    taskStore.upsertStep(
-                                                        runStep.copy(
-                                                            status = StepStatus.READY,
-                                                            retryCount = 0,
-                                                            inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
-                                                        ),
-                                                    )
-                                                    null
-                                                }
-                                                RecoveryStrategyKind.REASSIGN_AGENT -> {
-                                                    updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
-                                                    taskStore.upsertStep(
-                                                        runStep.copy(
-                                                            assignedAgentId = recoveryPlan.targetAgentId,
-                                                            status = StepStatus.READY,
-                                                            retryCount = 0,
-                                                            inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
-                                                        ),
-                                                    )
-                                                    null
-                                                }
-                                                else -> {
-                                                    taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = runStep.retryCount + 1))
-                                                    null
+                                                autoRetestRecovered = true
+                                            } else {
+                                                recoveryEngine.recordDecision(
+                                                    SupervisorDecisionRecord(
+                                                        taskId = taskId,
+                                                        stepId = runStep.stepId,
+                                                        agentId = prof.agentId,
+                                                        executionId = execId,
+                                                        decisionType = SupervisorDecisionType.MODEL_RETEST_FAILED,
+                                                        reason = probeOutcome.verificationState.message,
+                                                        evidence = "diagnosis=${probeOutcome.diagnosis}",
+                                                        actionTaken = "Proceeding to normal recovery/failover",
+                                                        result = "PROBE_FAILED",
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        val plannedRecovery = if (autoRetestRecovered) {
+                                            null
+                                        } else {
+                                            parallelRecoveryMutex.withLock {
+                                                val requiredCaps = inferRequiredCapabilities(runStep)
+                                                val recoveryPlan = recoveryEngine.planRecovery(
+                                                    task = task,
+                                                    step = runStep,
+                                                    failedAgent = prof,
+                                                    executionId = execId,
+                                                    error = err,
+                                                    requiredCapabilities = requiredCaps,
+                                                    teamCandidates = teamProfiles,
+                                                    preservedFiles = changed,
+                                                    nowMs = nowProvider(),
+                                                )
+                                                when (recoveryPlan.strategy) {
+                                                    RecoveryStrategyKind.RETRY_SAME_MODEL -> {
+                                                        updateMetrics(taskId) { it.copy(retryCount = it.retryCount + 1, recoveryCount = it.recoveryCount + 1) }
+                                                        recoveryPlan
+                                                    }
+                                                    RecoveryStrategyKind.WAIT_FOR_QUOTA_RESET -> {
+                                                        updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+                                                        recoveryPlan
+                                                    }
+                                                    RecoveryStrategyKind.SWITCH_MODEL_SAME_PROVIDER,
+                                                    RecoveryStrategyKind.SWITCH_PROVIDER_AND_MODEL -> {
+                                                        updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+                                                        registry.register(
+                                                            prof.copy(
+                                                                providerId = recoveryPlan.targetProviderId,
+                                                                modelId = recoveryPlan.targetModelId,
+                                                                updatedAt = nowProvider(),
+                                                            ),
+                                                        )
+                                                        taskStore.upsertStep(
+                                                            runStep.copy(
+                                                                status = StepStatus.READY,
+                                                                retryCount = 0,
+                                                                inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
+                                                            ),
+                                                        )
+                                                        null
+                                                    }
+                                                    RecoveryStrategyKind.REASSIGN_AGENT -> {
+                                                        updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+                                                        taskStore.upsertStep(
+                                                            runStep.copy(
+                                                                assignedAgentId = recoveryPlan.targetAgentId,
+                                                                status = StepStatus.READY,
+                                                                retryCount = 0,
+                                                                inputContext = buildRecoveryHandoffContext(runStep.inputContext, recoveryPlan),
+                                                            ),
+                                                        )
+                                                        null
+                                                    }
+                                                    else -> {
+                                                        taskStore.upsertStep(runStep.copy(status = StepStatus.READY, retryCount = runStep.retryCount + 1))
+                                                        null
+                                                    }
                                                 }
                                             }
                                         }
                                         // Perform interruptible waits OUTSIDE parallelRecoveryMutex so sibling
                                         // workers in the batch are never blocked while one agent waits for backoff
-                                        // or quota reset (and wakes immediately on user model-switch).
+                                        // or quota reset (and wakes immediately on user model-switch or recovery probe).
                                         when (plannedRecovery?.strategy) {
                                             RecoveryStrategyKind.RETRY_SAME_MODEL -> {
                                                 val wokenByModelSwitch = if (plannedRecovery.backoffMs > 0L) {
@@ -1490,6 +1851,7 @@ class AutonomousSupervisorEngine(
                                                         detail = waitMsg,
                                                     ),
                                                 )
+                                                var wokenByPeriodicProbe = false
                                                 val wokenByModelSwitch = interruptibleWait(
                                                     waitMs = waitMs,
                                                     watchedAgentId = prof.agentId,
@@ -1502,21 +1864,67 @@ class AutonomousSupervisorEngine(
                                                             false
                                                         } else {
                                                             taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
-                                                            true
+                                                            if (modelRecoveryProbeEngine.shouldRunPeriodicWaitProbe(
+                                                                    providerId = plannedRecovery.targetProviderId,
+                                                                    modelId = plannedRecovery.targetModelId,
+                                                                    nowMs = nowProvider(),
+                                                                )
+                                                            ) {
+                                                                val probeOutcome = modelRecoveryProbeEngine.probeModel(
+                                                                    agentId = prof.agentId,
+                                                                    providerId = plannedRecovery.targetProviderId,
+                                                                    modelId = plannedRecovery.targetModelId,
+                                                                    trigger = ModelVerificationTrigger.PERIODIC_RECOVERY_PROBE,
+                                                                    stepId = runStep.stepId,
+                                                                )
+                                                                if (probeOutcome.verificationState.isUsable) {
+                                                                    wokenByPeriodicProbe = true
+                                                                    notifyAgentModelRetestPassed(
+                                                                        agentId = prof.agentId,
+                                                                        providerId = plannedRecovery.targetProviderId,
+                                                                        modelId = plannedRecovery.targetModelId,
+                                                                        latencyMs = probeOutcome.verificationState.latencyMs,
+                                                                        diagnosis = probeOutcome.diagnosis,
+                                                                        stepId = runStep.stepId,
+                                                                        trigger = ModelVerificationTrigger.PERIODIC_RECOVERY_PROBE,
+                                                                    )
+                                                                    recoveryEngine.recordDecision(
+                                                                        SupervisorDecisionRecord(
+                                                                            taskId = taskId,
+                                                                            stepId = runStep.stepId,
+                                                                            agentId = prof.agentId,
+                                                                            decisionType = SupervisorDecisionType.MODEL_RETEST_PASSED,
+                                                                            reason = probeOutcome.verificationState.message,
+                                                                            evidence = "Periodic wait probe passed (latencyMs=${probeOutcome.verificationState.latencyMs})",
+                                                                            actionTaken = "Cancelled remaining quota wait and resumed immediately",
+                                                                            result = "RESUMED_IMMEDIATELY",
+                                                                        ),
+                                                                    )
+                                                                    false
+                                                                } else {
+                                                                    true
+                                                                }
+                                                            } else {
+                                                                true
+                                                            }
                                                         }
                                                     },
                                                 )
                                                 parallelRecoveryMutex.withLock {
                                                     recoveryEngine.clearFailedModelsForStep(runStep.stepId)
                                                     val latestProfile = registry.get(prof.agentId)
-                                                    val userSwitchedModel = wokenByModelSwitch || (
+                                                    val userSwitchedModel = wokenByModelSwitch || wokenByPeriodicProbe || (
                                                         latestProfile != null && (
                                                             latestProfile.providerId != prof.providerId ||
                                                                 latestProfile.modelId != prof.modelId
                                                             )
                                                         )
                                                     if (userSwitchedModel && latestProfile != null) {
-                                                        val resumedMsg = "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
+                                                        val resumedMsg = if (wokenByPeriodicProbe) {
+                                                            "ทดสอบโมเดล ${latestProfile.modelId} ผ่านแล้ว — เชื่อมต่อสำเร็จและเริ่มทำงานต่อทันที"
+                                                        } else {
+                                                            "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
+                                                        }
                                                         onStepLifecycleUpdate(
                                                             StepLifecycleUpdate(
                                                                 projectId = project.projectId,
@@ -1525,22 +1933,24 @@ class AutonomousSupervisorEngine(
                                                                 stepTitle = runStep.title,
                                                                 agentId = latestProfile.agentId,
                                                                 agentDisplayName = latestProfile.displayName,
-                                                                phase = "PROGRESS",
+                                                                phase = if (wokenByPeriodicProbe) "MODEL_RECONNECTED" else "PROGRESS",
                                                                 detail = resumedMsg,
                                                             ),
                                                         )
-                                                        recoveryEngine.recordDecision(
-                                                            SupervisorDecisionRecord(
-                                                                taskId = taskId,
-                                                                stepId = runStep.stepId,
-                                                                agentId = latestProfile.agentId,
-                                                                decisionType = SupervisorDecisionType.TASK_RESUMED,
-                                                                reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during parallel quota wait",
-                                                                evidence = "wokenByModelSwitch=$wokenByModelSwitch",
-                                                                actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
-                                                                result = "RESUMED_IMMEDIATELY",
-                                                            ),
-                                                        )
+                                                        if (!wokenByPeriodicProbe) {
+                                                            recoveryEngine.recordDecision(
+                                                                SupervisorDecisionRecord(
+                                                                    taskId = taskId,
+                                                                    stepId = runStep.stepId,
+                                                                    agentId = latestProfile.agentId,
+                                                                    decisionType = SupervisorDecisionType.TASK_RESUMED,
+                                                                    reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during parallel quota wait",
+                                                                    evidence = "wokenByModelSwitch=$wokenByModelSwitch",
+                                                                    actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
+                                                                    result = "RESUMED_IMMEDIATELY",
+                                                                ),
+                                                            )
+                                                        }
                                                     } else {
                                                         registry.register(
                                                             prof.copy(
@@ -2129,6 +2539,7 @@ class AutonomousSupervisorEngine(
                         stepId = assignmentEnvelope.stepId,
                     )
                     recoveryEngine.resetProviderFailures(agentProfile.providerId)
+                    modelRecoveryProbeEngine.clearStepBudget(runningStep.stepId)
                     healthMonitor.recordEvent(
                         AgentProgressEvent(
                             taskId = taskId,
@@ -2714,6 +3125,108 @@ class AutonomousSupervisorEngine(
                             detail = "${err.category}: ${err.userExplanation}",
                         ),
                     )
+                    if (modelRecoveryProbeEngine.shouldAutoProbeForError(
+                            stepId = runningStep.stepId,
+                            agentId = agentProfile.agentId,
+                            providerId = agentProfile.providerId,
+                            modelId = agentProfile.modelId,
+                            error = err,
+                            nowMs = nowProvider(),
+                        )
+                    ) {
+                        recoveryEngine.recordDecision(
+                            SupervisorDecisionRecord(
+                                taskId = taskId,
+                                stepId = runningStep.stepId,
+                                agentId = agentProfile.agentId,
+                                executionId = executionId,
+                                decisionType = SupervisorDecisionType.MODEL_RETEST_STARTED,
+                                reason = "Testing ${agentProfile.providerId}/${agentProfile.modelId} immediately after ${err.category}",
+                                evidence = err.message.take(200),
+                                actionTaken = "Probe model before failover or waiting",
+                                result = "PROBING",
+                            ),
+                        )
+                        updateSnapshot(
+                            taskId = taskId,
+                            status = SupervisorOperationalStatus.RECOVERING,
+                            detail = "กำลังทดสอบโมเดล ${agentProfile.modelId} อีกครั้ง...",
+                            activeAgentId = agentProfile.agentId,
+                            activeAgentName = agentProfile.displayName,
+                            activeStepTitle = runningStep.title,
+                            activePhase = "TESTING_MODEL",
+                        )
+                        val probeOutcome = modelRecoveryProbeEngine.probeModel(
+                            agentId = agentProfile.agentId,
+                            providerId = agentProfile.providerId,
+                            modelId = agentProfile.modelId,
+                            trigger = ModelVerificationTrigger.ERROR_AUTO_RETEST,
+                            previousError = err,
+                            stepId = runningStep.stepId,
+                        )
+                        if (probeOutcome.verificationState.isUsable) {
+                            notifyAgentModelRetestPassed(
+                                agentId = agentProfile.agentId,
+                                providerId = agentProfile.providerId,
+                                modelId = agentProfile.modelId,
+                                latencyMs = probeOutcome.verificationState.latencyMs,
+                                diagnosis = probeOutcome.diagnosis,
+                                stepId = runningStep.stepId,
+                                trigger = ModelVerificationTrigger.ERROR_AUTO_RETEST,
+                            )
+                            recoveryEngine.recordDecision(
+                                SupervisorDecisionRecord(
+                                    taskId = taskId,
+                                    stepId = runningStep.stepId,
+                                    agentId = agentProfile.agentId,
+                                    executionId = executionId,
+                                    decisionType = SupervisorDecisionType.MODEL_RETEST_PASSED,
+                                    reason = probeOutcome.verificationState.message,
+                                    evidence = "diagnosis=${probeOutcome.diagnosis}, latencyMs=${probeOutcome.verificationState.latencyMs}",
+                                    actionTaken = "Model healthy; re-queued step immediately with zero wait",
+                                    result = "RESUMED_IMMEDIATELY",
+                                ),
+                            )
+                            updateMetrics(taskId) { it.copy(recoveryCount = it.recoveryCount + 1) }
+                            updateSnapshot(
+                                taskId = taskId,
+                                status = SupervisorOperationalStatus.SUPERVISING,
+                                detail = "ต่อโมเดล ${agentProfile.modelId} สำเร็จ — ทำงานต่อทันที",
+                                activeAgentId = agentProfile.agentId,
+                                activeAgentName = agentProfile.displayName,
+                                activeStepTitle = runningStep.title,
+                                activePhase = "CONNECTED",
+                            )
+                            onStepLifecycleUpdate(
+                                StepLifecycleUpdate(
+                                    projectId = task.projectId,
+                                    taskId = taskId,
+                                    stepId = runningStep.stepId,
+                                    stepTitle = runningStep.title,
+                                    agentId = agentProfile.agentId,
+                                    agentDisplayName = agentProfile.displayName,
+                                    phase = "MODEL_RECONNECTED",
+                                    detail = "ทดสอบโมเดล ${agentProfile.modelId} ผ่านแล้ว — เชื่อมต่อสำเร็จและกลับมาทำงานต่อทันที",
+                                ),
+                            )
+                            taskStore.upsertStep(runningStep.copy(status = StepStatus.READY, retryCount = 0))
+                            continue
+                        } else {
+                            recoveryEngine.recordDecision(
+                                SupervisorDecisionRecord(
+                                    taskId = taskId,
+                                    stepId = runningStep.stepId,
+                                    agentId = agentProfile.agentId,
+                                    executionId = executionId,
+                                    decisionType = SupervisorDecisionType.MODEL_RETEST_FAILED,
+                                    reason = probeOutcome.verificationState.message,
+                                    evidence = "diagnosis=${probeOutcome.diagnosis}",
+                                    actionTaken = "Proceeding to normal recovery/failover",
+                                    result = "PROBE_FAILED",
+                                ),
+                            )
+                        }
+                    }
                     val requiredCaps = inferRequiredCapabilities(runningStep)
                     val recoveryPlan = recoveryEngine.planRecovery(
                         task = task,
@@ -2820,6 +3333,7 @@ class AutonomousSupervisorEngine(
                                     detail = waitMsg,
                                 ),
                             )
+                            var wokenByPeriodicProbe = false
                             val wokenByModelSwitch = interruptibleWait(
                                 waitMs = waitMs,
                                 watchedAgentId = agentProfile.agentId,
@@ -2832,21 +3346,67 @@ class AutonomousSupervisorEngine(
                                         false
                                     } else {
                                         taskStore.upsertTask(latest.copy(lastHeartbeatAt = nowProvider(), updatedAt = nowProvider()))
-                                        true
+                                        if (modelRecoveryProbeEngine.shouldRunPeriodicWaitProbe(
+                                                providerId = recoveryPlan.targetProviderId,
+                                                modelId = recoveryPlan.targetModelId,
+                                                nowMs = nowProvider(),
+                                            )
+                                        ) {
+                                            val probeOutcome = modelRecoveryProbeEngine.probeModel(
+                                                agentId = agentProfile.agentId,
+                                                providerId = recoveryPlan.targetProviderId,
+                                                modelId = recoveryPlan.targetModelId,
+                                                trigger = ModelVerificationTrigger.PERIODIC_RECOVERY_PROBE,
+                                                stepId = runningStep.stepId,
+                                            )
+                                            if (probeOutcome.verificationState.isUsable) {
+                                                wokenByPeriodicProbe = true
+                                                notifyAgentModelRetestPassed(
+                                                    agentId = agentProfile.agentId,
+                                                    providerId = recoveryPlan.targetProviderId,
+                                                    modelId = recoveryPlan.targetModelId,
+                                                    latencyMs = probeOutcome.verificationState.latencyMs,
+                                                    diagnosis = probeOutcome.diagnosis,
+                                                    stepId = runningStep.stepId,
+                                                    trigger = ModelVerificationTrigger.PERIODIC_RECOVERY_PROBE,
+                                                )
+                                                recoveryEngine.recordDecision(
+                                                    SupervisorDecisionRecord(
+                                                        taskId = taskId,
+                                                        stepId = runningStep.stepId,
+                                                        agentId = agentProfile.agentId,
+                                                        decisionType = SupervisorDecisionType.MODEL_RETEST_PASSED,
+                                                        reason = probeOutcome.verificationState.message,
+                                                        evidence = "Periodic wait probe passed (latencyMs=${probeOutcome.verificationState.latencyMs})",
+                                                        actionTaken = "Cancelled remaining quota wait and resumed immediately",
+                                                        result = "RESUMED_IMMEDIATELY",
+                                                    ),
+                                                )
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        } else {
+                                            true
+                                        }
                                     }
                                 },
                             )
                             recoveryEngine.clearFailedModelsForStep(runningStep.stepId)
                             val latestProfile = registry.get(agentProfile.agentId)
-                            val userSwitchedModel = wokenByModelSwitch || (
+                            val userSwitchedModel = wokenByModelSwitch || wokenByPeriodicProbe || (
                                 latestProfile != null && (
                                     latestProfile.providerId != agentProfile.providerId ||
                                         latestProfile.modelId != agentProfile.modelId
                                     )
                                 )
                             if (userSwitchedModel && latestProfile != null) {
-                                val resumedMsg = "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
-                                updateSnapshot(taskId, SupervisorOperationalStatus.SUPERVISING, resumedMsg, activePhase = "SUPERVISING")
+                                val resumedMsg = if (wokenByPeriodicProbe) {
+                                    "ทดสอบโมเดล ${latestProfile.modelId} ผ่านแล้ว — เชื่อมต่อสำเร็จและเริ่มทำงานต่อทันที"
+                                } else {
+                                    "ตรวจพบการเปลี่ยนโมเดลเป็น ${latestProfile.modelId} ที่พร้อมใช้งาน — ข้ามเวลารอโควต้าและเริ่มทำงานต่อทันที"
+                                }
+                                updateSnapshot(taskId, SupervisorOperationalStatus.SUPERVISING, resumedMsg, activePhase = "CONNECTED")
                                 onStepLifecycleUpdate(
                                     StepLifecycleUpdate(
                                         projectId = task.projectId,
@@ -2855,22 +3415,24 @@ class AutonomousSupervisorEngine(
                                         stepTitle = runningStep.title,
                                         agentId = latestProfile.agentId,
                                         agentDisplayName = latestProfile.displayName,
-                                        phase = "PROGRESS",
+                                        phase = if (wokenByPeriodicProbe) "MODEL_RECONNECTED" else "PROGRESS",
                                         detail = resumedMsg,
                                     ),
                                 )
-                                recoveryEngine.recordDecision(
-                                    SupervisorDecisionRecord(
-                                        taskId = taskId,
-                                        stepId = runningStep.stepId,
-                                        agentId = latestProfile.agentId,
-                                        decisionType = SupervisorDecisionType.TASK_RESUMED,
-                                        reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during quota wait",
-                                        evidence = "wokenByModelSwitch=$wokenByModelSwitch",
-                                        actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
-                                        result = "RESUMED_IMMEDIATELY",
-                                    ),
-                                )
+                                if (!wokenByPeriodicProbe) {
+                                    recoveryEngine.recordDecision(
+                                        SupervisorDecisionRecord(
+                                            taskId = taskId,
+                                            stepId = runningStep.stepId,
+                                            agentId = latestProfile.agentId,
+                                            decisionType = SupervisorDecisionType.TASK_RESUMED,
+                                            reason = "User switched agent to verified model ${latestProfile.providerId}/${latestProfile.modelId} during quota wait",
+                                            evidence = "wokenByModelSwitch=$wokenByModelSwitch",
+                                            actionTaken = "Cancelled remaining quota wait and resumed immediately on ${latestProfile.modelId}",
+                                            result = "RESUMED_IMMEDIATELY",
+                                        ),
+                                    )
+                                }
                             } else {
                                 registry.register(
                                     agentProfile.copy(
@@ -3722,11 +4284,16 @@ class AutonomousSupervisorEngine(
         activePhase: String = status.name,
     ) {
         val steps = taskStore.listStepsForTask(taskId)
+        val allHealth = healthMonitor.snapshotAll()
+        val spvConn = spvConnectionStates[taskId] ?: ModelConnectionState.CONNECTED
+        val devConn = devConnectionStates[taskId] ?: ModelConnectionState.CONNECTED
+        val verStates = modelRecoveryProbeEngine.verificationStates.value
+        val bannerTone = computeBannerTone(status, spvConn, devConn, allHealth, verStates)
         val snap = SupervisorUiSnapshot(
             taskId = taskId,
             status = status,
             statusDetail = detail,
-            agentHealth = healthMonitor.snapshotAll(),
+            agentHealth = allHealth,
             recoveryHistory = recoveryEngine.auditTrail(taskId),
             completedSteps = steps.count { it.status == StepStatus.COMPLETED },
             totalSteps = steps.size,
@@ -3735,8 +4302,10 @@ class AutonomousSupervisorEngine(
             activeStepTitle = activeStepTitle,
             activePhase = activePhase,
             efficiencyMetrics = efficiencyMetricsFor(taskId),
-            spvConnectionState = spvConnectionStates[taskId] ?: ModelConnectionState.CONNECTED,
-            devConnectionState = devConnectionStates[taskId] ?: ModelConnectionState.CONNECTED,
+            spvConnectionState = spvConn,
+            devConnectionState = devConn,
+            modelVerificationStates = verStates,
+            healthBannerTone = bannerTone,
         )
         val evictedIds = mutableListOf<String>()
         synchronized(snapshotLock) {

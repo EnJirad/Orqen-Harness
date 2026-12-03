@@ -27,6 +27,9 @@ enum class SupervisorDecisionType {
     TASK_COMPLETED,
     TASK_BLOCKED,
     SUPERVISOR_FALLBACK,
+    MODEL_RETEST_STARTED,
+    MODEL_RETEST_PASSED,
+    MODEL_RETEST_FAILED,
 }
 
 data class SupervisorDecisionRecord(
@@ -502,10 +505,15 @@ class AutonomousRecoveryEngine(
     }
 
     /**
-     * Clears stale failure, quota-reset, and switch-budget entries for a newly verified
-     * ([providerId], [modelId]) pair so the supervisor can run on it immediately without waiting.
+     * Clears stale failure, quota-reset, switch-budget, and (when [stepId] is supplied)
+     * deduplication entries for a newly verified ([providerId], [modelId]) pair so the supervisor
+     * can resume on it immediately without waiting.
      */
-    fun onModelSwitchedAndVerified(providerId: String, modelId: String) {
+    fun onModelRetestVerified(
+        providerId: String,
+        modelId: String,
+        stepId: String? = null,
+    ) {
         val cleanProvider = providerId.trim()
         val cleanModel = modelId.trim()
         if (cleanProvider.isNotEmpty()) {
@@ -516,6 +524,20 @@ class AutonomousRecoveryEngine(
         failedModelKeysPerStep.values.forEach { failedSet ->
             failedSet.remove(key)
         }
-        modelSwitchCountPerStep.clear()
+        if (!stepId.isNullOrBlank()) {
+            modelSwitchCountPerStep.remove(stepId)
+            val prefix = "$stepId:"
+            processedRecoveryIds.removeAll { it.startsWith(prefix) }
+        } else {
+            modelSwitchCountPerStep.clear()
+        }
+    }
+
+    /**
+     * Clears stale failure, quota-reset, and switch-budget entries for a newly verified
+     * ([providerId], [modelId]) pair so the supervisor can run on it immediately without waiting.
+     */
+    fun onModelSwitchedAndVerified(providerId: String, modelId: String) {
+        onModelRetestVerified(providerId = providerId, modelId = modelId, stepId = null)
     }
 }

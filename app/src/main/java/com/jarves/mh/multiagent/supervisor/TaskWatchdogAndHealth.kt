@@ -180,7 +180,11 @@ class AgentHealthMonitor(
                 firstOutputAtMs = current.firstOutputAtMs ?: now,
                 lastActivityAtMs = now,
                 lastMeaningfulProgressAtMs = now,
+                consecutiveFailures = 0,
+                recentProviderErrors = emptyList(),
+                rateLimitedUntilMs = 0L,
                 connectionAlive = true,
+                connectionState = ModelConnectionState.CONNECTED,
             )
 
             ProgressEventType.TOOL_STARTED -> current.copy(
@@ -189,7 +193,11 @@ class AgentHealthMonitor(
                 lastMeaningfulProgressAtMs = now,
                 activeToolName = event.toolName ?: "tool",
                 toolStartedAtMs = now,
+                consecutiveFailures = 0,
+                recentProviderErrors = emptyList(),
+                rateLimitedUntilMs = 0L,
                 connectionAlive = true,
+                connectionState = ModelConnectionState.CONNECTED,
             )
 
             ProgressEventType.TOOL_COMPLETED -> current.copy(
@@ -198,6 +206,9 @@ class AgentHealthMonitor(
                 lastMeaningfulProgressAtMs = now,
                 activeToolName = null,
                 toolStartedAtMs = null,
+                consecutiveFailures = 0,
+                recentProviderErrors = emptyList(),
+                rateLimitedUntilMs = 0L,
                 connectionAlive = true,
                 connectionState = ModelConnectionState.CONNECTED,
             )
@@ -213,7 +224,10 @@ class AgentHealthMonitor(
                 lastMeaningfulProgressAtMs = now,
                 lastSuccessfulExecutionAtMs = now,
                 consecutiveFailures = 0,
+                recentProviderErrors = emptyList(),
+                rateLimitedUntilMs = 0L,
                 connectionAlive = true,
+                connectionState = ModelConnectionState.CONNECTED,
             )
 
             ProgressEventType.CANCELLED -> current.copy(
@@ -293,6 +307,51 @@ class AgentHealthMonitor(
         )
         records[agentId] = updated
         return updated
+    }
+
+    /**
+     * Marks [agentId] healthy/connected AND clears degraded/error states on any peer agent
+     * sharing the same verified ([providerId], [modelId]) pair so stale error badges never linger.
+     */
+    fun markModelRecovered(
+        agentId: String,
+        providerId: String,
+        modelId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): AgentHealthRecord {
+        val cleanProvider = providerId.trim()
+        val cleanModel = modelId.trim()
+        val primary = markHealthy(agentId, cleanProvider, cleanModel, nowMs)
+        val degradedStates = setOf(
+            AgentHealthState.PROVIDER_ERROR,
+            AgentHealthState.RATE_LIMITED,
+            AgentHealthState.TIMEOUT,
+            AgentHealthState.UNAVAILABLE,
+            AgentHealthState.RECOVERING,
+        )
+        if (cleanProvider.isNotBlank()) {
+            records.entries.forEach { (id, rec) ->
+                if (id == agentId) return@forEach
+                val providerMatches = rec.providerId.trim() == cleanProvider
+                val modelMatches = cleanModel.isBlank() || rec.modelId.trim() == cleanModel
+                val isDegraded = rec.healthState in degradedStates ||
+                    rec.connectionState != ModelConnectionState.CONNECTED ||
+                    rec.recentProviderErrors.isNotEmpty() ||
+                    rec.rateLimitedUntilMs > 0L
+                if (providerMatches && modelMatches && isDegraded) {
+                    records[id] = rec.copy(
+                        healthState = AgentHealthState.HEALTHY,
+                        lastActivityAtMs = nowMs,
+                        consecutiveFailures = 0,
+                        recentProviderErrors = emptyList(),
+                        rateLimitedUntilMs = 0L,
+                        connectionAlive = true,
+                        connectionState = ModelConnectionState.CONNECTED,
+                    )
+                }
+            }
+        }
+        return primary
     }
 
     /** Clears any active rate-limit window on [providerId] (e.g. after a verified manual model switch). */

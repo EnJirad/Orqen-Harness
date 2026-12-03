@@ -1,38 +1,57 @@
-# Part 1 Report: Core Logic & Domain Models (Local-First Workspace & Real-Time File Synchronization)
+# Part 1 Report: Core Logic & Domain Models — Model Error Auto-Retest, Instant Resume & Green Status Reconciliation
 
-- **Assignment ID:** `asgn-673a895e-7`
-- **Task ID:** `T-1EFD96AC`
-- **Plan ID:** `plan-33179c7a` (v1)
+- **Assignment ID:** `asgn-bf923052-8`
+- **Task ID:** `T-EDA88385`
+- **Plan ID:** `plan-377b91ee` (v1)
 - **Part ID:** `part-1`
-- **Step ID:** `step-part-1-impl-6e4e4d`
+- **Step ID:** `step-part-1-impl-831900`
 - **Assigned Agent:** `agent-02`
-- **Scope:** Core business logic, domain models, pure unit-testable engine files (strictly disjoint from UI files)
+- **Scope:** Core business logic, domain models, and pure unit-testable engine files (disjoint from UI/ViewModel files)
+
+## Root Causes Addressed
+1. When an agent step failed (e.g. idle stream, network glitch, timeout, quota/rate-limit), `AutonomousSupervisorEngine` jumped straight to backoff/failover/quota-wait without first probing whether the current model itself was actually broken or whether the app simply needed to reconnect.
+2. `AgentHealthMonitor` cleared `consecutiveFailures` on `COMPLETED`, but did not clear `recentProviderErrors`, `rateLimitedUntilMs`, or reset `ModelConnectionState.CONNECTED` on `PROGRESS`, `TOOL_STARTED`, `COMPLETED`, or peer agents sharing the recovered `(providerId, modelId)`.
+3. `SupervisorUiSnapshot` did not expose unified `modelVerificationStates` or `healthBannerTone`, and `markAgentConnected` did not flip `RECOVERING`/`BLOCKED` banner status back to green when no failing agents remained.
+4. Fixed a pre-existing compile blocker on `main` (`OfficeWorldEngine.kt:66` referencing non-existent `AgentRoleType.MANAGER` instead of `AgentRoleType.TEAM_LEADER`).
 
 ## Modified / Created Source Files
-1. `app/src/main/java/com/jarves/mh/multiagent/workspace/WorkspaceAtomicIo.kt` — Atomic file writes (`ATOMIC_MOVE` + `fsync` + cleanup) and `FileVersionStamp` (mtime, size, SHA-256).
-2. `app/src/main/java/com/jarves/mh/multiagent/workspace/CanonicalWorkspaceResolver.kt` — Single canonical local workspace resolver (`team_workspaces/<projectId>` <-> `/workspace/<safeSlug>`), bidirectional path translation, and safe remote artifact application.
-3. `app/src/main/java/com/jarves/mh/multiagent/workspace/WorkspaceFileTreeEngine.kt` — Unbounded workspace snapshot/fingerprint (removes 400-file and depth-7 limits), lazy directory listing, paginated tree builder, and exact change delta detection.
-4. `app/src/main/java/com/jarves/mh/multiagent/workspace/LocalWorkspaceWatcher.kt` — Recursive `WatchService` filesystem watcher with dynamic subdirectory registration, event debouncing/deduplication, ignored directory exclusions, bounded polling fallback, and clean project-switching/recovery lifecycle.
-5. `app/src/main/java/com/jarves/mh/multiagent/workspace/LiveEditorSyncEngine.kt` — Live editor synchronization engine with external change detection, auto-reload when clean, unsaved-change conflict protection (`CONFLICT_DIRTY`), safe atomic saves, and explicit reload-latest action.
-6. `app/src/main/java/com/jarves/mh/multiagent/git/LocalFirstGitEngine.kt` — Local-first Git engine separating local status/diff/checkpoint commits from policy-gated remote push, plus safe pull protection (`BLOCKED_LOCAL_CHANGES`, `--ff-only`).
-7. `app/src/main/java/com/jarves/mh/multiagent/git/GitHubSyncCoordinator.kt` — Backed by `LocalFirstGitEngine` while preserving `IGitHubSyncCoordinator` compatibility.
-8. `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt` — Delegated `resolveSafeWorkspace` to `CanonicalWorkspaceResolver.resolveSafeHostWorkspace` with optional `projectId`.
-9. `app/src/main/java/com/jarves/mh/runtime/WorkspaceToolExecutor.kt` — Switched `write_file`/`edit_file` to `WorkspaceAtomicIo` and added `rename_file`/`move_file` tool support.
+1. `app/src/main/java/com/jarves/mh/multiagent/office/OfficeWorldEngine.kt`
+   - Replaced `AgentRoleType.MANAGER` with `AgentRoleType.TEAM_LEADER` on the default Owner character.
+2. `app/src/main/java/com/jarves/mh/multiagent/model/ModelVerification.kt`
+   - Added `ModelVerificationTrigger`, `ModelProbeDiagnosis`, `HealthBannerTone`, `ModelProbeRawResult`, `ModelProbeOutcome`, `TeamModelHealthSummary`, and `ModelHealthStatusResolver` (`reconcileAgentAfterSuccessfulProbe`, `resolveTeamHealth`).
+   - Extended `ModelVerificationState` with defaulted diagnostic/timestamp/trigger fields and `isGreenConnected`.
+   - Added `ModelSwitchVerification.checkingRetest` and `ModelSwitchVerification.resolveRetest` while keeping all existing 3-arg APIs backward compatible.
+3. `app/src/main/java/com/jarves/mh/multiagent/supervisor/ModelRecoveryProbeEngine.kt` *(New)*
+   - Added `ModelProbeExecutor`, `ModelRecoveryProbeConfig`, and `ModelRecoveryProbeEngine` with bounded step auto-probe budgets (`maxAutoProbesPerStep`), interval throttling (`minAutoProbeIntervalMs`, `periodicWaitProbeIntervalMs`), timeout protection (`probeTimeoutMs`), concurrent probe deduplication (`inFlightProbes`), and `StateFlow<Map<String, ModelVerificationState>>`.
+4. `app/src/main/java/com/jarves/mh/multiagent/supervisor/TaskWatchdogAndHealth.kt`
+   - Cleared `consecutiveFailures`, `recentProviderErrors`, `rateLimitedUntilMs`, and restored `ModelConnectionState.CONNECTED` on `PROGRESS`, `TOOL_STARTED`, `TOOL_COMPLETED`, and `COMPLETED`.
+   - Added `AgentHealthMonitor.markModelRecovered(...)` to recover both the target agent and peer agents sharing the verified `(providerId, modelId)`.
+5. `app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousRecoveryEngine.kt`
+   - Added `SupervisorDecisionType.MODEL_RETEST_STARTED`, `MODEL_RETEST_PASSED`, `MODEL_RETEST_FAILED`.
+   - Added `onModelRetestVerified(providerId, modelId, stepId)` and delegated `onModelSwitchedAndVerified` to it.
+6. `app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousSupervisorEngine.kt`
+   - Added `modelProbeExecutor`, `modelProbeConfig`, `modelRecoveryProbeEngine`, `modelVerificationStates`, and snapshot fields (`modelVerificationStates`, `healthBannerTone`).
+   - Wired immediate error-triggered auto-retest in both sequential and parallel failure paths (skipping backoff/failover and resuming immediately when probe passes).
+   - Wired periodic background retest inside `WAIT_FOR_QUOTA_RESET` slices (both sequential and parallel) to wake waiting loops early if the model recovers.
+   - Added `retestAgentModelAndResumeNow(...)` and `notifyAgentModelRetestPassed(...)` for on-demand retesting, unblocking recoverable `BLOCKED` tasks/steps, waking sleeping waits, and flipping health/connection banners to `GREEN_HEALTHY` + `CONNECTED`.
+7. `app/src/main/java/com/jarves/mh/runtime/TeamAgentRunner.kt`
+   - Added `probeModelForRecovery(...)`, `retestAndResume(...)`, and `asModelProbeExecutor(...)` bridging real `ProviderManager.testConnection` and Antigravity CLI/OAuth checks into `ModelRecoveryProbeEngine`.
 
-## Automated Tests Added
-- `app/src/test/java/com/jarves/mh/multiagent/workspace/LocalWorkspaceSyncTest.kt` (real disk + WatchService, Scenarios 1–5, 7–14, 18)
-- `app/src/test/java/com/jarves/mh/multiagent/git/LocalFirstGitEngineTest.kt` (real local + bare-remote git repos, Scenarios 6, 15–17)
+## Unit & Integration Tests Added
+- `app/src/test/java/com/jarves/mh/multiagent/ModelRecoveryProbeTest.kt`
+  - Diagnosis classification (`resolveRetest` distinguishing app-reconnect recovery vs quota/auth/invalid-model/unreachable).
+  - Team health status reconciliation & green/red banner transitions (`ModelHealthStatusResolver`).
+  - `AgentHealthMonitor` stale error cleanup & peer recovery (`markModelRecovered`, `PROGRESS`).
+  - `ModelRecoveryProbeEngine` throttling, step budget, deduplication, and timeout handling.
+  - Sequential error auto-retest pass (0ms immediate resume) & fail (clean failover).
+  - Parallel batch worker auto-retest pass & immediate resume.
+  - Periodic wait-loop probe waking 1-hour `WAIT_FOR_QUOTA_RESET` early.
+  - Manual on-demand `retestAgentModelAndResumeNow` waking active wait and unblocking recoverable `BLOCKED` tasks.
 
-## Workspace Sync Audit Reports
-- `.orqen/reports/workspace-sync/01_EXECUTION_PATH_AUDIT.md`
-- `.orqen/reports/workspace-sync/02_ROOT_CAUSE_ANALYSIS.md`
-- `.orqen/reports/workspace-sync/03_LOCAL_WORKSPACE_FIXES.md`
-- `.orqen/reports/workspace-sync/04_REALTIME_FILE_WATCHER.md`
-- `.orqen/reports/workspace-sync/05_EDITOR_SYNC.md`
-- `.orqen/reports/workspace-sync/06_GIT_LOCAL_FIRST.md`
-- `.orqen/reports/workspace-sync/07_TEST_EVIDENCE.md`
-- `.orqen/reports/workspace-sync/08_REMAINING_ISSUES.md`
+## Contracts Exposed for Part 2 (UI) & Part 3 (Integration)
+- **Part 2 (UI):** Observe `ModelVerificationState.isGreenConnected` / `diagnosis` / `trigger`, `HealthBannerTone` (`GREEN_HEALTHY`, `AMBER_CHECKING`, `RED_ISSUE`), `ModelHealthStatusResolver.resolveTeamHealth(...)`, and `SupervisorUiSnapshot.healthBannerTone` / `modelVerificationStates`.
+- **Part 3 (ViewModel Integration):** Pass `modelProbeExecutor = teamAgentRunner.asModelProbeExecutor(...)` into `AutonomousSupervisorEngine`, call `autonomousSupervisorEngine.retestAgentModelAndResumeNow(...)` / `teamAgentRunner.retestAndResume(...)` on manual retest actions, and reconcile UI banners via `ModelHealthStatusResolver.resolveTeamHealth(...)`.
 
-## Verification Status
-- Local Gradle execution skipped per STRICT BUILD POLICY (GitHub-only CI).
-- Pushed to GitHub `main` for remote `android-build` workflow (`testOnlineDebugUnitTest` + `assembleOnlineDebug`).
+## CI Verification Status
+- Local Gradle execution is skipped per STRICT BUILD POLICY (GitHub-only CI).
+- Pending commit, push to `origin/main`, and remote GitHub Actions verification (`testOnlineDebugUnitTest` + `assembleOnlineDebug`).
