@@ -174,9 +174,6 @@ object ReviewProtocol {
                 val afterToken = body.substring(tokenMatch.range.last + 1)
                 val rest = afterToken.replace(CLOSING_INLINE_DECORATION, "").trim()
 
-                if (rest.isEmpty() || rest.none { it.isLetterOrDigit() }) {
-                    return "Reviewer rejected the work."
-                }
                 if (REASON_SEPARATOR.containsMatchIn(rest)) {
                     val inlineReason = rest.replace(REASON_SEPARATOR, "").trim()
                     if (inlineReason.isNotBlank()) {
@@ -188,6 +185,9 @@ object ReviewProtocol {
                         ?.take(400)
                         .orEmpty()
                     return nextLineReason.ifBlank { "Reviewer rejected the work." }
+                }
+                if (rest.isEmpty() || rest.none { it.isLetterOrDigit() }) {
+                    return "Reviewer rejected the work."
                 }
                 if (rest.startsWith("(")) {
                     return rest.take(400)
