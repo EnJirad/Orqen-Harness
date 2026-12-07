@@ -47,7 +47,7 @@ object SkillSeeding {
 
     /**
      * Skill directory names must match `[a-z0-9]+(-[a-z0-9]+)*`, so a human title such as
-     * "Frontend Design ✨" becomes `frontend-design`; an empty result means the title carried no
+     * "Frontend Design (Pro)" becomes `frontend-design-pro`; an empty result means the title carried no
      * usable identifier and the skill simply stays prompt-delivered.
      */
     internal fun slugOf(title: String): String? = title
