@@ -282,6 +282,8 @@ private data class RuntimeRetryRequest(
     val prompt: String,
     val history: List<ChatMessage>,
     val provider: ProviderProfile,
+    /** Skill the owner picked for this turn; replayed verbatim by the API-key retry path. */
+    val selectedSkill: String? = null,
 )
 
 data class QueuedFollowUp(
@@ -773,6 +775,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val skillManager by lazy {
         com.jarves.mh.skills.SkillManager(getApplication())
+    }
+
+    /**
+     * Installed skill the owner explicitly picked for the next turn, if any.
+     *
+     * The name is passed to the bridge, which mounts the skill directory and adds one pointer line
+     * instead of the instruction body. `null` means "auto": every enabled skill is mounted and the
+     * agent's own skill loader decides when to read it.
+     */
+    @Volatile
+    private var selectedSkillName: String? = null
+
+    fun selectSkillForNextTurn(name: String?) {
+        selectedSkillName = name?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Mirrors the app's skill catalogue into mountable `SKILL.md` directories once per session.
+     *
+     * Without this the mount path would only ever see skills imported as files, and every skill the
+     * owner already had would keep costing ~900 characters of prompt on every turn.
+     */
+    private fun ensureSkillsMaterialised() {
+        runCatching {
+            val root = File(getApplication<Application>().filesDir, "skills")
+            com.jarves.mh.runtime.SkillSeeding.materialise(root, skillManager.skills.value)
+        }
     }
     private val teamAgentRunner by lazy {
         com.jarves.mh.runtime.TeamAgentRunner(getApplication(), installer, providerManager, skillManager = skillManager)
@@ -6935,7 +6964,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?.let { "[User Profile: Address the user as \"$it\" in your replies.]\n" }
             .orEmpty()
         val soloWorkspaceDir = File(getApplication<Application>().filesDir, "projects/${project.id}")
-        val soloSkillsTag = skillManager.buildSkillsPromptSection(soloWorkspaceDir, requestText)
+        // Skills are mounted into the guest instead of pasted here: the reference block names them,
+        // and the agent reads SKILL.md only in the turns that actually need it.
+        ensureSkillsMaterialised()
+        val soloSkillsTag = skillManager.buildSkillsReferenceSection(soloWorkspaceDir, requestText)
             .takeIf { it.isNotBlank() }
             ?.let { "$it\n" }
             .orEmpty()
@@ -6956,6 +6988,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             prompt = runtimePrompt,
             history = history,
             provider = state.value.provider,
+            selectedSkill = selectedSkillName,
         )
         viewModelScope.launch {
             activeRuntimeRequest?.let { request ->
@@ -6966,6 +6999,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     request.prompt,
                     request.history,
                     request.provider,
+                    request.selectedSkill,
                 )
             }
         }
@@ -7418,6 +7452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 request.prompt,
                 request.history,
                 request.provider,
+                request.selectedSkill,
             )
         }
         return true

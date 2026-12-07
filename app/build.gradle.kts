@@ -288,6 +288,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
+    // SKILL.md front matter (name/description) is YAML. Parsing it with a real parser keeps
+    // installed skills from GitHub / skills.sh usable without hand-rolled quote-and-colon cases.
+    implementation("org.yaml:snakeyaml:2.4")
     implementation("com.github.luben:zstd-jni:1.5.7-12@aar")
 
     testImplementation("junit:junit:4.13.2")

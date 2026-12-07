@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.jarves.mh.R
 import com.jarves.mh.ui.AppStrings
+import com.jarves.mh.model.AgentKind
 import com.jarves.mh.model.ChatMessage
 import com.jarves.mh.model.ChangeItem
 import com.jarves.mh.model.DiffLine
@@ -93,7 +94,7 @@ class ClaudeRuntimeBridge(
     private var lastThinkingUpdateAt = 0L
     private var currentThinkingBlockId = 0L
 
-    override suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile): String = withContext(Dispatchers.IO + NonCancellable) {
+    override suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile, selectedSkill: String?): String = withContext(Dispatchers.IO + NonCancellable) {
         val sessionId = UUID.randomUUID().toString()
         finishedSessions.remove(sessionId)
         activeSessionId = sessionId
@@ -122,6 +123,7 @@ class ClaudeRuntimeBridge(
             return@withContext sessionId
         }
 
+        var skillSession: AgentSkillSession? = null
         var formatGateway: LocalFormatGateway? = null
         var openRouterGateway: OpenRouterRoutingGateway? = null
         runCatching {
@@ -162,7 +164,13 @@ class ClaudeRuntimeBridge(
 
             // Build a context-aware prompt that includes conversation history
             val guestWorkspacePath = "/workspace/$projectSlug"
-            val contextPrompt = buildContextPrompt(prompt, conversationHistory, guestWorkspacePath, projectKind)
+            // Skills and MCP servers are delivered as mounts and native config, not as prompt text:
+            // the request only gains a pointer to the selected skill's SKILL.md.
+            skillSession = AgentSkillSession.prepare(
+                context, installed, AgentKind.CLAUDE_CODE, projectId, workspace, guestWorkspacePath, selectedSkill,
+            )
+            val request = skillSession?.prompt(prompt, selectedSkill) ?: prompt
+            val contextPrompt = buildContextPrompt(request, conversationHistory, guestWorkspacePath, projectKind)
 
             val command = buildList {
                 add(launch.executable)
@@ -179,6 +187,7 @@ class ClaudeRuntimeBridge(
                 add("--max-turns")
                 // Same budget as the API lane: capability must not depend on the transport.
                 add(CoreAgentPolicy.MAX_TURNS.toString())
+                addAll(skillSession?.arguments.orEmpty())
             }
             Log.d("ClaudeBridge", "Launching command: $command")
             val process = installer.process(
@@ -188,6 +197,7 @@ class ClaudeRuntimeBridge(
                 launch.environment,
                 command,
                 guestWorkspacePath = guestWorkspacePath,
+                extraBinds = skillSession?.binds.orEmpty(),
             )
             activeProcess = process
             if (userStopRequested) process.destroy()
@@ -279,6 +289,7 @@ class ClaudeRuntimeBridge(
                 )
             }
         }
+        skillSession?.close()
         formatGateway?.close()
         openRouterGateway?.close()
         activeProcess = null

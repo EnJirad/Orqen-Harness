@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.jarves.mh.R
 import com.jarves.mh.ui.AppStrings
+import com.jarves.mh.model.AgentKind
 import com.jarves.mh.model.ChangeItem
 import com.jarves.mh.model.ChatMessage
 import com.jarves.mh.model.DevStack
@@ -59,7 +60,7 @@ class DshRuntimeBridge(
     @Volatile private var foregroundResultPosted: Boolean = false
     @Volatile private var lastThinkingUpdateAt: Long = 0L
 
-    override suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile): String = withContext(Dispatchers.IO + NonCancellable) {
+    override suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile, selectedSkill: String?): String = withContext(Dispatchers.IO + NonCancellable) {
         val sessionId = UUID.randomUUID().toString()
         finishedSessions.remove(sessionId)
         activeSessionId = sessionId
@@ -86,6 +87,7 @@ class DshRuntimeBridge(
             return@withContext sessionId
         }
 
+        var skillSession: AgentSkillSession? = null
         var openRouterGateway: OpenRouterRoutingGateway? = null
         runCatching {
             RuntimeTaskController.stopAction = {
@@ -128,8 +130,14 @@ class DshRuntimeBridge(
             if (route.keyEnv != FALLBACK_KEY_ENV) environment.remove(FALLBACK_KEY_ENV)
 
             val guestWorkspacePath = "/workspace/$projectSlug"
-            val contextPrompt = buildContextPrompt(prompt, conversationHistory, guestWorkspacePath, projectKind)
-            val command = listOf("/usr/local/bin/dsh", "--profile", "sdk")
+            // Skills are mounted where dsh looks for them and named in one pointer line; MCP servers
+            // arrive as a --patch overlay. Neither is ever pasted into the prompt.
+            skillSession = AgentSkillSession.prepare(
+                context, installed, AgentKind.DEEPSEEK_HARNESS, projectId, workspace, guestWorkspacePath, selectedSkill,
+            )
+            val request = skillSession?.prompt(prompt, selectedSkill) ?: prompt
+            val contextPrompt = buildContextPrompt(request, conversationHistory, guestWorkspacePath, projectKind)
+            val command = listOf("/usr/local/bin/dsh", "--profile", "sdk") + skillSession?.arguments.orEmpty()
             Log.d("DshBridge", "Route: ${route.name}, Model: ${provider.model}")
             val process = installer.process(
                 installed.proot,
@@ -142,6 +150,7 @@ class DshRuntimeBridge(
                 // hard-link emulation turns that rename into a dangling `.l2s`
                 // symlink after the temp file is removed, losing the real file.
                 emulateHardLinks = false,
+                extraBinds = skillSession?.binds.orEmpty(),
             )
             activeProcess = process
             if (userStopRequested) process.destroy()
@@ -192,6 +201,7 @@ class DshRuntimeBridge(
                 )
             }
         }
+        skillSession?.close()
         openRouterGateway?.close()
         activeProcess = null
         activeSessionId = null

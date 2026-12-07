@@ -16,7 +16,22 @@ data class RuntimeLaunchConfig(
 
 interface RuntimeBridge {
     val events: Flow<RuntimeEvent>
-    suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile): String    suspend fun respondToApproval(request: ToolRequest, approved: Boolean)
+    suspend fun startSession(
+        projectId: String,
+        projectSlug: String,
+        projectKind: ProjectKind,
+        prompt: String,
+        conversationHistory: List<ChatMessage>,
+        provider: ProviderProfile,
+        /**
+         * Installed skill the owner explicitly picked for this turn, if any.
+         *
+         * Only the skill *path* reaches the prompt; the body stays on disk and is mounted into the
+         * guest, so the model reads it in the turns that need it. See [AgentSkillSession].
+         */
+        selectedSkill: String? = null,
+    ): String
+    suspend fun respondToApproval(request: ToolRequest, approved: Boolean)
     suspend fun stopSession(sessionId: String)
     suspend fun stopActiveSession()
     suspend fun undoLastChanges(projectId: String): Boolean

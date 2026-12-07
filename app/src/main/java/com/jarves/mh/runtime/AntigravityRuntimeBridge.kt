@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.ContextCompat
 import com.jarves.mh.R
 import com.jarves.mh.ui.AppStrings
+import com.jarves.mh.model.AgentKind
 import com.jarves.mh.model.ChatMessage
 import com.jarves.mh.model.ChangeItem
 import com.jarves.mh.model.ProjectKind
@@ -316,6 +317,7 @@ class AntigravityRuntimeBridge(
         prompt: String,
         conversationHistory: List<ChatMessage>,
         provider: ProviderProfile,
+        selectedSkill: String?,
     ): String = withContext(Dispatchers.IO + NonCancellable) {
         val sessionId = UUID.randomUUID().toString()
         val sessionStartedAtMillis = System.currentTimeMillis()
@@ -332,6 +334,7 @@ class AntigravityRuntimeBridge(
             return@withContext sessionId
         }
 
+        var skillSession: AgentSkillSession? = null
         runCatching {
             RuntimeTaskController.stopAction = {
                 userStopRequested = true
@@ -343,6 +346,13 @@ class AntigravityRuntimeBridge(
             val workspace = checkpoints.ensureWorkspace(projectId)
             checkpoints.createCheckpoint(projectId, workspace)
             val before = checkpoints.snapshot(workspace)
+            val guestWorkspace = "/workspace/$projectSlug"
+            // agy keeps conversation state CLI-side (--conversation), so the only prompt growth it can
+            // see is the skill/MCP delivery: mount the skills, name one path, never paste the body.
+            skillSession = AgentSkillSession.prepare(
+                context, installed, AgentKind.ANTIGRAVITY, projectId, workspace, guestWorkspace, selectedSkill,
+            )
+            val selectedPrompt = skillSession?.prompt(prompt, selectedSkill) ?: prompt
             val command = antigravityCommand(model(), effort(), conversationId(projectId))
             val process = installer.process(
                 installed.proot,
@@ -350,14 +360,15 @@ class AntigravityRuntimeBridge(
                 workspace,
                 emptyMap(),
                 command,
-                guestWorkspacePath = "/workspace/$projectSlug",
+                guestWorkspacePath = guestWorkspace,
                 emulateHardLinks = false,
+                extraBinds = skillSession?.binds.orEmpty(),
             )
             activeProcess = process
             if (userStopRequested) process.destroy()
             val request = JSONObject()
                 .put("event", "user")
-                .put("message", JSONObject().put("content", antigravityWorkspacePrompt(projectSlug, prompt)))
+                .put("message", JSONObject().put("content", antigravityWorkspacePrompt(projectSlug, selectedPrompt)))
                 .toString() + "\n"
             process.outputStream.write(request.toByteArray())
             process.outputStream.flush()
@@ -485,6 +496,7 @@ class AntigravityRuntimeBridge(
             if (userStopRequested) cancelForegroundRuntime()
             else finishForegroundRuntime(false, projectSlug, message)
         }
+        skillSession?.close()
         activeProcess = null
         activeSessionId = null
         activeProjectSlug = ""

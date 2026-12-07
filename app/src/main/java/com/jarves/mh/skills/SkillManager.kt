@@ -133,6 +133,22 @@ class SkillManager(context: Context? = null) {
     }
 
     /**
+     * Builds a *reference* block: skill names only, never instructions.
+     *
+     * The CLI lanes mount each installed skill directory and the agent reads `SKILL.md` when the
+     * current step needs it, so repeating the body in the prompt would pay for the same text on
+     * every turn. This block exists only to tell the model which skills are available.
+     */
+    fun buildSkillsReferenceSection(workspaceDir: File?, userPrompt: String = ""): String {
+        val resolved = resolveSkillsForWorkspace(workspaceDir, userPrompt)
+        if (resolved.skills.isEmpty()) return ""
+        return "<active_skills mode=\"${if (resolved.isAutoMode) "auto" else "manual"}\">" +
+            resolved.skills.joinToString(", ") { it.name } +
+            " — installed in the agent's skills directory; read SKILL.md only if this request needs it." +
+            "</active_skills>"
+    }
+
+    /**
      * Builds a compact prompt block injected into AI Team and Solo Studio requests.
      */
     fun buildSkillsPromptSection(workspaceDir: File?, userPrompt: String = ""): String {

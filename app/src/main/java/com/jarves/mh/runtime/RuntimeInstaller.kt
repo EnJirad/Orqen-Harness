@@ -2032,6 +2032,14 @@ class RuntimeInstaller(private val context: Context) {
         pseudoTerminal: Boolean = false,
         ptyRows: Int = 40,
         ptyColumns: Int = 120,
+        /**
+         * Extra host→guest bind mounts layered on top of the standard ones.
+         *
+         * An agent skill session uses this to expose an installed `SKILL.md` directory at the path
+         * the CLI discovers skills from. Mounting is what keeps skill bodies out of the prompt: the
+         * agent reads the file only when the current step actually needs it.
+         */
+        extraBinds: List<Pair<File, String>> = emptyList(),
     ): Process {
         check(ensureRootfsCompatibilityLinks()) { "Core runtime has an invalid Linux filesystem layout" }
         require(
@@ -2078,6 +2086,11 @@ class RuntimeInstaller(private val context: Context) {
             add("${effectiveHostWorkspace.absolutePath}:$guestWorkspacePath")
             add("-b")
             add("${bridge.absolutePath}:/pocket-bridge")
+            extraBinds.forEach { (source, target) ->
+                require(target.startsWith("/")) { "Bind target must be absolute: $target" }
+                add("-b")
+                add("${source.absolutePath}:$target")
+            }
             add("-w")
             add(guestWorkspacePath)
             addAll(guestCommand)
