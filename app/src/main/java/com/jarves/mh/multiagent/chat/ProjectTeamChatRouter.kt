@@ -100,6 +100,33 @@ class ProjectTeamChatRouter {
             current
         }
 
+    /**
+     * Resolves a pending Start AI Team confirmation strictly for the originating `(projectId, chatId)`
+     * when the owner replies with a short confirmation phrase (either via the suggested confirmation
+     * button or by replying "โอเค" / "ทำต่อ" / "ok" / "continue" in that exact chat).
+     *
+     * Returns `null` when:
+     * - [projectId] or [chatId] is blank or does not match the originating chat,
+     * - another project is already running or the team is already running, or
+     * - [replyText] is not a concise confirmation reply (e.g. a question, negation, or new task spec).
+     */
+    fun matchStartConfirmation(
+        projectId: String?,
+        chatId: String?,
+        replyText: String,
+        teamIsRunning: Boolean,
+        runningProjectId: String?,
+    ): PendingStartConfirmation? {
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return null
+        if (teamIsRunning) return null
+        val cleanRunning = runningProjectId?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanRunning != null && cleanRunning != cleanProject) return null
+        if (!isStartConfirmationReply(replyText)) return null
+        return getPendingStartConfirmation(cleanProject, cleanChat)
+    }
+
     fun isAwaitingStartConfirmation(projectId: String?, chatId: String?): Boolean {
         val cleanProject = projectId?.trim().orEmpty()
         val cleanChat = chatId?.trim().orEmpty()
@@ -237,37 +264,72 @@ class ProjectTeamChatRouter {
         ): Boolean = activeProjectId == targetProjectId && activeChatId == targetChatId
 
         /**
-         * Returns true when a short Task Mode reply confirms a pending Start AI Team prompt
-         * (e.g., tapping the "โอเค ทำต่อเลย" chip or sending "ok" / "continue" / "ทำต่อ").
-         * Longer new task instructions return false so they start a fresh objective instead.
+         * Returns true when a concise reply confirms a pending Start AI Team prompt
+         * (e.g., tapping the "โอเค ทำต่อเลย" button or replying "โอเค" / "ทำต่อ" / "ok" / "continue").
+         * Rejects questions, negations, and new task instructions (such as "Start building this
+         * based on our finalized discussion.") so they never hijack a fresh objective.
          */
         fun isStartConfirmationReply(text: String): Boolean {
             val normalized = text.trim().lowercase().replace(Regex("\\s+"), " ")
-            if (normalized.isBlank() || normalized.length > 64) return false
-            val confirmationPhrases = listOf(
-                "โอเค",
-                "ทำต่อ",
-                "ต่อเลย",
-                "ตกลง",
-                "ยืนยัน",
-                "เริ่มเลย",
-                "ลุยเลย",
-                "ดำเนินการต่อ",
-                "ok",
-                "okay",
-                "yes",
-                "continue",
-                "proceed",
-                "confirm",
-                "go ahead",
-                "start",
+            if (normalized.isBlank() || normalized.length > 48) return false
+
+            val questionIndicators = listOf("?", "ไหม", "มั้ย", "หรือเปล่า", "หรือยัง", "why ", "how ", "what ")
+            if (questionIndicators.any { normalized.contains(it) }) return false
+
+            val negationIndicators = listOf(
+                "ไม่", "อย่า", "ยกเลิก", "หยุด", "เดี๋ยว", "รอ",
+                "don't", "dont", "can't", "cant", "never", "cancel", "stop", "wait", "hold",
             )
-            return confirmationPhrases.any { phrase ->
-                normalized == phrase ||
-                    normalized.startsWith("$phrase ") ||
-                    normalized.endsWith(" $phrase") ||
-                    (phrase.length >= 4 && normalized.contains(phrase))
+            if (negationIndicators.any { normalized.contains(it) }) return false
+
+            val cleaned = normalized
+                .replace(Regex("[.,!~\"'`():;\\-]+"), " ")
+                .trim()
+                .replace(Regex("\\s+"), " ")
+            if (cleaned.isBlank()) return false
+
+            val tokens = cleaned.split(" ").filter { it.isNotBlank() }
+            if (tokens.isEmpty() || tokens.size > 5) return false
+            if (tokens.any { it == "no" || it == "not" }) return false
+
+            val thaiPoliteSuffixes = listOf("ครับผม", "นะครับ", "นะคะ", "ครับ", "ค่ะ", "จ้า", "นะ", "เลย")
+            fun stripThaiPoliteSuffix(token: String): String {
+                var cur = token
+                var changed = true
+                while (changed && cur.length > 2) {
+                    changed = false
+                    for (suffix in thaiPoliteSuffixes) {
+                        if (cur.length > suffix.length && cur.endsWith(suffix)) {
+                            cur = cur.removeSuffix(suffix)
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                return cur
             }
+
+            val coreTokens = setOf(
+                "โอเค", "เค", "ทำต่อ", "ทำต่อได้", "ทำ", "ทำได้", "ต่อ", "ต่อได้",
+                "ตกลง", "ยืนยัน", "เริ่ม", "เริ่มได้", "ลุย", "ดำเนินการต่อ", "ดำเนินการ",
+                "จัดไป", "จัด",
+                "ok", "okay", "yes", "yep", "yeah", "sure",
+                "continue", "proceed", "confirm", "confirmed", "start", "resume",
+            )
+            val modifierTokens = setOf(
+                "ครับ", "ค่ะ", "ครับผม", "นะ", "นะครับ", "นะคะ", "เลย", "ได้", "ได้เลย", "ดี",
+                "please", "pls", "now", "team", "it", "go", "ahead",
+            )
+
+            var hasCore = cleaned == "go ahead" || cleaned.contains("go ahead")
+            for (tok in tokens) {
+                val stem = stripThaiPoliteSuffix(tok)
+                val isCore = tok in coreTokens || stem in coreTokens
+                val isModifier = tok in modifierTokens || stem in modifierTokens
+                if (!isCore && !isModifier) return false
+                if (isCore) hasCore = true
+            }
+            return hasCore
         }
     }
 }

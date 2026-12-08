@@ -748,10 +748,25 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(pocketDevApp.contains("onStartTeam = { viewModel.startTeamWork(originChatId = state.activeTeamChatId) }"))
         assertTrue(pocketDevApp.contains("onResumeTeam = { viewModel.resumeTeamWork(originChatId = state.activeTeamChatId) }"))
 
-        // Chat-scoped confirmation wiring: clearTeamChat, postTeamChatMessage, and postTeamChatMessageWithImages
+        // Chat-scoped confirmation wiring: clearTeamChat and postTeamChatMessage -> tryConfirmPendingStartTeamWork -> confirmAndStartPendingTeamWork
         assertTrue(mainVm.contains("projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)"))
-        assertTrue(mainVm.contains("projectTeamChatRouter.getPendingStartConfirmation(projectId, targetChatId)"))
-        assertTrue(mainVm.contains("confirmAndStartPendingTeamWork(projectId, originChatId = targetChatId)"))
+        assertTrue(mainVm.contains("projectTeamChatRouter.matchStartConfirmation("))
+        assertTrue(mainVm.contains("confirmAndStartPendingTeamWork(originProjectId, originChatId = originChatId)"))
+
+        val postFnStart = mainVm.indexOf("fun postTeamChatMessage(")
+        val confirmHelperCall = mainVm.indexOf("if (tryConfirmPendingStartTeamWork(projectId, targetChatId, text, type, ownerName))", startIndex = postFnStart)
+        val normalBranchStart = mainVm.indexOf("if (type == GroupMessageType.NORMAL || ownerRoute == null || !ownerRoute.shouldCreateTask)", startIndex = postFnStart)
+        val clearPendingInPost = mainVm.indexOf("clearPendingStartConfirmation(it)", startIndex = postFnStart)
+        assertTrue("postTeamChatMessage must exist", postFnStart > 0)
+        assertTrue("postTeamChatMessage must check tryConfirmPendingStartTeamWork", confirmHelperCall > postFnStart)
+        assertTrue(
+            "tryConfirmPendingStartTeamWork must run before the Chat Mode early return so typing โอเค/ทำต่อ in the originating chat confirms Start AI Team",
+            confirmHelperCall < normalBranchStart,
+        )
+        assertTrue(
+            "tryConfirmPendingStartTeamWork must run before generic task send clears pending confirmation",
+            confirmHelperCall < clearPendingInPost,
+        )
     }
 
     @Test
@@ -785,6 +800,37 @@ class ProjectChatSessionAndNavigationTest {
         assertNull(router.getPendingStartConfirmation("proj-A", "chat-A2"))
         assertEquals("Continue proj-A work", router.getPendingStartConfirmation("proj-A", "chat-A1")?.proactiveObjective)
 
+        // matchStartConfirmation confirms strictly in originating (projectId, chatId) when idle
+        val matched = router.matchStartConfirmation(
+            projectId = "proj-A",
+            chatId = "chat-A1",
+            replyText = "โอเค ทำต่อเลย",
+            teamIsRunning = false,
+            runningProjectId = null,
+        )
+        assertEquals("chat-A1", matched?.chatId)
+        assertEquals("Continue proj-A work", matched?.proactiveObjective)
+
+        // Mismatched chat, running team, another running project, or non-confirmation reply must NOT confirm
+        assertNull(
+            router.matchStartConfirmation("proj-A", "chat-A2", "โอเค ทำต่อเลย", teamIsRunning = false, runningProjectId = null),
+        )
+        assertNull(
+            router.matchStartConfirmation("proj-A", "chat-A1", "โอเค ทำต่อเลย", teamIsRunning = true, runningProjectId = "proj-A"),
+        )
+        assertNull(
+            router.matchStartConfirmation("proj-A", "chat-A1", "โอเค ทำต่อเลย", teamIsRunning = false, runningProjectId = "proj-B"),
+        )
+        assertNull(
+            router.matchStartConfirmation(
+                "proj-A",
+                "chat-A1",
+                "Start building this based on our finalized discussion.",
+                teamIsRunning = false,
+                runningProjectId = null,
+            ),
+        )
+
         // Clearing chat-A2 leaves chat-A1 and proj-B untouched
         router.clearPendingStartConfirmation("proj-A", "chat-A2")
         assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
@@ -795,11 +841,27 @@ class ProjectChatSessionAndNavigationTest {
         assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
         assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
 
-        // Confirmation reply matching recognizes short confirmations and rejects brand-new specifications
+        // Confirmation reply matching recognizes concise Thai/English confirmations
         assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("โอเค ทำต่อเลย"))
         assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ทำต่อ"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ทำต่อครับ"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("โอเคครับ ทำต่อเลย"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ยืนยัน"))
         assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ok"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ok, continue!"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("yes, go ahead"))
         assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("continue"))
+
+        // Rejects questions, negations, standalone polite particles, and new task/discussion-build commands
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Start building this based on our finalized discussion."))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Start a new calculator app"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("ไม่ทำต่อแล้ว"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("don't continue"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("no, cancel"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("ทำต่อหรือยัง?"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("continue?"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("ครับ"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("please"))
         assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Implement OAuth2 login screen with biometric fallback and full unit tests"))
         assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Build a calculator screen"))
     }

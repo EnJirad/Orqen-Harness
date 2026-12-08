@@ -8559,7 +8559,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
-        projectTeamChatRouter.clearPendingStartConfirmation(_state.value.activeTeamProject?.id)
+        _state.value.activeTeamProject?.id?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
                 orqenTaskStore.upsertTask(
@@ -8805,7 +8805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         teamCycleJob?.cancel()
         teamCycleJob = null
         val activeProjId = _state.value.activeTeamProject?.id
-        projectTeamChatRouter.clearPendingStartConfirmation(activeProjId)
+        activeProjId?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
         projectTeamChatRouter.clearDirectives(activeProjId)
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
@@ -9273,6 +9273,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         team = team,
                         onTaskStarted = { queued ->
                             activeSupervisedTaskId = queued.taskId
+                            projectTeamChatRouter.bindTaskChat(activeProj.id, queued.taskId, targetChatId)
                             _state.update { it.copy(activeSupervisedTaskId = queued.taskId) }
                             updateTeamForegroundNotification(activeProj.name, "Continuing queued task: ${queued.title.take(50)}")
                         },
@@ -11496,6 +11497,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeTeamChatJobs[turnTarget] = job
     }
 
+    private fun tryConfirmPendingStartTeamWork(
+        projectId: String?,
+        targetChatId: String?,
+        text: String,
+        messageType: GroupMessageType,
+        ownerName: String,
+    ): Boolean {
+        val pending = projectTeamChatRouter.matchStartConfirmation(
+            projectId = projectId,
+            chatId = targetChatId,
+            replyText = text,
+            teamIsRunning = _state.value.teamIsRunning,
+            runningProjectId = _state.value.runningTeamProjectId,
+        ) ?: return false
+        val originProjectId = pending.projectId
+        val originChatId = pending.chatId
+        appendProjectTeamMessage(
+            projectId = originProjectId,
+            chatId = originChatId,
+            senderSlot = null,
+            senderName = ownerName,
+            text = text,
+            messageType = messageType,
+        )
+        clearTeamChatDraft(originProjectId, originChatId)
+        confirmAndStartPendingTeamWork(originProjectId, originChatId = originChatId)
+        return true
+    }
+
     fun postTeamChatMessage(
         text: String,
         type: GroupMessageType = GroupMessageType.NORMAL,
@@ -11505,6 +11535,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _state.value.activeTeamProject?.id
         val targetChatId = projectId?.let { resolveTargetTeamChatId(it, chatId) }
         val ownerName = effectiveOwnerName()
+
+        // If the user is confirming a pending Start AI Team prompt from the exact originating
+        // (projectId, targetChatId) chat — either via the suggested confirmation button
+        // ("โอเค ทำต่อเลย", TASK_ASSIGNMENT) or by replying "โอเค" / "ทำต่อ" / "ok" in that chat —
+        // execute that chat's pending confirmation directly instead of falling through to
+        // generic chat or generic task-send (which would drop proactiveObjective).
+        if (tryConfirmPendingStartTeamWork(projectId, targetChatId, text, type, ownerName)) {
+            return
+        }
 
         // STRICT MODE SEPARATION (Phase 3):
         // The selected mode (`type`) is authoritative.
@@ -11606,33 +11645,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             explicitInstruction = text,
         ).ifBlank { text }
 
-        // If the user is confirming a pending Start AI Team prompt from the exact originating
-        // (projectId, targetChatId) chat (e.g., tapping "โอเค ทำต่อเลย" or sending "ทำต่อ"/"ok"),
-        // execute that chat's pending confirmation directly instead of dropping proactiveObjective.
-        val matchingPendingStart = if (projectId != null && targetChatId != null) {
-            projectTeamChatRouter.getPendingStartConfirmation(projectId, targetChatId)
-        } else null
-        val runningIdBeforeConfirm = _state.value.runningTeamProjectId
-        val canConfirmPendingStart = matchingPendingStart != null &&
-            com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isStartConfirmationReply(text) &&
-            !_state.value.teamIsRunning &&
-            (runningIdBeforeConfirm == null || runningIdBeforeConfirm == projectId)
-        if (canConfirmPendingStart && projectId != null && targetChatId != null) {
-            appendProjectTeamMessage(
-                projectId = projectId,
-                chatId = targetChatId,
-                senderSlot = null,
-                senderName = ownerName,
-                text = text,
-                messageType = type,
-            )
-            clearTeamChatDraft(projectId, targetChatId)
-            confirmAndStartPendingTeamWork(projectId, originChatId = targetChatId)
-            return
-        }
-
         // Explicit new task cancels any pending Start confirmation prompt for this project
-        projectTeamChatRouter.clearPendingStartConfirmation(projectId)
+        projectId?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
         _state.update { st ->
             st.copy(
                 teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
