@@ -10458,8 +10458,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     expectedLogin = expectedLogin,
                     ghExecutablePath = RuntimeInstaller.GITHUB_CLI_GUEST_PATH,
                 )
+                val gitConfigFile = File(workspace, ".git/config")
+                val hasOriginInGitConfig = gitConfigFile.isFile &&
+                    runCatching { gitConfigFile.readText().contains("[remote \"origin\"]") }.getOrDefault(false)
+                val remoteUrlToSet = sanitizedInputUrl ?: savedUrl.takeIf { !hasOriginInGitConfig }
                 val script = com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildGuestPushScript(
-                    remoteUrlToSet = savedUrl,
+                    remoteUrlToSet = remoteUrlToSet,
                     profile = authProfile,
                 )
                 val pushEnv = com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildProcessEnvironment(
@@ -10484,12 +10488,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     raw = rawLog,
                 )
 
+                val observedPushUrls = sanitizedLog.lineSequence()
+                    .filter { it.startsWith("ORQEN_PUSH_URL=") }
+                    .map { it.removePrefix("ORQEN_PUSH_URL=").trim() }
+                    .filter { it.isNotBlank() }
+                    .toList()
                 val observedRemoteUrl = sanitizedLog.lineSequence()
                     .firstOrNull { it.startsWith("ORQEN_REMOTE_URL=") }
                     ?.removePrefix("ORQEN_REMOTE_URL=")
                     ?.trim()
                     ?.takeIf { it.isNotBlank() }
                     ?: savedUrl.orEmpty()
+                val effectivePushTarget = com.jarves.mh.multiagent.git.GitHubCliGitAuth.classifyEffectivePushUrls(
+                    if (observedPushUrls.isNotEmpty()) observedPushUrls.joinToString("\n") else observedRemoteUrl,
+                )
                 val localCommitSha = sanitizedLog.lineSequence()
                     .firstOrNull { it.startsWith("ORQEN_LOCAL_COMMIT_SHA=") }
                     ?.removePrefix("ORQEN_LOCAL_COMMIT_SHA=")
@@ -10544,10 +10556,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         startPostPushApkDelivery(project = project, commitSha = pushedSha, originChatId = targetChatId)
                     } else {
-                        val remoteClassification = com.jarves.mh.multiagent.git.GitHubCliGitAuth
-                            .classifyRemote(observedRemoteUrl)
+                        val (remoteClassification, diagnosticRemoteUrl) = com.jarves.mh.multiagent.git.GitHubCliGitAuth
+                            .resolveFailureClassification(effectivePushTarget, sanitizedLog)
                         val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
-                            .diagnoseWithScriptMarkers(sanitizedLog, remoteUrl = observedRemoteUrl)
+                            .diagnoseWithScriptMarkers(sanitizedLog, remoteUrl = diagnosticRemoteUrl)
                         val promptState = com.jarves.mh.multiagent.git.GitHubCliGitAuth.resolvePushPromptState(
                             isAutoPush = isAuto,
                             remoteClassification = remoteClassification,

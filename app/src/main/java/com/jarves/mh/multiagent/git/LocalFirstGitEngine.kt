@@ -290,20 +290,14 @@ class LocalFirstGitEngine(
         val headSha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
         val isAutoPush = !policy.explicitUserApproval
 
-        val rawRemoteUrl = runGit("remote", "get-url", remoteName).getOrDefault("").trim()
-        val remoteClassification = GitHubCliGitAuth.classifyRemote(rawRemoteUrl)
-        val sanitizedRemoteUrl = when (remoteClassification) {
-            is GitRemoteClassification.SupportedGitHubHttps -> {
-                if (remoteClassification.hadEmbeddedCredentials) {
-                    runGit("remote", "set-url", remoteName, remoteClassification.sanitizedUrl)
-                }
-                remoteClassification.sanitizedUrl
-            }
-            is GitRemoteClassification.NonGitHub -> remoteClassification.sanitizedUrl
-            GitRemoteClassification.InvalidOrEmpty -> ""
-        }
+        stripLegacyGitHubCredentials(remoteName)
+        val rawEffectivePushUrls = resolveEffectivePushUrls(remoteName)
+        val pushTarget = GitHubCliGitAuth.classifyEffectivePushUrls(rawEffectivePushUrls)
+        val rawFetchUrl = runGit("remote", "get-url", remoteName).getOrDefault("").trim()
+        val fetchClassification = GitHubCliGitAuth.classifyRemote(rawFetchUrl)
 
-        if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+        if (pushTarget.hasSupportedGitHubHttps) {
+            val primaryGitHubTarget = pushTarget.supportedGitHubHttpsTargets.first()
             val verification = authVerifier.verify(githubAuthProfile)
             val authFailureMarker = when (verification) {
                 is GitHubCliAuthVerification.Authenticated -> null
@@ -323,10 +317,10 @@ class LocalFirstGitEngine(
                     is GitHubCliAuthVerification.Authenticated -> ""
                 }
                 val markerLog = listOf(detailLine, authFailureMarker).filter { it.isNotBlank() }.joinToString("\n")
-                val diagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(markerLog, sanitizedRemoteUrl)
+                val diagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(markerLog, primaryGitHubTarget.sanitizedUrl)
                 val promptState = GitHubCliGitAuth.resolvePushPromptState(
                     isAutoPush = isAutoPush,
-                    remoteClassification = remoteClassification,
+                    remoteClassification = primaryGitHubTarget,
                     diagnosis = diagnosis,
                     localCommitSha = headSha,
                     localCommitPreserved = headSha.isNotBlank(),
@@ -346,7 +340,7 @@ class LocalFirstGitEngine(
             }
         }
 
-        val pushRes = runRemoteGit(remoteClassification, "push", "-u", remoteName, targetBranch)
+        val pushRes = runRemoteGitForPush(pushTarget, "push", "-u", remoteName, targetBranch)
         if (pushRes.isSuccess) {
             val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault(headSha).trim()
             return@withContext GitOperationResult(
@@ -354,7 +348,7 @@ class LocalFirstGitEngine(
                 commitSha = sha,
                 message = "Pushed $targetBranch ($sha) to $remoteName.",
                 localCommitPreserved = sha.isNotBlank(),
-                authOutcome = if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+                authOutcome = if (pushTarget.hasSupportedGitHubHttps) {
                     GitPushAuthOutcome.AUTHENTICATED
                 } else {
                     GitPushAuthOutcome.NONE
@@ -362,12 +356,17 @@ class LocalFirstGitEngine(
             )
         }
         val pushOutput = GitHubCliGitAuth.sanitizeSecrets(pushRes.exceptionOrNull()?.message.orEmpty())
-        val diagnosis = GitPushDiagnostics.diagnose(pushOutput, sanitizedRemoteUrl)
+        val (failureClassification, diagnosticRemoteUrl) = GitHubCliGitAuth.resolveFailureClassification(
+            pushTarget = pushTarget,
+            rawOutput = pushOutput,
+        )
+        val diagnosis = GitPushDiagnostics.diagnose(pushOutput, diagnosticRemoteUrl)
         if (autoRecoverNonFastForward && diagnosis.autoRecoverable) {
             val recovered = recoverFromNonFastForward(
                 remoteName = remoteName,
                 branchName = targetBranch,
-                remoteClassification = remoteClassification,
+                pushTarget = pushTarget,
+                fetchClassification = fetchClassification,
                 isAutoPush = isAutoPush,
                 headSha = headSha,
             )
@@ -375,7 +374,7 @@ class LocalFirstGitEngine(
         }
         val promptState = GitHubCliGitAuth.resolvePushPromptState(
             isAutoPush = isAutoPush,
-            remoteClassification = remoteClassification,
+            remoteClassification = failureClassification,
             diagnosis = diagnosis,
             localCommitSha = headSha,
             localCommitPreserved = headSha.isNotBlank(),
@@ -384,7 +383,7 @@ class LocalFirstGitEngine(
             success = false,
             commitSha = headSha,
             message = "Git push failed: ${diagnosis.summary}",
-            errorDetails = GitPushDiagnostics.describeFailure(pushOutput, sanitizedRemoteUrl),
+            errorDetails = GitPushDiagnostics.describeFailure(pushOutput, diagnosticRemoteUrl),
             recoverable = diagnosis.autoRecoverable || diagnosis.requiresGitHubConnect,
             failureKind = diagnosis.kind,
             requiresGitHubConnect = diagnosis.requiresGitHubConnect,
@@ -401,11 +400,12 @@ class LocalFirstGitEngine(
     private fun recoverFromNonFastForward(
         remoteName: String,
         branchName: String,
-        remoteClassification: GitRemoteClassification,
+        pushTarget: GitEffectivePushTarget,
+        fetchClassification: GitRemoteClassification,
         isAutoPush: Boolean,
         headSha: String,
     ): GitOperationResult? {
-        if (runRemoteGit(remoteClassification, "fetch", remoteName, branchName).isFailure) return null
+        if (runRemoteGit(fetchClassification, "fetch", remoteName, branchName).isFailure) return null
         val remoteRef = "$remoteName/$branchName"
         val counts = runGit("rev-list", "--left-right", "--count", "$remoteRef...HEAD").getOrNull() ?: return null
         val parts = counts.trim().split(Regex("\\s+"))
@@ -468,20 +468,15 @@ class LocalFirstGitEngine(
             )
         }
 
-        val retry = runRemoteGit(remoteClassification, "push", "-u", remoteName, branchName)
+        val retry = runRemoteGitForPush(pushTarget, "push", "-u", remoteName, branchName)
         val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault(headSha).trim()
-        val sanitizedRemoteUrl = when (remoteClassification) {
-            is GitRemoteClassification.SupportedGitHubHttps -> remoteClassification.sanitizedUrl
-            is GitRemoteClassification.NonGitHub -> remoteClassification.sanitizedUrl
-            GitRemoteClassification.InvalidOrEmpty -> ""
-        }
         return if (retry.isSuccess) {
             GitOperationResult(
                 success = true,
                 commitSha = sha,
                 message = "Integrated $behind remote commit(s) into $branchName and pushed ($sha).",
                 localCommitPreserved = sha.isNotBlank(),
-                authOutcome = if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+                authOutcome = if (pushTarget.hasSupportedGitHubHttps) {
                     GitPushAuthOutcome.AUTHENTICATED
                 } else {
                     GitPushAuthOutcome.NONE
@@ -489,10 +484,14 @@ class LocalFirstGitEngine(
             )
         } else {
             val retryOutput = GitHubCliGitAuth.sanitizeSecrets(retry.exceptionOrNull()?.message.orEmpty())
-            val retryDiagnosis = GitPushDiagnostics.diagnose(retryOutput, sanitizedRemoteUrl)
+            val (retryClassification, retryRemoteUrl) = GitHubCliGitAuth.resolveFailureClassification(
+                pushTarget = pushTarget,
+                rawOutput = retryOutput,
+            )
+            val retryDiagnosis = GitPushDiagnostics.diagnose(retryOutput, retryRemoteUrl)
             val promptState = GitHubCliGitAuth.resolvePushPromptState(
                 isAutoPush = isAutoPush,
-                remoteClassification = remoteClassification,
+                remoteClassification = retryClassification,
                 diagnosis = retryDiagnosis,
                 localCommitSha = sha,
                 localCommitPreserved = sha.isNotBlank(),
@@ -501,7 +500,7 @@ class LocalFirstGitEngine(
                 success = false,
                 commitSha = sha,
                 message = "Git push failed after integrating remote commits: ${retryDiagnosis.summary}",
-                errorDetails = GitPushDiagnostics.describeFailure(retryOutput, sanitizedRemoteUrl),
+                errorDetails = GitPushDiagnostics.describeFailure(retryOutput, retryRemoteUrl),
                 recoverable = true,
                 failureKind = retryDiagnosis.kind,
                 requiresGitHubConnect = retryDiagnosis.requiresGitHubConnect,
@@ -565,7 +564,8 @@ class LocalFirstGitEngine(
                 behindCount = preState.behindCount,
             )
         }
-        val classification = GitHubCliGitAuth.classifyRemote(preState.remoteUrl)
+        val fetchRemoteUrl = runGit("remote", "get-url", remoteName).getOrDefault(preState.remoteUrl).trim()
+        val classification = GitHubCliGitAuth.classifyRemote(fetchRemoteUrl)
         val fetchRes = runRemoteGit(classification, "fetch", remoteName)
         if (fetchRes.isFailure) {
             return@withContext GitPullResult(
@@ -606,6 +606,74 @@ class LocalFirstGitEngine(
             aheadCount = 0,
             behindCount = 0,
         )
+    }
+
+    private fun resolveEffectivePushUrls(remoteName: String): String {
+        val allPush = runGit("remote", "get-url", "--push", "--all", remoteName)
+        if (allPush.isSuccess) {
+            val value = allPush.getOrDefault("").trim()
+            if (value.isNotBlank()) return value
+        }
+        val singlePush = runGit("remote", "get-url", "--push", remoteName)
+        if (singlePush.isSuccess) {
+            val value = singlePush.getOrDefault("").trim()
+            if (value.isNotBlank()) return value
+        }
+        return runGit("remote", "get-url", remoteName).getOrDefault("").trim()
+    }
+
+    private fun stripLegacyGitHubCredentials(remoteName: String) {
+        val rawPushUrls = runGit("config", "--get-all", "remote.$remoteName.pushurl")
+            .getOrDefault("")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toList()
+        if (rawPushUrls.isNotEmpty()) {
+            var needsRewrite = false
+            val cleanedPushUrls = rawPushUrls.map { raw ->
+                val classified = GitHubCliGitAuth.classifyRemote(raw)
+                if (classified is GitRemoteClassification.SupportedGitHubHttps && classified.hadEmbeddedCredentials) {
+                    needsRewrite = true
+                    classified.sanitizedUrl
+                } else {
+                    raw
+                }
+            }
+            if (needsRewrite) {
+                runGit("config", "--unset-all", "remote.$remoteName.pushurl")
+                for (cleanUrl in cleanedPushUrls) {
+                    runGit("config", "--add", "remote.$remoteName.pushurl", cleanUrl)
+                }
+            }
+        }
+
+        val rawFetchUrl = runGit("config", "--get", "remote.$remoteName.url").getOrDefault("").trim()
+        if (rawFetchUrl.isNotBlank()) {
+            val classifiedFetch = GitHubCliGitAuth.classifyRemote(rawFetchUrl)
+            if (classifiedFetch is GitRemoteClassification.SupportedGitHubHttps && classifiedFetch.hadEmbeddedCredentials) {
+                runGit("remote", "set-url", remoteName, classifiedFetch.sanitizedUrl)
+            }
+        }
+    }
+
+    private fun runRemoteGitForPush(
+        pushTarget: GitEffectivePushTarget,
+        vararg args: String,
+    ): Result<String> {
+        val (fullArgs, env) = if (pushTarget.hasSupportedGitHubHttps) {
+            val helperArgs = GitHubCliGitAuth.gitCredentialHelperArgs(
+                pushTarget = pushTarget,
+                profile = githubAuthProfile,
+            )
+            (helperArgs + args.toList()) to GitHubCliGitAuth.buildProcessEnvironment(githubAuthProfile)
+        } else {
+            args.toList() to mapOf(
+                "GIT_TERMINAL_PROMPT" to "0",
+                "GCM_INTERACTIVE" to "never",
+            )
+        }
+        return runGitWithEnv(fullArgs, env)
     }
 
     private fun runRemoteGit(

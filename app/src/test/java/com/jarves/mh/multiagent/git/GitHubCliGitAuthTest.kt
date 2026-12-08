@@ -614,6 +614,468 @@ class GitHubCliGitAuthTest {
         }
     }
 
+    // --- 5. Effective push URL resolution (pushurl & pushInsteadOf) ---------
+
+    @Test
+    fun classifyEffectivePushUrls_and_gitCredentialHelperArgs_handleSingleAndMixedTargets() {
+        val profile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad")
+
+        val singleGh = GitHubCliGitAuth.classifyEffectivePushUrls("https://github.com/EnJirad/Orqen-Harness.git\n")
+        assertTrue(singleGh.hasSupportedGitHubHttps)
+        assertFalse(singleGh.hasNonGitHub)
+        assertFalse(singleGh.isMixed)
+        assertEquals(
+            listOf(
+                "-c", "credential.helper=",
+                "-c", "credential.https://github.com.helper=",
+                "-c", "credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential",
+            ),
+            GitHubCliGitAuth.gitCredentialHelperArgs(singleGh, profile),
+        )
+
+        val nonGh = GitHubCliGitAuth.classifyEffectivePushUrls("https://gitlab.com/team/app.git\ngit@github.com:team/app.git\n")
+        assertFalse(nonGh.hasSupportedGitHubHttps)
+        assertTrue(nonGh.hasNonGitHub)
+        assertTrue(GitHubCliGitAuth.gitCredentialHelperArgs(nonGh, profile).isEmpty())
+
+        val mixed = GitHubCliGitAuth.classifyEffectivePushUrls(
+            "https://github.com/EnJirad/Orqen-Harness.git\nhttps://gitlab.com/team/mirror.git\n",
+        )
+        assertTrue(mixed.hasSupportedGitHubHttps)
+        assertTrue(mixed.hasNonGitHub)
+        assertTrue(mixed.isMixed)
+        val mixedArgs = GitHubCliGitAuth.gitCredentialHelperArgs(mixed, profile)
+        assertFalse("Mixed push target must not wipe global credential.helper for non-GitHub mirror", mixedArgs.contains("credential.helper="))
+        assertTrue(mixedArgs.contains("credential.https://github.com.helper="))
+        assertTrue(mixedArgs.contains("credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential"))
+    }
+
+    @Test
+    fun fetchGitHubHttps_withNonGitHubPushUrl_manualAndAutoPushSkipGitHubCliAuthAndPrompt() = runBlocking {
+        val repo = createTempRepoWithCommit("https://github.com/EnJirad/Orqen-Harness.git")
+        try {
+            // Fetch URL is GitHub HTTPS, but effective push URL is GitLab HTTPS.
+            runRealGit(repo, "remote", "set-url", "--push", "origin", "https://gitlab.com/team/private-app.git")
+
+            var verifierCalled = false
+            val capturedPushArgs = mutableListOf<List<String>>()
+            val engine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier {
+                    verifierCalled = true
+                    GitHubCliAuthVerification.NotAuthenticated("not logged in")
+                },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) {
+                        capturedPushArgs += args
+                        Result.failure(
+                            IllegalStateException(
+                                "fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled",
+                            ),
+                        )
+                    } else {
+                        null
+                    }
+                },
+            )
+
+            val manualRes = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            val autoRes = engine.pushLocalCommits(
+                GitPushAuthorizationPolicy(
+                    autoPushEnabled = true,
+                    explicitUserApproval = false,
+                    testsPassed = true,
+                    reviewApproved = true,
+                ),
+            )
+
+            assertFalse("GitHub CLI verifier must NOT be called when effective pushurl is non-GitHub", verifierCalled)
+            assertEquals(2, capturedPushArgs.size)
+            assertTrue(capturedPushArgs.all { args -> args.none { it.contains("gh auth git-credential") } })
+            for (res in listOf(manualRes, autoRes)) {
+                assertFalse(res.success)
+                assertFalse("Must NOT require GitHub connect for non-GitHub pushurl", res.requiresGitHubConnect)
+                assertFalse(res.shouldPromptGitHubConnect)
+                assertEquals(GitPushAuthOutcome.NON_GITHUB_AUTH_FAILED, res.authOutcome)
+            }
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchGitHubHttps_withPushInsteadOfNonGitHub_skipsGitHubCliAuth() = runBlocking {
+        val repo = createTempRepoWithCommit("https://github.com/EnJirad/Orqen-Harness.git")
+        try {
+            runRealGit(repo, "config", "url.https://gitlab.com/.pushInsteadOf", "https://github.com/")
+
+            var verifierCalled = false
+            val capturedPushArgs = mutableListOf<List<String>>()
+            val engine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier {
+                    verifierCalled = true
+                    GitHubCliAuthVerification.NotAuthenticated("not logged in")
+                },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) {
+                        capturedPushArgs += args
+                        Result.failure(
+                            IllegalStateException(
+                                "fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled",
+                            ),
+                        )
+                    } else {
+                        null
+                    }
+                },
+            )
+
+            val res = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse("pushInsteadOf targeting GitLab must NOT call GitHub CLI verifier", verifierCalled)
+            assertTrue(capturedPushArgs.single().none { it.contains("gh auth git-credential") })
+            assertFalse(res.requiresGitHubConnect)
+            assertFalse(res.shouldPromptGitHubConnect)
+            assertEquals(GitPushAuthOutcome.NON_GITHUB_AUTH_FAILED, res.authOutcome)
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchNonGitHub_withGitHubHttpsPushUrl_manualAndAutoPushUseGitHubCliAuth() = runBlocking {
+        val repo = createTempRepoWithCommit("git@github.com:EnJirad/Orqen-Harness.git")
+        try {
+            // Fetch URL is SSH, but effective push URL is GitHub HTTPS.
+            runRealGit(repo, "remote", "set-url", "--push", "origin", "https://github.com/EnJirad/Orqen-Harness.git")
+
+            val capturedPushArgs = mutableListOf<List<String>>()
+            var verifierCalls = 0
+            val authenticatedEngine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier {
+                    verifierCalls++
+                    GitHubCliAuthVerification.Authenticated("EnJirad")
+                },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) {
+                        capturedPushArgs += args
+                        Result.success("ok")
+                    } else {
+                        null
+                    }
+                },
+            )
+
+            val manualOk = authenticatedEngine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            val autoOk = authenticatedEngine.pushLocalCommits(
+                GitPushAuthorizationPolicy(
+                    autoPushEnabled = true,
+                    explicitUserApproval = false,
+                    testsPassed = true,
+                    reviewApproved = true,
+                ),
+            )
+            assertTrue("Manual push should succeed via GitHub CLI helper", manualOk.success)
+            assertTrue("Auto-Push should succeed via GitHub CLI helper", autoOk.success)
+            assertEquals(GitPushAuthOutcome.AUTHENTICATED, manualOk.authOutcome)
+            assertEquals(GitPushAuthOutcome.AUTHENTICATED, autoOk.authOutcome)
+            assertEquals(2, verifierCalls)
+            assertEquals(2, capturedPushArgs.size)
+            assertTrue(
+                capturedPushArgs.all { args ->
+                    args.contains("credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential")
+                },
+            )
+
+            // When disconnected: manual push prompts Connect GitHub; Auto-Push preserves commit without login UI.
+            val disconnectedEngine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier { GitHubCliAuthVerification.NotAuthenticated("not logged in") },
+            )
+            val manualFail = disconnectedEngine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse(manualFail.success)
+            assertTrue(manualFail.requiresGitHubConnect)
+            assertTrue(manualFail.shouldPromptGitHubConnect)
+            assertEquals(GitPushAuthOutcome.GITHUB_CONNECT_REQUIRED, manualFail.authOutcome)
+
+            val autoFail = disconnectedEngine.pushLocalCommits(
+                GitPushAuthorizationPolicy(
+                    autoPushEnabled = true,
+                    explicitUserApproval = false,
+                    testsPassed = true,
+                    reviewApproved = true,
+                ),
+            )
+            assertFalse(autoFail.success)
+            assertTrue(autoFail.requiresGitHubConnect)
+            assertFalse("Auto-Push must never auto-open login UI", autoFail.shouldPromptGitHubConnect)
+            assertTrue(autoFail.localCommitPreserved)
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchNonGitHub_withPushInsteadOfGitHubHttps_usesGitHubCliAuth() = runBlocking {
+        val repo = createTempRepoWithCommit("git@github.com:EnJirad/Orqen-Harness.git")
+        try {
+            runRealGit(repo, "config", "url.https://github.com/.pushInsteadOf", "git@github.com:")
+
+            var verifierCalls = 0
+            val capturedPushArgs = mutableListOf<List<String>>()
+            val engine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier {
+                    verifierCalls++
+                    GitHubCliAuthVerification.Authenticated("EnJirad")
+                },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) {
+                        capturedPushArgs += args
+                        Result.success("ok")
+                    } else {
+                        null
+                    }
+                },
+            )
+
+            val res = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertTrue(res.success)
+            assertEquals(1, verifierCalls)
+            assertEquals(GitPushAuthOutcome.AUTHENTICATED, res.authOutcome)
+            assertTrue(
+                capturedPushArgs.single().contains("credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential"),
+            )
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyEmbeddedCredentialsInPushUrl_areStrippedBeforePushAndNeverLogged() = runBlocking {
+        val secretPat = "ghp_legacyPushUrlSecret987654"
+        val repo = createTempRepoWithCommit("git@github.com:EnJirad/Orqen-Harness.git")
+        try {
+            runRealGit(
+                repo,
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://x-access-token:$secretPat@github.com/EnJirad/Orqen-Harness.git",
+            )
+            val engine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier { GitHubCliAuthVerification.Authenticated("EnJirad") },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) Result.success("ok") else null
+                },
+            )
+
+            val res = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertTrue(res.success)
+            val pushUrlAfter = runRealGit(repo, "remote", "get-url", "--push", "origin").trim()
+            val fetchUrlAfter = runRealGit(repo, "remote", "get-url", "origin").trim()
+            assertEquals("https://github.com/EnJirad/Orqen-Harness.git", pushUrlAfter)
+            assertEquals("git@github.com:EnJirad/Orqen-Harness.git", fetchUrlAfter)
+            assertFalse(pushUrlAfter.contains(secretPat))
+            assertFalse(res.message.contains(secretPat))
+            assertFalse(res.errorDetails.contains(secretPat))
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mixedPushUrls_githubAndGitlab_usesHostScopedHelperAndDiagnosesGitlabFailureAsNonGitHub() = runBlocking {
+        val repo = createTempRepoWithCommit("https://github.com/EnJirad/Orqen-Harness.git")
+        try {
+            runRealGit(repo, "remote", "set-url", "--add", "--push", "origin", "https://github.com/EnJirad/Orqen-Harness.git")
+            runRealGit(repo, "remote", "set-url", "--add", "--push", "origin", "https://gitlab.com/team/mirror.git")
+
+            val capturedPushArgs = mutableListOf<List<String>>()
+            val engine = LocalFirstGitEngine(
+                workspaceDir = repo,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier { GitHubCliAuthVerification.Authenticated("EnJirad") },
+                gitCommandRunner = hybridGitRunner(repo) { args, _ ->
+                    if ("push" in args) {
+                        capturedPushArgs += args
+                        Result.failure(
+                            IllegalStateException(
+                                "fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled",
+                            ),
+                        )
+                    } else {
+                        null
+                    }
+                },
+            )
+
+            val res = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse(res.success)
+            val args = capturedPushArgs.single()
+            assertFalse("Mixed push must not wipe global credential.helper", args.contains("credential.helper="))
+            assertTrue(args.contains("credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential"))
+            assertFalse("GitLab mirror failure must not request GitHub Connect", res.requiresGitHubConnect)
+            assertFalse(res.shouldPromptGitHubConnect)
+            assertEquals(GitPushAuthOutcome.NON_GITHUB_AUTH_FAILED, res.authOutcome)
+        } finally {
+            repo.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_fetchGitHubHttps_withLocalBarePushUrl_pushesWithoutInvokingGh() {
+        val root = Files.createTempDirectory("orqen-guest-push-bare-pushurl").toFile()
+        try {
+            val bare = File(root, "remote.git").apply { mkdirs() }
+            runRealGit(bare, "init", "--bare")
+            runRealGit(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            initEmptyRepo(workspace)
+            // Fetch URL is GitHub HTTPS, but pushurl points to a non-GitHub bare remote.
+            runRealGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/Demo.git")
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", bare.absolutePath)
+            File(workspace, "hello.txt").writeText("pushed via pushurl\n")
+
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(profile = profile)
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Push to local bare pushurl should succeed without gh:\n$output", 0, exitCode)
+            assertFalse("gh must NEVER be called when effective pushurl is non-GitHub", markerFile.exists())
+            assertTrue("ORQEN_REMOTE_URL must report effective push URL:\n$output", output.contains("ORQEN_REMOTE_URL=${bare.absolutePath}"))
+            val remoteLog = runRealGit(bare, "log", "-1", "--pretty=%s", "refs/heads/main").trim()
+            assertEquals("chore: sync from ORQEN AI Team", remoteLog)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_fetchSsh_withGitHubHttpsPushUrl_verifiesGhStripsLegacyCredsAndEmitsPushUrl() {
+        val root = Files.createTempDirectory("orqen-guest-push-ssh-to-ghhttps").toFile()
+        try {
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            initEmptyRepo(workspace)
+            // Fetch URL is SSH, pushurl is GitHub HTTPS with legacy embedded credentials.
+            runRealGit(workspace, "remote", "add", "origin", "git@github.com:EnJirad/Demo.git")
+            runRealGit(
+                workspace,
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://x-access-token:ghp_pushUrlSecret55555@github.com/EnJirad/Demo.git",
+            )
+            File(workspace, "work.txt").writeText("local commit data\n")
+
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(profile = profile)
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals(1, exitCode)
+            assertTrue("gh MUST be invoked when effective pushurl is GitHub HTTPS", markerFile.exists())
+            assertTrue("Expected auth-required marker:\n$output", output.contains(GitPushDiagnostics.MARKER_GITHUB_AUTH_REQUIRED))
+            assertTrue(
+                "ORQEN_REMOTE_URL must report sanitized effective pushurl:\n$output",
+                output.contains("ORQEN_REMOTE_URL=https://github.com/EnJirad/Demo.git"),
+            )
+            assertFalse("Legacy token must not leak into script output", output.contains("ghp_pushUrlSecret55555"))
+            assertEquals("https://github.com/EnJirad/Demo.git", runRealGit(workspace, "remote", "get-url", "--push", "origin").trim())
+            assertEquals("git@github.com:EnJirad/Demo.git", runRealGit(workspace, "remote", "get-url", "origin").trim())
+            assertEquals("chore: sync from ORQEN AI Team", runRealGit(workspace, "log", "-1", "--pretty=%s").trim())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_fetchGitHubHttps_withPushInsteadOfLocalBare_pushesWithoutInvokingGh() {
+        val root = Files.createTempDirectory("orqen-guest-push-insteadof").toFile()
+        try {
+            val bare = File(root, "EnJirad/Demo.git").apply { mkdirs() }
+            runRealGit(bare, "init", "--bare")
+            runRealGit(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            initEmptyRepo(workspace)
+            runRealGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/Demo.git")
+            runRealGit(workspace, "config", "url.${root.absolutePath}/.pushInsteadOf", "https://github.com/")
+            File(workspace, "hello.txt").writeText("pushed via pushInsteadOf\n")
+
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(profile = profile)
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Push redirected via pushInsteadOf to bare repo should succeed:\n$output", 0, exitCode)
+            assertFalse("gh must NEVER be called when pushInsteadOf resolves to non-GitHub", markerFile.exists())
+            assertTrue(output.contains("ORQEN_REMOTE_URL=${bare.absolutePath}"))
+            val remoteLog = runRealGit(bare, "log", "-1", "--pretty=%s", "refs/heads/main").trim()
+            assertEquals("chore: sync from ORQEN AI Team", remoteLog)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     // --- Helpers ------------------------------------------------------------
 
     private fun initEmptyRepo(dir: File) {

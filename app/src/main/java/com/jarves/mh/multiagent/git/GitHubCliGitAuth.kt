@@ -29,6 +29,43 @@ sealed class GitRemoteClassification {
 }
 
 /**
+ * Classification of the effective push URLs for a Git remote as resolved by Git itself
+ * (`git remote get-url --push --all <remote>`), which accounts for `remote.<name>.pushurl`,
+ * fallback to `remote.<name>.url`, and `url.<base>.pushInsteadOf` / `url.<base>.insteadOf`.
+ */
+data class GitEffectivePushTarget(
+    val effectiveUrls: List<String>,
+    val classifications: List<GitRemoteClassification>,
+) {
+    val supportedGitHubHttpsTargets: List<GitRemoteClassification.SupportedGitHubHttps>
+        get() = classifications.filterIsInstance<GitRemoteClassification.SupportedGitHubHttps>()
+
+    val nonGitHubTargets: List<GitRemoteClassification.NonGitHub>
+        get() = classifications.filterIsInstance<GitRemoteClassification.NonGitHub>()
+
+    val hasSupportedGitHubHttps: Boolean
+        get() = supportedGitHubHttpsTargets.isNotEmpty()
+
+    val hasNonGitHub: Boolean
+        get() = nonGitHubTargets.isNotEmpty()
+
+    val isMixed: Boolean
+        get() = hasSupportedGitHubHttps && hasNonGitHub
+
+    val primaryClassification: GitRemoteClassification
+        get() = supportedGitHubHttpsTargets.firstOrNull()
+            ?: nonGitHubTargets.firstOrNull()
+            ?: GitRemoteClassification.InvalidOrEmpty
+
+    val primarySanitizedUrl: String
+        get() = when (val c = primaryClassification) {
+            is GitRemoteClassification.SupportedGitHubHttps -> c.sanitizedUrl
+            is GitRemoteClassification.NonGitHub -> c.sanitizedUrl
+            GitRemoteClassification.InvalidOrEmpty -> ""
+        }
+}
+
+/**
  * Execution profile tying Git and GitHub CLI (`gh`) to the exact same environment and account
  * that the app logged into.
  */
@@ -335,6 +372,59 @@ object GitHubCliGitAuth {
     }
 
     /**
+     * Classifies the effective push URLs returned by `git remote get-url --push --all <remote>`
+     * (newline-separated). Accounts for `remote.<name>.pushurl`, fallback to `remote.<name>.url`,
+     * and `url.<base>.pushInsteadOf` / `url.<base>.insteadOf` rewrites.
+     */
+    fun classifyEffectivePushUrls(rawPushUrlsOutput: String?): GitEffectivePushTarget {
+        val urls = rawPushUrlsOutput.orEmpty()
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toList()
+        if (urls.isEmpty()) {
+            return GitEffectivePushTarget(emptyList(), emptyList())
+        }
+        val classifications = urls.map { classifyRemote(it) }
+        val sanitizedUrls = classifications.mapNotNull { c ->
+            when (c) {
+                is GitRemoteClassification.SupportedGitHubHttps -> c.sanitizedUrl
+                is GitRemoteClassification.NonGitHub -> c.sanitizedUrl
+                GitRemoteClassification.InvalidOrEmpty -> null
+            }
+        }
+        return GitEffectivePushTarget(
+            effectiveUrls = sanitizedUrls,
+            classifications = classifications,
+        )
+    }
+
+    /**
+     * Picks the most accurate remote classification and URL for a failed push against
+     * [pushTarget]. When a remote pushes to both GitHub HTTPS and non-GitHub URLs, prefers the
+     * host actually named in [rawOutput] so a non-GitHub failure is never misreported as GitHub.
+     */
+    fun resolveFailureClassification(
+        pushTarget: GitEffectivePushTarget,
+        rawOutput: String,
+    ): Pair<GitRemoteClassification, String?> {
+        if (pushTarget.isMixed) {
+            val outputTarget = classifyDiagnosticTarget(remoteUrl = null, rawOutput = rawOutput)
+            if (outputTarget !is GitRemoteClassification.InvalidOrEmpty) {
+                val url = when (outputTarget) {
+                    is GitRemoteClassification.SupportedGitHubHttps -> outputTarget.sanitizedUrl
+                    is GitRemoteClassification.NonGitHub -> outputTarget.sanitizedUrl
+                    GitRemoteClassification.InvalidOrEmpty -> null
+                }
+                return outputTarget to url
+            }
+        }
+        val primary = pushTarget.primaryClassification
+        val url = pushTarget.primarySanitizedUrl.takeIf { it.isNotBlank() }
+        return primary to url
+    }
+
+    /**
      * Builds scoped Git `-c` arguments that wire GitHub CLI (`gh auth git-credential`) EXCLUSIVELY
      * for [GitRemoteClassification.SupportedGitHubHttps] remotes.
      *
@@ -353,6 +443,40 @@ object GitHubCliGitAuth {
             "-c", "$hostScope=",
             "-c", "$hostScope=$helperCommand",
         )
+    }
+
+    /**
+     * Builds scoped Git `-c` credential helper arguments for a resolved [GitEffectivePushTarget].
+     *
+     * - Returns an empty list if none of the effective push URLs is a supported GitHub HTTPS URL.
+     * - When pushing exclusively to GitHub HTTPS, clears global `credential.helper` and scopes
+     *   `gh auth git-credential` to `https://<host>`.
+     * - When pushing to mixed GitHub HTTPS + non-GitHub push URLs, resets ONLY the
+     *   `https://<host>` helper chain so non-GitHub targets keep their own helpers while GitHub
+     *   CLI credentials remain strictly scoped to GitHub.
+     */
+    fun gitCredentialHelperArgs(
+        pushTarget: GitEffectivePushTarget,
+        profile: GitHubCliAuthProfile,
+    ): List<String> {
+        val githubHosts = pushTarget.supportedGitHubHttpsTargets
+            .map { it.host }
+            .distinct()
+        if (githubHosts.isEmpty()) return emptyList()
+        val helperCommand = "!${quoteForShell(profile.ghExecutablePath)} auth git-credential"
+        return buildList {
+            if (!pushTarget.hasNonGitHub) {
+                add("-c")
+                add("credential.helper=")
+            }
+            for (host in githubHosts) {
+                val hostScope = "credential.https://$host.helper"
+                add("-c")
+                add("$hostScope=")
+                add("-c")
+                add("$hostScope=$helperCommand")
+            }
+        }
     }
 
     /**
@@ -589,29 +713,71 @@ object GitHubCliGitAuth {
                 val escUrl = escapeSingleQuotes(cleanRemoteToSet)
                 appendLine("if git remote get-url \"\$REMOTE_NAME\" >/dev/null 2>&1; then git remote set-url \"\$REMOTE_NAME\" '$escUrl'; else git remote add \"\$REMOTE_NAME\" '$escUrl'; fi")
             }
-            // Strip legacy embedded credentials from any existing GitHub HTTPS remote URL so secrets
-            // never stay persisted in .git/config or leak into git output.
-            appendLine("RAW_REMOTE_URL=\$(git remote get-url \"\$REMOTE_NAME\" 2>/dev/null || true)")
-            appendLine("CLEAN_REMOTE_URL=\$(printf '%s' \"\$RAW_REMOTE_URL\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
-            appendLine("if [ -n \"\$RAW_REMOTE_URL\" ] && [ \"\$RAW_REMOTE_URL\" != \"\$CLEAN_REMOTE_URL\" ]; then")
-            appendLine("  if printf '%s' \"\$CLEAN_REMOTE_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
-            appendLine("    git remote set-url \"\$REMOTE_NAME\" \"\$CLEAN_REMOTE_URL\"")
-            appendLine("    RAW_REMOTE_URL=\"\$CLEAN_REMOTE_URL\"")
+            // Strip legacy embedded credentials from any configured GitHub HTTPS pushurl / url entries
+            // so secrets never stay persisted in .git/config or leak into git output.
+            appendLine("GIT_DIR_PATH=\$(git rev-parse --git-dir 2>/dev/null || echo .git)")
+            appendLine("RAW_CONFIG_PUSHURLS=\$(git config --get-all \"remote.\$REMOTE_NAME.pushurl\" 2>/dev/null || true)")
+            appendLine("if [ -n \"\$RAW_CONFIG_PUSHURLS\" ] && printf '%s\\n' \"\$RAW_CONFIG_PUSHURLS\" | grep -qiE '^https://[^/@]+@github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("  PUSHURL_TMP=\"\$GIT_DIR_PATH/orqen-clean-pushurls.tmp\"")
+            appendLine("  : > \"\$PUSHURL_TMP\"")
+            appendLine("  printf '%s\\n' \"\$RAW_CONFIG_PUSHURLS\" | while IFS= read -r _u; do")
+            appendLine("    [ -z \"\$_u\" ] && continue")
+            appendLine("    _c=\$(printf '%s' \"\$_u\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("    if [ \"\$_u\" != \"\$_c\" ] && printf '%s' \"\$_c\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("      printf '%s\\n' \"\$_c\" >> \"\$PUSHURL_TMP\"")
+            appendLine("    else")
+            appendLine("      printf '%s\\n' \"\$_u\" >> \"\$PUSHURL_TMP\"")
+            appendLine("    fi")
+            appendLine("  done")
+            appendLine("  git config --unset-all \"remote.\$REMOTE_NAME.pushurl\" 2>/dev/null || true")
+            appendLine("  while IFS= read -r _u; do")
+            appendLine("    [ -z \"\$_u\" ] && continue")
+            appendLine("    git config --add \"remote.\$REMOTE_NAME.pushurl\" \"\$_u\"")
+            appendLine("  done < \"\$PUSHURL_TMP\"")
+            appendLine("  rm -f \"\$PUSHURL_TMP\"")
+            appendLine("fi")
+            appendLine("RAW_CONFIG_FETCH_URL=\$(git config --get \"remote.\$REMOTE_NAME.url\" 2>/dev/null || true)")
+            appendLine("CLEAN_CONFIG_FETCH_URL=\$(printf '%s' \"\$RAW_CONFIG_FETCH_URL\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("if [ -n \"\$RAW_CONFIG_FETCH_URL\" ] && [ \"\$RAW_CONFIG_FETCH_URL\" != \"\$CLEAN_CONFIG_FETCH_URL\" ]; then")
+            appendLine("  if printf '%s' \"\$CLEAN_CONFIG_FETCH_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("    git remote set-url \"\$REMOTE_NAME\" \"\$CLEAN_CONFIG_FETCH_URL\"")
             appendLine("  fi")
             appendLine("fi")
-            appendLine("echo \"ORQEN_REMOTE_URL=\$CLEAN_REMOTE_URL\"")
+            // Resolve the EFFECTIVE push URLs (honoring remote.<name>.pushurl, url.<base>.pushInsteadOf,
+            // and url.<base>.insteadOf) separately from the fetch URL.
+            appendLine("RAW_PUSH_URLS=\$(git remote get-url --push --all \"\$REMOTE_NAME\" 2>/dev/null || git remote get-url --push \"\$REMOTE_NAME\" 2>/dev/null || git remote get-url \"\$REMOTE_NAME\" 2>/dev/null || true)")
+            appendLine("CLEAN_PUSH_URLS=\$(printf '%s\\n' \"\$RAW_PUSH_URLS\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("RAW_FETCH_URL=\$(git remote get-url \"\$REMOTE_NAME\" 2>/dev/null || true)")
+            appendLine("CLEAN_FETCH_URL=\$(printf '%s' \"\$RAW_FETCH_URL\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("IS_GITHUB_HTTPS=0")
+            appendLine("HAS_NON_GITHUB_PUSH=0")
+            appendLine("PRIMARY_GITHUB_PUSH_URL=\"\"")
+            appendLine("FIRST_PUSH_URL=\"\"")
+            appendLine("PUSHURL_SCAN_TMP=\"\$GIT_DIR_PATH/orqen-effective-pushurls.tmp\"")
+            appendLine("printf '%s\\n' \"\$CLEAN_PUSH_URLS\" > \"\$PUSHURL_SCAN_TMP\"")
+            appendLine("while IFS= read -r _pu; do")
+            appendLine("  [ -z \"\$_pu\" ] && continue")
+            appendLine("  if [ -z \"\$FIRST_PUSH_URL\" ]; then FIRST_PUSH_URL=\"\$_pu\"; fi")
+            appendLine("  echo \"ORQEN_PUSH_URL=\$_pu\"")
+            appendLine("  if printf '%s' \"\$_pu\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("    IS_GITHUB_HTTPS=1")
+            appendLine("    if [ -z \"\$PRIMARY_GITHUB_PUSH_URL\" ]; then PRIMARY_GITHUB_PUSH_URL=\"\$_pu\"; fi")
+            appendLine("  else")
+            appendLine("    HAS_NON_GITHUB_PUSH=1")
+            appendLine("  fi")
+            appendLine("done < \"\$PUSHURL_SCAN_TMP\"")
+            appendLine("rm -f \"\$PUSHURL_SCAN_TMP\"")
+            appendLine("EFFECTIVE_REMOTE_URL=\"\${PRIMARY_GITHUB_PUSH_URL:-\$FIRST_PUSH_URL}\"")
+            appendLine("echo \"ORQEN_REMOTE_URL=\$EFFECTIVE_REMOTE_URL\"")
             // Always commit locally FIRST so Auto-Push and Manual Push preserve the local commit on failure.
             appendLine("git add -A")
             appendLine("git diff --cached --quiet || git commit -m '$escCommitMsg'")
             appendLine("LOCAL_SHA=\$(git rev-parse --short HEAD 2>/dev/null || true)")
             appendLine("echo \"ORQEN_LOCAL_COMMIT_SHA=\$LOCAL_SHA\"")
             appendLine("BRANCH=\$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)")
-            appendLine("PUSH_LOG=\"\$(git rev-parse --git-dir 2>/dev/null || echo .git)/orqen-push.log\"")
+            appendLine("PUSH_LOG=\"\$GIT_DIR_PATH/orqen-push.log\"")
             appendLine(": > \"\$PUSH_LOG\"")
-            appendLine("IS_GITHUB_HTTPS=0")
-            appendLine("if printf '%s' \"\$CLEAN_REMOTE_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
-            appendLine("  IS_GITHUB_HTTPS=1")
-            appendLine("fi")
+            val quotedHelperCmd = escapeSingleQuotes("!${quoteForShell(profile.ghExecutablePath)} auth git-credential")
             appendLine("if [ \"\$IS_GITHUB_HTTPS\" = \"1\" ]; then")
             appendLine("  if [ ! -x \"\$GH_BIN\" ] && ! command -v \"\$GH_BIN\" >/dev/null 2>&1; then")
             appendLine("    echo 'GitHub CLI is not installed in this runtime profile.' >>\"\$PUSH_LOG\"")
@@ -649,21 +815,39 @@ object GitHubCliGitAuth {
             appendLine("      exit 1")
             appendLine("    fi")
             appendLine("  fi")
-            val quotedHelperCmd = escapeSingleQuotes("!${quoteForShell(profile.ghExecutablePath)} auth git-credential")
-            appendLine("  run_remote_git() {")
+            appendLine("  if [ \"\$HAS_NON_GITHUB_PUSH\" = \"1\" ]; then")
+            appendLine("    run_push_git() {")
+            appendLine("      git -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=$quotedHelperCmd' \"\$@\"")
+            appendLine("    }")
+            appendLine("  else")
+            appendLine("    run_push_git() {")
+            appendLine("      git -c credential.helper= -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=$quotedHelperCmd' \"\$@\"")
+            appendLine("    }")
+            appendLine("  fi")
+            appendLine("else")
+            appendLine("  run_push_git() {")
+            appendLine("    git \"\$@\"")
+            appendLine("  }")
+            appendLine("fi")
+            appendLine("IS_FETCH_GITHUB_HTTPS=0")
+            appendLine("if printf '%s' \"\$CLEAN_FETCH_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("  IS_FETCH_GITHUB_HTTPS=1")
+            appendLine("fi")
+            appendLine("if [ \"\$IS_FETCH_GITHUB_HTTPS\" = \"1\" ] && { [ -x \"\$GH_BIN\" ] || command -v \"\$GH_BIN\" >/dev/null 2>&1; }; then")
+            appendLine("  run_fetch_git() {")
             appendLine("    git -c credential.helper= -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=$quotedHelperCmd' \"\$@\"")
             appendLine("  }")
             appendLine("else")
-            appendLine("  run_remote_git() {")
+            appendLine("  run_fetch_git() {")
             appendLine("    git \"\$@\"")
             appendLine("  }")
             appendLine("fi")
             appendLine("PUSHED=0")
-            appendLine("if run_remote_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("if run_push_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
             appendLine("  PUSHED=1")
             appendLine("elif grep -qiE 'fetch first|non-fast-forward|remote contains work' \"\$PUSH_LOG\" 2>/dev/null; then")
             appendLine("  echo 'ORQEN_PUSH_RECOVERY=non-fast-forward' >>\"\$PUSH_LOG\"")
-            appendLine("  if run_remote_git fetch \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("  if run_fetch_git fetch \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
             appendLine("    if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
             appendLine("      echo '${GitPushDiagnostics.MARKER_DIRTY_WORKTREE}' >>\"\$PUSH_LOG\"")
             appendLine("    else")
@@ -678,7 +862,7 @@ object GitHubCliGitAuth {
             appendLine("        echo '${GitPushDiagnostics.MARKER_REBASE_CONFLICT}' >>\"\$PUSH_LOG\"")
             appendLine("      fi")
             appendLine("      if ! grep -q 'ORQEN_PUSH_FAILED=' \"\$PUSH_LOG\" 2>/dev/null; then")
-            appendLine("        if run_remote_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("        if run_push_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
             appendLine("          PUSHED=1")
             appendLine("          echo 'ORQEN_PUSH_RECOVERED=1' >>\"\$PUSH_LOG\"")
             appendLine("        else")
