@@ -524,7 +524,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val apkDeliveryManager = com.jarves.mh.multiagent.engine.ApkDeliveryManager()
     private val managerTaskQueueTracker = com.jarves.mh.multiagent.engine.ManagerTaskQueueTracker()
     private var apkDeliveryJob: Job? = null
-    private var lastApkDeliveryTarget: Pair<Project, String?>? = null
+    private var lastApkDeliveryTarget: Triple<Project, String?, String?>? = null
     private val claudeRuntime = ClaudeRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val dshRuntime = DshRuntimeBridge(application) { profile -> vault.get(profile.kind.name) }
     private val installer = RuntimeInstaller(application)
@@ -604,9 +604,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var hasEnteredProjectThisSession: Boolean = false
     @Volatile private var sawNetworkLost: Boolean = false
     private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, kotlinx.coroutines.Job>()
-    private val pendingTeamDirectives = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val projectChatTypingTracker = com.jarves.mh.multiagent.chat.ProjectChatTypingTracker()
-    private val activeTeamTaskChatIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val projectTeamChatRouter = com.jarves.mh.multiagent.chat.ProjectTeamChatRouter()
     private val teamProjectTerminals = mutableMapOf<String, String>()
 
     private fun projectChatFile(projectId: String): File =
@@ -639,6 +638,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ).activeChatId
     }
 
+    private fun resolveTaskChatIdOrActive(
+        projectId: String,
+        taskId: String? = null,
+        explicitChatId: String? = null,
+    ): String {
+        val routed = projectTeamChatRouter.resolveTaskChatId(
+            projectId = projectId,
+            taskId = taskId,
+            explicitChatId = explicitChatId,
+        )
+        return routed ?: resolveTargetTeamChatId(projectId)
+    }
+
     private fun syncActiveChatTypingUiState() {
         val activeProjId = _state.value.activeTeamProject?.id
         val activeChatId = _state.value.activeTeamChatId
@@ -661,14 +673,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             projectId = projectId,
             title = defaultTeamChatTitle(),
         )
-        pendingStartConfirmation = null
         val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+        val awaitingInNewChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
         _state.update {
             it.copy(
                 teamChatSessions = snapshot.sessions,
                 activeTeamChatId = snapshot.activeChatId,
                 teamGroupMessages = snapshot.activeMessages,
-                teamAwaitingStartConfirmation = false,
+                teamAwaitingStartConfirmation = awaitingInNewChat,
                 teamTypingAgents = typingSnap.typingAgents,
                 teamTypingAgentName = typingSnap.typingAgentName,
                 teamTypingAgentSlot = typingSnap.typingAgentSlot,
@@ -684,11 +696,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (chatId.isBlank() || _state.value.activeTeamChatId == chatId) return
         val snapshot = projectChatSessionStore.switchChat(projectId, chatId) ?: return
         val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+        val awaitingInTargetChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
         _state.update {
             it.copy(
                 teamChatSessions = snapshot.sessions,
                 activeTeamChatId = snapshot.activeChatId,
                 teamGroupMessages = snapshot.activeMessages,
+                teamAwaitingStartConfirmation = awaitingInTargetChat,
                 teamTypingAgents = typingSnap.typingAgents,
                 teamTypingAgentName = typingSnap.typingAgentName,
                 teamTypingAgentSlot = typingSnap.typingAgentSlot,
@@ -986,6 +1000,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     val slot = AgentSlot.fromId(upd.agentId) ?: AgentSlot.AGENT_1
                     val displayName = agentNameFor(slot).ifBlank { upd.agentDisplayName }
+                    val stepChatId = projectTeamChatRouter.resolveTaskChatId(
+                        projectId = upd.projectId,
+                        taskId = upd.taskId,
+                    )
                     when (upd.phase) {
                         "PLANNED" -> {
                             val supName = agentNameFor(AgentSlot.AGENT_1)
@@ -997,14 +1015,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 appendProjectTeamMessage(
                                     projectId = upd.projectId,
-                                    chatId = activeTeamTaskChatIds[upd.projectId],
+                                    chatId = stepChatId,
                                     senderSlot = AgentSlot.AGENT_1,
                                     senderName = supName,
                                     text = upd.detail,
                                     messageType = GroupMessageType.TASK_ASSIGNMENT,
                                 )
                             }
-                            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                            syncActiveChatTypingUiState()
                             val anyWorkerExecuting = _state.value.teamAgents.any { agent ->
                                 agent.config.slot != AgentSlot.AGENT_1 && agent.activityState.activity in setOf(
                                     ActivityType.WRITING_CODE,
@@ -1022,7 +1040,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendAgentLiveLog(AgentSlot.AGENT_1, upd.detail)
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
-                                chatId = activeTeamTaskChatIds[upd.projectId],
+                                chatId = stepChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = upd.detail,
@@ -1052,14 +1070,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendAgentLiveLog(slot, upd.detail.ifBlank { "Started '${upd.stepTitle}'" })
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
-                                chatId = activeTeamTaskChatIds[upd.projectId],
+                                chatId = stepChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = spvUpdateText,
                                 messageType = GroupMessageType.PROGRESS_UPDATE,
                                 workStatus = "Working",
                             )
-                            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                            syncActiveChatTypingUiState()
                             val isThai = isThaiUiLanguage()
                             if (slot != AgentSlot.AGENT_1) {
                                 val monitorText = if (isThai) "กำลังติดตามงานของ $displayName" else "Monitoring $displayName"
@@ -1116,7 +1134,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "COMPLETED" -> {
                             val isThai = isThaiUiLanguage()
                             updateAgentActivity(slot, ActivityType.COMPLETED, upd.stepTitle, if (isThai) "เสร็จสิ้น" else "Completed")
-                            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                            syncActiveChatTypingUiState()
                             val supName = agentNameFor(AgentSlot.AGENT_1)
                             val stepPrefix = if (upd.stepNumber > 0 && upd.totalSteps > 0) {
                                 if (isThai) "เสร็จขั้น ${upd.stepNumber}/${upd.totalSteps} · " else "Done Step ${upd.stepNumber}/${upd.totalSteps} · "
@@ -1155,7 +1173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }.trim()
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
-                                chatId = activeTeamTaskChatIds[upd.projectId],
+                                chatId = stepChatId,
                                 senderSlot = slot,
                                 senderName = displayName,
                                 text = memberCompletionText,
@@ -1166,11 +1184,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         "REVIEW_REJECTED" -> {
                             updateAgentActivity(slot, ActivityType.REVIEWING, upd.stepTitle, "พบปัญหา · ส่งต่อให้ทีมแก้ไข")
-                            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                            syncActiveChatTypingUiState()
                             appendAgentLiveLog(slot, "[REVIEW_REJECTED] ${upd.detail.take(350)}")
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
-                                chatId = activeTeamTaskChatIds[upd.projectId],
+                                chatId = stepChatId,
                                 senderSlot = slot,
                                 senderName = displayName,
                                 text = upd.detail,
@@ -1180,7 +1198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         "RECOVERING", "FAILED" -> {
                             updateAgentActivity(slot, ActivityType.ERROR, upd.stepTitle, upd.detail.take(80))
-                            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                            syncActiveChatTypingUiState()
                             val supName = agentNameFor(AgentSlot.AGENT_1)
                             appendAgentLiveLog(slot, "[${upd.phase}] ${upd.detail.take(300)}")
                             val spvRecoveryMsg = com.jarves.mh.multiagent.collab.SpvConversationRouter.formatSpvStatusReport(
@@ -1193,7 +1211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
-                                chatId = activeTeamTaskChatIds[upd.projectId],
+                                chatId = stepChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = spvRecoveryMsg,
@@ -4729,8 +4747,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         preferences.activeTeamProjectId = project.id
         val projectTerminal = teamProjectTerminals[project.id].orEmpty()
         val projectRunning = _state.value.runningTeamProjectId == project.id && _state.value.teamIsRunning
-        val projectAwaitingConfirm = pendingStartConfirmation?.projectId == project.id
         val projectActiveTaskId = if (projectRunning) activeSupervisedTaskId else null
+        val projectDirectiveCount = projectTeamChatRouter.pendingDirectiveCount(project.id)
         _state.update {
             it.copy(
                 activeTeamProject = project,
@@ -4745,7 +4763,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 teamStreamingAgentName = null,
                 teamStreamingAgentSlot = null,
                 teamStreamingText = "",
-                teamAwaitingStartConfirmation = projectAwaitingConfirm,
+                teamAwaitingStartConfirmation = false,
+                teamPriorityDirectivesCount = projectDirectiveCount,
                 activeSupervisedTaskId = projectActiveTaskId,
             )
         }
@@ -4767,11 +4786,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.Main) {
                 if (_state.value.activeTeamProject?.id == project.id) {
                     val typingSnap = projectChatTypingTracker.snapshotFor(project.id, chatSnapshot.activeChatId)
+                    val awaitingInActiveChat = projectTeamChatRouter.isAwaitingStartConfirmation(
+                        projectId = project.id,
+                        chatId = chatSnapshot.activeChatId,
+                    )
                     _state.update { cur ->
                         cur.copy(
                             teamChatSessions = chatSnapshot.sessions,
                             activeTeamChatId = chatSnapshot.activeChatId,
                             teamGroupMessages = chatSnapshot.activeMessages,
+                            teamAwaitingStartConfirmation = awaitingInActiveChat,
+                            teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id),
                             teamTypingAgents = typingSnap.typingAgents,
                             teamTypingAgentName = typingSnap.typingAgentName,
                             teamTypingAgentSlot = typingSnap.typingAgentSlot,
@@ -4884,8 +4909,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             activeSupervisedTaskId = recoverable.taskId
+            val resumeChatId = resolveTaskChatIdOrActive(
+                projectId = project.id,
+                taskId = recoverable.taskId,
+                explicitChatId = cur.activeTeamChatId,
+            )
+            projectTeamChatRouter.bindProjectTaskChat(project.id, resumeChatId, taskId = recoverable.taskId)
             appendProjectTeamMessage(
                 projectId = project.id,
+                chatId = resumeChatId,
                 senderSlot = AgentSlot.AGENT_1,
                 senderName = agentNameFor(AgentSlot.AGENT_1),
                 text = if (isThaiUiLanguage()) {
@@ -4896,7 +4928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 messageType = GroupMessageType.PROGRESS_UPDATE,
                 workStatus = "Working",
             )
-            resumeTeamWork()
+            resumeTeamWork(originChatId = resumeChatId)
         }
     }
 
@@ -5122,7 +5154,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteTeamProject(project: Project) {
         projectChatTypingTracker.clearAllForProject(project.id)
-        activeTeamTaskChatIds.remove(project.id)
+        projectTeamChatRouter.clearProject(project.id)
         viewModelScope.launch(Dispatchers.IO) {
             projectChatSessionStore.deleteProjectData(project.id)
             File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").deleteRecursively()
@@ -8080,14 +8112,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(activePrivateSlot = slot) }
     }
 
-    private data class PendingStartConfirmation(
-        val projectId: String,
-        val proactiveObjective: String,
-        val hasRecoverableTasks: Boolean,
-    )
-    private var pendingStartConfirmation: PendingStartConfirmation? = null
+    fun startTeamWork() = startTeamWork(originChatId = null)
 
-    fun startTeamWork() {
+    fun startTeamWork(originChatId: String?) {
         val activeProj = _state.value.activeTeamProject
         if (activeProj == null) {
             _state.update { it.copy(toastMessage = str(R.string.team_no_projects_yet)) }
@@ -8114,18 +8141,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val nextDirective = pendingTeamDirectives.poll()
-        _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
-        if (!nextDirective.isNullOrBlank()) {
-            pendingStartConfirmation = null
-            _state.update { it.copy(teamAwaitingStartConfirmation = false) }
-            submitAutonomousTeamObjective(nextDirective)
+        // Capture originating chat synchronously BEFORE launching any async coroutine so
+        // switching or creating a new chat mid-flight never misroutes Start AI Team replies.
+        val capturedOriginChatId = resolveTargetTeamChatId(activeProj.id, originChatId)
+
+        val nextDirective = projectTeamChatRouter.pollNextDirective(
+            projectId = activeProj.id,
+            preferredChatId = capturedOriginChatId,
+        )
+        _state.update {
+            it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(activeProj.id))
+        }
+        if (nextDirective != null) {
+            projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id)
+            _state.update { st ->
+                st.copy(
+                    teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                        st.activeTeamProject?.id,
+                        st.activeTeamChatId,
+                    ),
+                )
+            }
+            submitAutonomousTeamObjective(
+                objective = nextDirective.objective,
+                originChatId = nextDirective.chatId,
+            )
             return
         }
 
         // Supervisor Check-and-Confirm Flow:
         // When Owner presses Start, SPV inspects pending/unfinished tasks + workspace files,
         // reports them in Group Chat, and asks Owner to confirm ("โอเค / ทำต่อ") before delegating to the team!
+        projectTeamChatRouter.bindProjectTaskChat(activeProj.id, capturedOriginChatId)
         autoResumeJob?.cancel()
         autoResumeJob = null
         consecutiveAutoResumeCount = 0
@@ -8133,7 +8180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         teamCycleJob = viewModelScope.launch {
             val supName = agentNameFor(AgentSlot.AGENT_1)
             val ownerName = effectiveOwnerName()
-            val targetChatId = resolveTargetTeamChatId(activeProj.id)
+            val targetChatId = capturedOriginChatId
             val inspectTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
                 projectId = activeProj.id,
                 chatId = targetChatId,
@@ -8169,7 +8216,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Case 1: Brand-new EMPTY workspace (no pending tasks AND no real project files)
                 if (pendingTasks.isEmpty() && workspaceFiles.isEmpty()) {
-                    pendingStartConfirmation = null
+                    projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
                     val emptyPrompt = if (isThaiUiLanguage()) {
                         "สวัสดีครับ $ownerName! ผม ($supName) ตรวจสอบโปรเจกต์ '${activeProj.name}' แล้ว ตอนนี้โฟลเดอร์โปรเจกต์ยังว่างเปล่าอยู่ (ยังไม่มีไฟล์และยังไม่มีงานค้างครับ)\n\n" +
                             "คุณ$ownerName ต้องการให้ผมและทีมเริ่มสร้างอะไรดีครับ? พิมพ์รายละเอียดหรือสั่งงานในแชทนี้ได้เลยครับ"
@@ -8177,14 +8224,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "Hello $ownerName! I ($supName) checked '${activeProj.name}' — this workspace is completely empty (no files or pending tasks yet).\n\n" +
                             "What would you like me and the team to build? Just describe your idea or task right here in chat!"
                     }
-                    _state.update {
-                        it.copy(
-                            teamAwaitingStartConfirmation = false,
-                            teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                            teamBannerMessage = if (isThaiUiLanguage()) {
-                                "โปรเจกต์ยังว่างเปล่า — พิมพ์สั่งงานที่ต้องการให้ทีมสร้างได้เลยครับ"
+                    _state.update { st ->
+                        val viewingOrigin = com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isViewingChat(
+                            activeProjectId = st.activeTeamProject?.id,
+                            activeChatId = st.activeTeamChatId,
+                            targetProjectId = activeProj.id,
+                            targetChatId = targetChatId,
+                        )
+                        st.copy(
+                            teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                                st.activeTeamProject?.id,
+                                st.activeTeamChatId,
+                            ),
+                            teamBannerHealth = if (viewingOrigin) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
+                            teamBannerMessage = if (viewingOrigin) {
+                                if (isThaiUiLanguage()) {
+                                    "โปรเจกต์ยังว่างเปล่า — พิมพ์สั่งงานที่ต้องการให้ทีมสร้างได้เลยครับ"
+                                } else {
+                                    "Empty workspace — tell the team what to build in chat"
+                                }
                             } else {
-                                "Empty workspace — tell the team what to build in chat"
+                                st.teamBannerMessage
                             },
                         )
                     }
@@ -8216,16 +8276,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine()
                     append("ต้องการให้ผมและทีมดำเนินการทำงานต่อเลยไหมครับ? พิมพ์ \"โอเค\" หรือ \"ทำต่อ\" (หรือกดปุ่มด้านล่าง) เพื่อให้ผมสั่งงานทีมต่อทันทีครับ")
                 }
-                pendingStartConfirmation = PendingStartConfirmation(
-                    projectId = activeProj.id,
-                    proactiveObjective = proactiveObjective,
-                    hasRecoverableTasks = pendingTasks.isNotEmpty(),
+                projectTeamChatRouter.setPendingStartConfirmation(
+                    com.jarves.mh.multiagent.chat.PendingStartConfirmation(
+                        projectId = activeProj.id,
+                        chatId = targetChatId,
+                        proactiveObjective = proactiveObjective,
+                        hasRecoverableTasks = pendingTasks.isNotEmpty(),
+                    ),
                 )
-                _state.update {
-                    it.copy(
-                        teamAwaitingStartConfirmation = true,
-                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                        teamBannerMessage = "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม",
+                _state.update { st ->
+                    val viewingOrigin = com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isViewingChat(
+                        activeProjectId = st.activeTeamProject?.id,
+                        activeChatId = st.activeTeamChatId,
+                        targetProjectId = activeProj.id,
+                        targetChatId = targetChatId,
+                    )
+                    st.copy(
+                        teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                            st.activeTeamProject?.id,
+                            st.activeTeamChatId,
+                        ),
+                        teamBannerHealth = if (viewingOrigin) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
+                        teamBannerMessage = if (viewingOrigin) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else st.teamBannerMessage,
                     )
                 }
                 appendProjectTeamMessage(
@@ -8242,9 +8314,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (err: Throwable) {
                 android.util.Log.e("OrqenMainViewModel", "Start AI Team inspection failed for project ${activeProj.id}", err)
                 val detail = err.message?.take(200) ?: err.javaClass.simpleName
-                _state.update {
-                    it.copy(
-                        teamAwaitingStartConfirmation = false,
+                projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
+                _state.update { st ->
+                    st.copy(
+                        teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                            st.activeTeamProject?.id,
+                            st.activeTeamChatId,
+                        ),
                         teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
                         teamBannerMessage = "Start AI Team failed",
                         teamBannerDetail = detail,
@@ -8258,14 +8334,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun confirmAndStartPendingTeamWork(projectId: String) {
-        val pending = pendingStartConfirmation ?: return
-        if (pending.projectId != projectId) return
+    private fun confirmAndStartPendingTeamWork(projectId: String, originChatId: String? = null) {
+        val pending = projectTeamChatRouter.getPendingStartConfirmation(projectId, originChatId) ?: return
         val activeProj = _state.value.teamProjects.firstOrNull { it.id == projectId } ?: _state.value.activeTeamProject ?: return
-        val targetChatId = resolveTargetTeamChatId(activeProj.id)
-        activeTeamTaskChatIds[activeProj.id] = targetChatId
-        pendingStartConfirmation = null
-        _state.update { it.copy(teamAwaitingStartConfirmation = false) }
+        val targetChatId = pending.chatId
+        projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId)
+        projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
+        _state.update { st ->
+            st.copy(
+                teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                    st.activeTeamProject?.id,
+                    st.activeTeamChatId,
+                ),
+            )
+        }
 
         autoResumeJob?.cancel()
         autoResumeJob = null
@@ -8331,6 +8413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
+                                projectTeamChatRouter.bindTaskChat(activeProj.id, created.taskId, targetChatId)
                                 managerTaskQueueTracker.enqueueCommand(
                                     taskId = created.taskId,
                                     projectId = activeProj.id,
@@ -8375,6 +8458,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             team = team,
                             onTaskStarted = { queued ->
                                 activeSupervisedTaskId = queued.taskId
+                                projectTeamChatRouter.bindTaskChat(activeProj.id, queued.taskId, targetChatId)
                                 _state.update { it.copy(activeSupervisedTaskId = queued.taskId) }
                                 updateTeamForegroundNotification(activeProj.name, "Continuing queued task: ${queued.title.take(50)}")
                             },
@@ -8421,7 +8505,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
-                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId)
+                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
             }
         }
     }
@@ -8464,7 +8548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
-        pendingStartConfirmation = null
+        projectTeamChatRouter.clearPendingStartConfirmation(_state.value.activeTeamProject?.id)
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
                 orqenTaskStore.upsertTask(
@@ -8482,7 +8566,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateAgentActivities(ActivityType.PAUSED)
     }
 
-    fun resumeTeamWork() {
+    fun resumeTeamWork() = resumeTeamWork(originChatId = null)
+
+    fun resumeTeamWork(originChatId: String?) {
         autoResumeJob?.cancel()
         autoResumeJob = null
         val activeProj = _state.value.activeTeamProject
@@ -8508,6 +8594,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (tid != null && activeProj != null) {
             activeSupervisedTaskId = tid
+            // Synchronously pin the resumed task's chat ID BEFORE launching async execution so
+            // switching chats while resuming never misroutes progress or completion replies.
+            val targetChatId = resolveTaskChatIdOrActive(
+                projectId = activeProj.id,
+                taskId = tid,
+                explicitChatId = originChatId,
+            )
+            projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId, taskId = tid)
             teamCycleJob?.cancel()
             teamCycleJob = viewModelScope.launch {
                 var serviceStarted = false
@@ -8570,6 +8664,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             appendProjectTeamMessage(
                                 projectId = activeProj.id,
+                                chatId = targetChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = agentNameFor(AgentSlot.AGENT_1),
                                 text = formatTeamTaskCompletionMessage(activeProj.name, resumedResult.title, resumedResult.taskId, resumedResult.status, resumedResult.lastError),
@@ -8583,7 +8678,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     } else {
                         _state.update { it.copy(teamIsPaused = false) }
-                        startTeamWork()
+                        startTeamWork(originChatId = targetChatId)
                     }
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
@@ -8603,13 +8698,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (serviceStarted) {
                         stopTeamForegroundService()
                     }
-                    maybeScheduleAutoResumeForProject(activeProj, tid)
+                    maybeScheduleAutoResumeForProject(activeProj, tid, originChatId = targetChatId)
                 }
             }
             return
         }
+        val fallbackOriginChatId = activeProj?.let { resolveTargetTeamChatId(it.id, originChatId) }
         _state.update { it.copy(teamIsPaused = false) }
-        startTeamWork()
+        startTeamWork(originChatId = fallbackOriginChatId)
     }
 
     /**
@@ -8617,12 +8713,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * stopped due to a recoverable block or unexpected interruption (never when owner stopped,
      * paused, completed, or hit a hard approval/budget boundary).
      */
-    private fun maybeScheduleAutoResumeForProject(project: Project, taskId: String?) {
+    private fun maybeScheduleAutoResumeForProject(
+        project: Project,
+        taskId: String?,
+        originChatId: String? = null,
+    ) {
         if (!_state.value.teamContinuousConfig.autoResume) return
         if (_state.value.teamIsPaused) return
         if (!hasEnteredProjectThisSession || _state.value.teamScreenMode != TeamScreenMode.DASHBOARD) return
         if (_state.value.activeTeamProject?.id != project.id) return
         if (taskId.isNullOrBlank()) return
+        val targetChatId = resolveTaskChatIdOrActive(
+            projectId = project.id,
+            taskId = taskId,
+            explicitChatId = originChatId,
+        )
+        projectTeamChatRouter.bindProjectTaskChat(project.id, targetChatId, taskId = taskId)
         val maxAutoResumes = 8
         autoResumeJob?.cancel()
         autoResumeJob = viewModelScope.launch {
@@ -8639,6 +8745,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (consecutiveAutoResumeCount >= maxAutoResumes) {
                 appendProjectTeamMessage(
                     projectId = project.id,
+                    chatId = targetChatId,
                     senderSlot = AgentSlot.AGENT_1,
                     senderName = agentNameFor(AgentSlot.AGENT_1),
                     text = if (isThaiUiLanguage()) {
@@ -8654,6 +8761,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val cooldownSec = (15L * consecutiveAutoResumeCount).coerceAtMost(60L)
             appendProjectTeamMessage(
                 projectId = project.id,
+                chatId = targetChatId,
                 senderSlot = AgentSlot.AGENT_1,
                 senderName = agentNameFor(AgentSlot.AGENT_1),
                 text = if (isThaiUiLanguage()) {
@@ -8675,7 +8783,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             activeSupervisedTaskId = taskId
-            resumeTeamWork()
+            resumeTeamWork(originChatId = targetChatId)
         }
     }
 
@@ -8685,8 +8793,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
-        pendingStartConfirmation = null
-        pendingTeamDirectives.clear()
+        val activeProjId = _state.value.activeTeamProject?.id
+        projectTeamChatRouter.clearPendingStartConfirmation(activeProjId)
+        projectTeamChatRouter.clearDirectives(activeProjId)
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
                 orqenTaskStore.upsertTask(
@@ -8782,7 +8891,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val activeProj = _state.value.activeTeamProject ?: return
         val targetChatId = resolveTargetTeamChatId(activeProj.id, originChatId)
-        activeTeamTaskChatIds[activeProj.id] = targetChatId
+        projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId)
         val cleanObjective = objective.trim()
         if (cleanObjective.isBlank()) return
         if (_state.value.teamAgents.none { it.config.isEnabled }) {
@@ -8896,6 +9005,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         activeSupervisedTaskId = resumableTask.taskId
+                        projectTeamChatRouter.bindTaskChat(activeProj.id, resumableTask.taskId, targetChatId)
                         _state.update { it.copy(activeSupervisedTaskId = resumableTask.taskId) }
                         if (spvBriefingText.isNullOrBlank()) {
                             appendProjectTeamMessage(
@@ -8929,6 +9039,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
+                                projectTeamChatRouter.bindTaskChat(activeProj.id, created.taskId, targetChatId)
                                 managerTaskQueueTracker.enqueueCommand(
                                     taskId = created.taskId,
                                     projectId = activeProj.id,
@@ -9094,16 +9205,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 }
                         }
-                        pendingStartConfirmation = null
-                        pendingTeamDirectives.clear()
+                        projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id)
+                        projectTeamChatRouter.clearDirectives(activeProj.id)
                         com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), result.taskId)
                         com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), activeProj.id)
                         managerTaskQueueTracker.completeAndPurgeTask(result.taskId, completionMsg)
                         activeSupervisedTaskId = null
-                        _state.update {
-                            it.copy(
+                        _state.update { st ->
+                            st.copy(
                                 activeSupervisedTaskId = null,
-                                teamPriorityDirectivesCount = 0,
+                                teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                                    st.activeTeamProject?.id,
+                                    st.activeTeamChatId,
+                                ),
+                                teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(activeProj.id),
                                 managerTaskQueueSnapshot = managerTaskQueueTracker.snapshot.value,
                             )
                         }
@@ -9135,6 +9250,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 isAuto = true,
                                 testsPassed = true,
                                 reviewApproved = true,
+                                originChatId = targetChatId,
                             )
                         }
                     }
@@ -9182,12 +9298,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null, teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                syncActiveChatTypingUiState()
                 updateAgentActivities(ActivityType.WAITING)
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
-                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId)
+                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
             }
         }
     }
@@ -9655,11 +9772,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 chatId = targetChatId,
                 message = msg,
             )
-            val curState = _state.value
-            if (curState.activeTeamProject?.id == projectId) {
-                val activeVisibleChatId = curState.activeTeamChatId ?: result.activeChatId
-                val shouldUpdateVisibleMessages = activeVisibleChatId == targetChatId
-                _state.update { st ->
+            _state.update { st ->
+                if (st.activeTeamProject?.id != projectId) {
+                    st
+                } else {
+                    val activeVisibleChatId = st.activeTeamChatId ?: result.activeChatId
+                    val shouldUpdateVisibleMessages = activeVisibleChatId == targetChatId
                     st.copy(
                         teamChatSessions = result.updatedSessions,
                         activeTeamChatId = st.activeTeamChatId ?: result.activeChatId,
@@ -9843,9 +9961,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         isAuto: Boolean = false,
         testsPassed: Boolean = false,
         reviewApproved: Boolean = false,
+        originChatId: String? = null,
     ) {
         val project = _state.value.activeTeamProject ?: return
         if (_state.value.teamGitPushRunning) return
+        val targetChatId = resolveTargetTeamChatId(project.id, originChatId)
 
         val pushPolicy = com.jarves.mh.multiagent.git.GitPushAuthorizationPolicy(
             autoPushEnabled = _state.value.teamAutoPushGitEnabled,
@@ -9997,12 +10117,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         appendProjectTeamMessage(
                             projectId = project.id,
+                            chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
                             text = "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้วและดาวน์โหลด APK ลงเครื่องให้อัตโนมัติ",
                             messageType = GroupMessageType.SYSTEM,
                         )
-                        startPostPushApkDelivery(project = project, commitSha = pushedSha)
+                        startPostPushApkDelivery(project = project, commitSha = pushedSha, originChatId = targetChatId)
                     } else {
                         // The last log line is git's generic trailer ("error: failed to push some refs
                         // to '<url>'"), which hides the actual cause printed above it. Diagnose the
@@ -10031,6 +10152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         appendProjectTeamMessage(
                             projectId = project.id,
+                            chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
                             text = buildString {
@@ -10069,8 +10191,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryTeamApkDelivery() {
-        val target = lastApkDeliveryTarget ?: _state.value.activeTeamProject?.let { it to null } ?: return
-        startPostPushApkDelivery(project = target.first, commitSha = target.second)
+        val target = lastApkDeliveryTarget
+            ?: _state.value.activeTeamProject?.let { Triple(it, null, _state.value.activeTeamChatId) }
+            ?: return
+        startPostPushApkDelivery(project = target.first, commitSha = target.second, originChatId = target.third)
     }
 
     fun dismissTeamApkDelivery() {
@@ -10080,8 +10204,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState()) }
     }
 
-    private fun startPostPushApkDelivery(project: Project, commitSha: String?) {
-        lastApkDeliveryTarget = project to commitSha
+    private fun startPostPushApkDelivery(project: Project, commitSha: String?, originChatId: String? = null) {
+        val targetChatId = resolveTargetTeamChatId(project.id, originChatId)
+        lastApkDeliveryTarget = Triple(project, commitSha, targetChatId)
         apkDeliveryJob?.cancel()
         apkDeliveryJob = viewModelScope.launch(Dispatchers.IO) {
             val canonical = resolveTeamCanonicalWorkspace(project)
@@ -10117,6 +10242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.Main) {
                     appendProjectTeamMessage(
                         projectId = project.id,
+                        chatId = targetChatId,
                         senderSlot = AgentSlot.AGENT_1,
                         senderName = agentNameFor(AgentSlot.AGENT_1),
                         text = "บิ้วและดาวน์โหลด APK ลงเครื่องเรียบร้อยแล้วครับ (${repoSlug.fullName} · ${finalState.commitSha ?: "latest"}) กดปุ่มติดตั้งหรือบันทึกไฟล์ด้านล่างได้เลย",
@@ -10467,7 +10593,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleSpvManagementCommand(
         projectId: String,
         cmd: com.jarves.mh.multiagent.supervisor.SpvManagementCommand,
+        chatId: String? = null,
     ) {
+        val targetChatId = resolveTargetTeamChatId(projectId, chatId)
         val supName = agentNameFor(AgentSlot.AGENT_1)
         val report = when (cmd.kind) {
             com.jarves.mh.multiagent.supervisor.SpvManagementCommandKind.CONFIGURE_ANDROID_TEAM -> {
@@ -10552,6 +10680,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         appendProjectTeamMessage(
             projectId = projectId,
+            chatId = targetChatId,
             senderSlot = AgentSlot.AGENT_1,
             senderName = supName,
             text = report.trim(),
@@ -10916,8 +11045,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     explicitInstruction = text,
                     attachmentPaths = savedPaths,
                 ).ifBlank { text }
-                pendingTeamDirectives.add(finalizedObjective)
-                _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
+                projectTeamChatRouter.enqueueDirective(projectId, targetChatId, finalizedObjective)
+                _state.update { it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(projectId)) }
                 recordCollaborationEvent(
                     type = TeamEventType.TASK_CREATED,
                     senderSlot = targetSlot,
@@ -11039,7 +11168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (activeTasks.isNotEmpty()) {
-                resumeTeamWork()
+                resumeTeamWork(originChatId = chatId)
             } else if (userMessage.length > 10) {
                 // No active task yet — dispatch the takeover agent's task directly
                 submitAutonomousTeamObjective(
@@ -11444,9 +11573,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             explicitInstruction = text,
         ).ifBlank { text }
 
-        // Explicit new task cancels any pending Start confirmation prompt
-        pendingStartConfirmation = null
-        _state.update { it.copy(teamAwaitingStartConfirmation = false) }
+        // Explicit new task cancels any pending Start confirmation prompt for this project
+        projectTeamChatRouter.clearPendingStartConfirmation(projectId)
+        _state.update { st ->
+            st.copy(
+                teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                    st.activeTeamProject?.id,
+                    st.activeTeamChatId,
+                ),
+            )
+        }
 
         // Dynamic Live Role Handover also works in Task Mode (e.g. "@QA ช่วยมาเทสระบบและบิ้ว apk แทน SPV หน่อย...")
         if (projectId != null && targetChatId != null && com.jarves.mh.multiagent.collab.TeamGroupChatRouter.detectLiveHandoverRequest(text, targetSlot, enabledAgentsForRoute) != null) {
@@ -11472,9 +11608,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             text = text,
             messageType = if (type == GroupMessageType.NORMAL) GroupMessageType.TASK_ASSIGNMENT else type,
         )
-        if (projectId != null) clearTeamChatDraft(projectId, targetChatId)
-        pendingTeamDirectives.add(finalizedObjective)
-        _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
+        if (projectId != null) {
+            clearTeamChatDraft(projectId, targetChatId)
+            if (targetChatId != null) {
+                projectTeamChatRouter.enqueueDirective(projectId, targetChatId, finalizedObjective)
+            }
+        }
+        _state.update {
+            it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(projectId))
+        }
         recordCollaborationEvent(
             type = TeamEventType.TASK_CREATED,
             senderSlot = targetSlot,
@@ -11688,11 +11830,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             var resumedTaskNow = false
             val activeProj = _state.value.activeTeamProject
+            val activeTaskChatId = activeProj?.let { proj ->
+                resolveTaskChatIdOrActive(
+                    projectId = proj.id,
+                    taskId = activeSupervisedTaskId,
+                    explicitChatId = null,
+                )
+            }
             if (autoResumeJob?.isActive == true) {
                 autoResumeJob?.cancel()
                 autoResumeJob = null
                 consecutiveAutoResumeCount = 0
-                resumeTeamWork()
+                resumeTeamWork(originChatId = activeTaskChatId)
                 resumedTaskNow = true
             } else if (!_state.value.teamIsRunning && !wokeWaitingLoop && activeProj != null) {
                 val resumableTaskId = withContext(Dispatchers.IO) {
@@ -11719,7 +11868,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (resumableTaskId != null) {
                     activeSupervisedTaskId = resumableTaskId
                     consecutiveAutoResumeCount = 0
-                    resumeTeamWork()
+                    val resumedChatId = resolveTaskChatIdOrActive(
+                        projectId = activeProj.id,
+                        taskId = resumableTaskId,
+                        explicitChatId = activeTaskChatId,
+                    )
+                    resumeTeamWork(originChatId = resumedChatId)
                     resumedTaskNow = true
                 }
             }
@@ -11744,8 +11898,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 priority = EventPriority.HIGH,
             )
             if ((wokeWaitingLoop || resumedTaskNow) && activeProj != null) {
+                val notifyChatId = resolveTaskChatIdOrActive(
+                    projectId = activeProj.id,
+                    taskId = activeSupervisedTaskId,
+                    explicitChatId = activeTaskChatId,
+                )
                 appendProjectTeamMessage(
                     projectId = activeProj.id,
+                    chatId = notifyChatId,
                     senderSlot = slot,
                     senderName = latest.config.name,
                     text = if (isThaiUiLanguage()) {
@@ -12060,6 +12220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateAgentConfig(agent.config.slot, updatedConfig)
         appendProjectTeamMessage(
             projectId = projectId,
+            chatId = projectTeamChatRouter.resolveTaskChatId(projectId),
             senderSlot = agent.config.slot,
             senderName = agent.config.name,
             text = "สลับโมเดลอัตโนมัติทันที: $currentModel → $chosenFallback (ตรวจสอบแล้วโควต้าสำรองพร้อมใช้งาน)",
@@ -12228,6 +12389,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
         val workspaceDir = canonicalWorkspace.hostDir
         var initialGreetingSent = false
+        var cycleChatId = resolveTaskChatIdOrActive(project.id)
+        projectTeamChatRouter.bindProjectTaskChat(project.id, cycleChatId)
 
         try {
             // Persistent always-on standby loop: stays alive waiting for Owner commands until Pause/Stop!
@@ -12242,13 +12405,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val reviewer = if (activeAgents.size >= 3) activeAgents.last() else ceo
 
                 // Wait for Owner directive if queue is empty (do NOT re-spam welcome message after tasks/errors!)
-                val initialRequest = pendingTeamDirectives.poll()
-                if (initialRequest == null) {
+                val initialDirective = projectTeamChatRouter.pollNextDirective(project.id)
+                if (initialDirective == null) {
                     if (!initialGreetingSent) {
                         initialGreetingSent = true
                         updateAgentActivities(ActivityType.WAITING)
                         appendProjectTeamMessage(
                             projectId = project.id,
+                            chatId = cycleChatId,
                             senderSlot = ceo.config.slot,
                             senderName = ceo.config.name,
                             text = "ทีม AI พร้อมทำงานแล้ว — กำลังรอรับคำสั่งจาก ${effectiveOwnerName()} ครับ (พิมพ์สั่งในแชทนี้ได้เลย)",
@@ -12259,8 +12423,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     continue
                 }
 
+                val initialRequest = initialDirective.objective
+                cycleChatId = initialDirective.chatId
+                projectTeamChatRouter.bindProjectTaskChat(project.id, cycleChatId)
                 initialGreetingSent = true
-                _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
+                _state.update {
+                    it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id))
+                }
 
                 val currentSpend = _state.value.teamEstimatedUsage?.estimatedCostUsd ?: 0.0
                 if (autonomousEngine.isBudgetExceeded(currentSpend, _state.value.budgetLimitUsd, _state.value.budgetAutoPauseEnabled)) {
@@ -12334,6 +12503,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 appendProjectTeamMessage(
                     projectId = project.id,
+                    chatId = cycleChatId,
                     senderSlot = ceo.config.slot,
                     senderName = ceo.config.name,
                     text = ceoChatText,
@@ -12353,11 +12523,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var round = 1
                 val maxRounds = 4
                 while (round <= maxRounds && _state.value.teamIsRunning) {
-                    while (true) {
-                        val extra = pendingTeamDirectives.poll() ?: break
-                        accumulatedRequirements.add(extra)
+                    projectTeamChatRouter.drainDirectives(project.id).forEach { extra ->
+                        accumulatedRequirements.add(extra.objective)
                     }
-                    _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
+                    _state.update {
+                        it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id))
+                    }
 
                     // Developer (Agent 2) codes / fixes real files in workspaceDir while CEO rests
                     clearAgentLiveLog(coder.config.slot)
@@ -12432,6 +12603,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     appendProjectTeamMessage(
                         projectId = project.id,
+                        chatId = cycleChatId,
                         senderSlot = coder.config.slot,
                         senderName = coder.config.name,
                         text = coderChatText,
@@ -12446,12 +12618,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     completedStepsSummary.add("${coder.config.name} (รอบที่ $round): ${if (lastFeedback == null) "พัฒนาและเขียนโค้ด" else "แก้ไขจุดที่พบ"} (${coderResult.writtenFiles.size} ไฟล์)")
 
                     // If Owner added new instructions while Coder was busy -> loop immediately to add them!
-                    if (pendingTeamDirectives.isNotEmpty()) {
-                        while (true) {
-                            val extra = pendingTeamDirectives.poll() ?: break
-                            accumulatedRequirements.add(extra)
+                    if (projectTeamChatRouter.hasPendingDirectives(project.id)) {
+                        projectTeamChatRouter.drainDirectives(project.id).forEach { extra ->
+                            accumulatedRequirements.add(extra.objective)
                         }
-                        _state.update { it.copy(teamPriorityDirectivesCount = 0) }
+                        _state.update {
+                            it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id))
+                        }
                         lastFeedback = "Owner added new requirements above — please integrate them with your current work."
                         round++
                         continue
@@ -12513,6 +12686,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     appendProjectTeamMessage(
                         projectId = project.id,
+                        chatId = cycleChatId,
                         senderSlot = reviewer.config.slot,
                         senderName = reviewer.config.name,
                         text = reviewChatText,
@@ -12525,7 +12699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         workDetails = reviewerWorkDetails,
                     )
 
-                    if (passed && pendingTeamDirectives.isEmpty()) {
+                    if (passed && !projectTeamChatRouter.hasPendingDirectives(project.id)) {
                         completedStepsSummary.add("${reviewer.config.name}: ตรวจสอบและเทสระบบผ่านเรียบร้อย")
                         updateAgentActivity(ceo.config.slot, ActivityType.COMPLETED, "Approved & Ready", "เสร็จสิ้นพร้อมส่งมอบ")
                         break
@@ -12551,6 +12725,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }.trim()
                     appendProjectTeamMessage(
                         projectId = project.id,
+                        chatId = cycleChatId,
                         senderSlot = ceo.config.slot,
                         senderName = ceo.config.name,
                         text = ownerSummary,

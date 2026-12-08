@@ -2877,10 +2877,10 @@ private fun RootScreenHost(
                                 onAddAgent = viewModel::addTeamAgent,
                                 onRemoveAgent = viewModel::removeTeamAgent,
                                 onUpdateContinuousConfig = viewModel::updateTeamContinuousConfig,
-                                onStartTeam = viewModel::startTeamWork,
+                                onStartTeam = { viewModel.startTeamWork(originChatId = state.activeTeamChatId) },
                                 isTeamPaused = state.teamIsPaused,
                                 onPauseTeam = viewModel::pauseTeamWork,
-                                onResumeTeam = viewModel::resumeTeamWork,
+                                onResumeTeam = { viewModel.resumeTeamWork(originChatId = state.activeTeamChatId) },
                                 onStopTeam = viewModel::stopTeamWork,
                                 onOpenAgentDetail = { slot ->
                                     viewModel.setActivePrivateSlot(slot)

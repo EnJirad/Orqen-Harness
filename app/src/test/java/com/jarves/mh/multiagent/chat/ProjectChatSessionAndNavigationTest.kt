@@ -606,4 +606,146 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(groupChatScreen.contains("showChatHistorySheet"))
         assertTrue(groupChatScreen.contains("conversationDraftTextRef"))
     }
+
+    @Test
+    fun delayedStartAiTeamInspectionAndConfirmationStayPinnedToOriginChat() {
+        val root = tempFolder.newFolder("sessions_start_team_delayed")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val router = ProjectTeamChatRouter()
+        val projectId = "proj-start-team"
+
+        // User starts in Chat 1 and taps "Start AI Team" -> originChatId is captured synchronously
+        val chat1Id = store.ensureInitialized(projectId, nowMillis = 1_000L).activeChatId
+        val capturedOriginChatId = chat1Id
+        router.bindProjectTaskChat(projectId, capturedOriginChatId)
+
+        // Before the delayed Start AI Team inspection finishes, user creates Chat 2 (a fresh New Chat)
+        val chat2Id = store.createNewChat(projectId, nowMillis = 2_000L).activeChatId
+        assertNotEquals(chat1Id, chat2Id)
+
+        // Delayed Start AI Team inspection finishes and posts confirmation prompt to capturedOriginChatId
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = capturedOriginChatId,
+                proactiveObjective = "Continue project implementation",
+                hasRecoverableTasks = true,
+            ),
+        )
+        val delayedPromptResult = store.appendMessage(
+            projectId = projectId,
+            chatId = capturedOriginChatId,
+            message = GroupChatMessage(
+                id = "spv-start-inspect-1",
+                senderSlot = AgentSlot.AGENT_1,
+                senderName = "SPV",
+                isUser = false,
+                text = "Found 1 unfinished task. Confirm to continue.",
+                timestamp = 3_000L,
+                suggestedTaskPrompt = "OK continue",
+            ),
+        )
+
+        // Delayed Start AI Team response must NOT leak into currently visible Chat 2
+        assertFalse(delayedPromptResult.belongsToActiveChat)
+        assertEquals(chat2Id, delayedPromptResult.activeChatId)
+        assertTrue(store.getMessages(projectId, chat2Id).isEmpty())
+        assertEquals(1, store.getMessages(projectId, chat1Id).size)
+
+        // Confirmation banner & state must NOT activate while viewing Chat 2
+        assertFalse(router.isAwaitingStartConfirmation(projectId, chat2Id))
+        assertFalse(ProjectTeamChatRouter.isViewingChat(projectId, chat2Id, projectId, capturedOriginChatId))
+
+        // Switching back to Chat 1 restores the confirmation state and exact Start AI Team report
+        val backToChat1 = store.switchChat(projectId, chat1Id)
+        assertEquals(1, backToChat1?.activeMessages?.size)
+        assertTrue(router.isAwaitingStartConfirmation(projectId, chat1Id))
+        assertTrue(ProjectTeamChatRouter.isViewingChat(projectId, chat1Id, projectId, capturedOriginChatId))
+
+        // Confirming pending work resolves strictly to pending.chatId (Chat 1) and pins taskId -> Chat 1
+        val pending = router.getPendingStartConfirmation(projectId)
+        assertEquals(chat1Id, pending?.chatId)
+        router.bindTaskChat(projectId, "task-999", pending!!.chatId)
+        router.clearPendingStartConfirmation(projectId, pending.chatId)
+        assertFalse(router.isAwaitingStartConfirmation(projectId, chat1Id))
+
+        // User switches away to Chat 2 again while task-999 runs; delayed step/resume updates still resolve to Chat 1
+        store.switchChat(projectId, chat2Id)
+        assertEquals(chat1Id, router.resolveTaskChatId(projectId, taskId = "task-999"))
+        assertEquals(chat1Id, router.resolveTaskChatId(projectId, taskId = "task-999", fallbackChatId = chat2Id))
+    }
+
+    @Test
+    fun queuedTeamDirectivesStayIsolatedPerProjectAndOriginChat() {
+        val router = ProjectTeamChatRouter()
+
+        router.enqueueDirective("proj-A", "chat-A1", "Implement payments in A1")
+        router.enqueueDirective("proj-B", "chat-B1", "Implement profile in B1")
+        router.enqueueDirective("proj-A", "chat-A2", "Implement dark mode in A2")
+
+        assertEquals(2, router.pendingDirectiveCount("proj-A"))
+        assertEquals(1, router.pendingDirectiveCount("proj-B"))
+
+        // Starting team from chat-A2 prefers chat-A2's directive and preserves its origin chatId
+        val firstA = router.pollNextDirective("proj-A", preferredChatId = "chat-A2")
+        assertEquals("chat-A2", firstA?.chatId)
+        assertEquals("Implement dark mode in A2", firstA?.objective)
+
+        // Starting team again in proj-A from chat-A2 polls remaining proj-A directive (from chat-A1)
+        // while PRESERVING chat-A1 as originChatId so responses land in chat-A1, never chat-A2
+        val secondA = router.pollNextDirective("proj-A", preferredChatId = "chat-A2")
+        assertEquals("chat-A1", secondA?.chatId)
+        assertEquals("Implement payments in A1", secondA?.objective)
+
+        // Polling proj-A again must NEVER return proj-B's directive
+        assertNull(router.pollNextDirective("proj-A", preferredChatId = "chat-A2"))
+        assertEquals(1, router.pendingDirectiveCount("proj-B"))
+
+        // Clearing proj-B drops its directives and task bindings without affecting proj-A
+        router.bindTaskChat("proj-A", "task-A", "chat-A1")
+        router.bindTaskChat("proj-B", "task-B", "chat-B1")
+        router.clearProject("proj-B")
+        assertEquals(0, router.pendingDirectiveCount("proj-B"))
+        assertNull(router.resolveTaskChatId("proj-B", taskId = "task-B"))
+        assertEquals("chat-A1", router.resolveTaskChatId("proj-A", taskId = "task-A"))
+    }
+
+    @Test
+    fun mainViewModelStartAndResumeCaptureOriginChatSynchronouslyBeforeAsyncLaunch() {
+        val repoRoot = listOf(File("."), File("..")).firstOrNull { File(it, "app/src/main/java").isDirectory }
+        if (repoRoot == null) return
+
+        val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
+        val pocketDevApp = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/PocketDevApp.kt").readText()
+
+        // startTeamWork captures capturedOriginChatId BEFORE launching teamCycleJob coroutine
+        val startFnStart = mainVm.indexOf("fun startTeamWork(originChatId: String?)")
+        val startFnLaunch = mainVm.indexOf("teamCycleJob = viewModelScope.launch", startIndex = startFnStart)
+        assertTrue("startTeamWork(originChatId) must exist", startFnStart > 0)
+        assertTrue("startTeamWork must launch teamCycleJob", startFnLaunch > startFnStart)
+        val startPreLaunch = mainVm.substring(startFnStart, startFnLaunch)
+        assertTrue(
+            "startTeamWork must capture originChatId synchronously before viewModelScope.launch",
+            startPreLaunch.contains("val capturedOriginChatId = resolveTargetTeamChatId(activeProj.id, originChatId)"),
+        )
+        assertTrue(
+            "startTeamWork must pass directive.chatId to submitAutonomousTeamObjective",
+            startPreLaunch.contains("originChatId = nextDirective.chatId"),
+        )
+
+        // resumeTeamWork captures targetChatId synchronously BEFORE launching teamCycleJob coroutine
+        val resumeFnStart = mainVm.indexOf("fun resumeTeamWork(originChatId: String?)")
+        val resumeFnLaunch = mainVm.indexOf("teamCycleJob = viewModelScope.launch", startIndex = resumeFnStart)
+        assertTrue("resumeTeamWork(originChatId) must exist", resumeFnStart > 0)
+        assertTrue("resumeTeamWork must launch teamCycleJob", resumeFnLaunch > resumeFnStart)
+        val resumePreLaunch = mainVm.substring(resumeFnStart, resumeFnLaunch)
+        assertTrue(
+            "resumeTeamWork must capture targetChatId synchronously before viewModelScope.launch",
+            resumePreLaunch.contains("val targetChatId = resolveTaskChatIdOrActive("),
+        )
+
+        // PocketDevApp wires explicit activeTeamChatId into Start and Resume callbacks
+        assertTrue(pocketDevApp.contains("onStartTeam = { viewModel.startTeamWork(originChatId = state.activeTeamChatId) }"))
+        assertTrue(pocketDevApp.contains("onResumeTeam = { viewModel.resumeTeamWork(originChatId = state.activeTeamChatId) }"))
+    }
 }
