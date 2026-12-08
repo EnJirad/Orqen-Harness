@@ -8138,7 +8138,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Prevent duplicate simultaneous Start button presses for the same active project
-        if (_state.value.teamIsRunning && runningId == activeProj.id && teamCycleJob?.isActive == true) {
+        if (_state.value.teamIsRunning && runningId == activeProj.id &&
+            (teamCycleJob?.isActive == true || projectTeamChatRouter.hasActiveConfirmedStart(activeProj.id))
+        ) {
             return
         }
         if (_state.value.teamAgents.none { it.config.isEnabled }) {
@@ -8367,28 +8369,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun confirmAndStartPendingTeamWork(projectId: String, originChatId: String? = null) {
-        val pending = projectTeamChatRouter.getPendingStartConfirmation(projectId, originChatId) ?: return
-        val activeProj = _state.value.teamProjects.firstOrNull { it.id == projectId } ?: _state.value.activeTeamProject ?: return
-        val targetChatId = pending.chatId
-        projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId)
-        projectTeamChatRouter.cancelStartInspection(activeProj.id, targetChatId)
-        projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
-        _state.update { st ->
-            st.copy(
-                teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
-                    st.activeTeamProject?.id,
-                    st.activeTeamChatId,
-                ),
-            )
+    private fun confirmAndStartPendingTeamWork(projectId: String, originChatId: String? = null): Boolean {
+        val activeProj = _state.value.teamProjects.firstOrNull { it.id == projectId }
+            ?: _state.value.activeTeamProject?.takeIf { it.id == projectId }
+            ?: return false
+        if (_state.value.teamAgents.none { it.config.isEnabled }) {
+            _state.update {
+                it.copy(
+                    toastMessage = "Enable at least one AI agent before starting the team.",
+                    teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
+                    teamBannerMessage = "No enabled AI agents configured",
+                )
+            }
+            return false
         }
 
-        autoResumeJob?.cancel()
-        autoResumeJob = null
-        consecutiveAutoResumeCount = 0
-        teamCycleJob?.cancel()
-        teamCycleJob = viewModelScope.launch {
+        val currentState = _state.value
+        val claimed = projectTeamChatRouter.tryLaunchConfirmedStart(
+            scope = viewModelScope,
+            projectId = activeProj.id,
+            chatId = originChatId,
+            teamIsRunning = currentState.teamIsRunning,
+            runningProjectId = currentState.runningTeamProjectId,
+            externalActiveJob = teamCycleJob,
+            onClaimed = { _, claimedJob ->
+                autoResumeJob?.cancel()
+                autoResumeJob = null
+                consecutiveAutoResumeCount = 0
+                teamCycleJob = claimedJob
+                _state.update { st ->
+                    st.copy(
+                        teamIsRunning = true,
+                        teamIsPaused = false,
+                        runningTeamProjectId = activeProj.id,
+                        teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                            st.activeTeamProject?.id,
+                            st.activeTeamChatId,
+                        ),
+                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                        teamBannerMessage = null,
+                        teamBannerDetail = null,
+                    )
+                }
+            },
+        ) { pending ->
             var serviceStarted = false
+            val targetChatId = pending.chatId
             val supName = agentNameFor(AgentSlot.AGENT_1)
             val ownerName = effectiveOwnerName()
             val confirmTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
@@ -8414,15 +8440,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ensureSupervisorSnapshotCollector()
                 val team = withContext(Dispatchers.IO) {
                     syncTeamProfilesForProject(activeProj)
-                }
-                _state.update {
-                    it.copy(
-                        teamIsRunning = true,
-                        runningTeamProjectId = activeProj.id,
-                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                        teamBannerMessage = null,
-                        teamBannerDetail = null,
-                    )
                 }
                 continuousSupervisor.startContinuous()
                 startTeamForegroundService(activeProj.name, "${activeProj.name} · Autonomous Supervisor active")
@@ -8521,27 +8538,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (err: Throwable) {
                 android.util.Log.e("OrqenMainViewModel", "Confirmed AI Team execution failed for project ${activeProj.id}", err)
                 val detail = err.message?.take(200) ?: err.javaClass.simpleName
+                val isCurrentCycle = teamCycleJob === coroutineContext[kotlinx.coroutines.Job]
                 _state.update {
                     it.copy(
-                        teamIsRunning = false,
-                        runningTeamProjectId = null,
-                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
-                        teamBannerMessage = "Start AI Team failed",
-                        teamBannerDetail = detail,
-                        toastMessage = "Start AI Team failed: $detail",
+                        teamIsRunning = if (isCurrentCycle) false else it.teamIsRunning,
+                        runningTeamProjectId = if (isCurrentCycle) null else it.runningTeamProjectId,
+                        teamBannerHealth = if (isCurrentCycle) com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING else it.teamBannerHealth,
+                        teamBannerMessage = if (isCurrentCycle) "Start AI Team failed" else it.teamBannerMessage,
+                        teamBannerDetail = if (isCurrentCycle) detail else it.teamBannerDetail,
+                        toastMessage = if (isCurrentCycle) "Start AI Team failed: $detail" else it.toastMessage,
                     )
                 }
             } finally {
                 projectChatTypingTracker.clearTyping(confirmTarget)
-                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                val isCurrentCycle = teamCycleJob === coroutineContext[kotlinx.coroutines.Job]
+                if (isCurrentCycle) {
+                    teamCycleJob = null
+                    _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                }
                 syncActiveChatTypingUiState()
-                updateAgentActivities(ActivityType.WAITING)
+                if (isCurrentCycle) {
+                    updateAgentActivities(ActivityType.WAITING)
+                }
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
-                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
+                if (isCurrentCycle) {
+                    maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
+                }
             }
         }
+        return claimed != null
     }
 
     private fun isThaiUiLanguage(): Boolean {
@@ -8597,7 +8624,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
-        _state.update { it.copy(teamIsRunning = false, teamIsPaused = true, teamAwaitingStartConfirmation = false) }
+        _state.update {
+            it.copy(
+                teamIsRunning = false,
+                teamIsPaused = true,
+                teamAwaitingStartConfirmation = false,
+                runningTeamProjectId = null,
+            )
+        }
         continuousSupervisor.pauseContinuous("User paused team")
         stopTeamForegroundService()
         updateAgentActivities(ActivityType.PAUSED)
@@ -8640,6 +8674,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId, taskId = tid)
             teamCycleJob?.cancel()
+            _state.update {
+                it.copy(
+                    teamIsRunning = true,
+                    teamIsPaused = false,
+                    runningTeamProjectId = activeProj.id,
+                    teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                    teamBannerMessage = null,
+                    teamBannerDetail = null,
+                )
+            }
             teamCycleJob = viewModelScope.launch {
                 var serviceStarted = false
                 try {
@@ -8675,16 +8719,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             syncTeamProfilesForProject(activeProj)
                         }
-                        _state.update {
-                            it.copy(
-                                teamIsRunning = true,
-                                teamIsPaused = false,
-                                runningTeamProjectId = activeProj.id,
-                                teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                                teamBannerMessage = null,
-                                teamBannerDetail = null,
-                            )
-                        }
                         startTeamForegroundService(activeProj.name, "Resuming autonomous task $tid")
                         serviceStarted = true
                         val resumedResult = withContext(Dispatchers.IO) {
@@ -8714,7 +8748,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     } else {
-                        _state.update { it.copy(teamIsPaused = false) }
+                        if (teamCycleJob === coroutineContext[kotlinx.coroutines.Job]) {
+                            teamCycleJob = null
+                        }
+                        _state.update {
+                            it.copy(
+                                teamIsRunning = false,
+                                teamIsPaused = false,
+                                runningTeamProjectId = null,
+                            )
+                        }
                         startTeamWork(originChatId = targetChatId)
                     }
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -8731,11 +8774,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 } finally {
-                    _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                    val isCurrentCycle = teamCycleJob === coroutineContext[kotlinx.coroutines.Job]
+                    if (isCurrentCycle) {
+                        teamCycleJob = null
+                        _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                    }
                     if (serviceStarted) {
                         stopTeamForegroundService()
                     }
-                    maybeScheduleAutoResumeForProject(activeProj, tid, originChatId = targetChatId)
+                    if (isCurrentCycle) {
+                        maybeScheduleAutoResumeForProject(activeProj, tid, originChatId = targetChatId)
+                    }
                 }
             }
             return
@@ -8950,21 +8999,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoResumeJob = null
         consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
-        teamCycleJob = viewModelScope.launch {
+        _state.update {
+            it.copy(
+                teamIsRunning = true,
+                teamIsPaused = false,
+                runningTeamProjectId = activeProj.id,
+                teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                teamBannerMessage = null,
+                teamBannerDetail = null,
+            )
+        }
+        val launchJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             var serviceStarted = false
             try {
                 ensureSupervisorSnapshotCollector()
                 val team = withContext(Dispatchers.IO) {
                     syncTeamProfilesForProject(activeProj)
-                }
-                _state.update {
-                    it.copy(
-                        teamIsRunning = true,
-                        runningTeamProjectId = activeProj.id,
-                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                        teamBannerMessage = null,
-                        teamBannerDetail = null,
-                    )
                 }
                 startTeamForegroundService(activeProj.name, "Autonomous Supervisor: ${cleanObjective.take(60)}")
                 serviceStarted = true
@@ -9340,15 +9390,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                val isCurrentCycle = teamCycleJob === coroutineContext[kotlinx.coroutines.Job]
+                if (isCurrentCycle) {
+                    teamCycleJob = null
+                    _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                }
                 syncActiveChatTypingUiState()
-                updateAgentActivities(ActivityType.WAITING)
+                if (isCurrentCycle) {
+                    updateAgentActivities(ActivityType.WAITING)
+                }
                 if (serviceStarted) {
                     stopTeamForegroundService()
                 }
-                maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
+                if (isCurrentCycle) {
+                    maybeScheduleAutoResumeForProject(activeProj, activeSupervisedTaskId, originChatId = targetChatId)
+                }
             }
         }
+        teamCycleJob = launchJob
+        launchJob.start()
     }
 
     fun clearTeamChat() {
@@ -11120,7 +11180,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     priority = EventPriority.CRITICAL,
                 )
                 val runningId = _state.value.runningTeamProjectId
-                val canAutoStart = !_state.value.teamIsRunning && (runningId == null || runningId == projectId)
+                val isTeamBusy = _state.value.teamIsRunning ||
+                    teamCycleJob?.isActive == true ||
+                    projectTeamChatRouter.hasActiveConfirmedStart()
+                val canAutoStart = !isTeamBusy && (runningId == null || runningId == projectId)
                 if (canAutoStart) {
                     submitAutonomousTeamObjective(finalizedObjective, attachmentPaths = savedPaths, originChatId = targetChatId)
                 } else {
@@ -11536,15 +11599,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         messageType: GroupMessageType,
         ownerName: String,
     ): Boolean {
+        val currentState = _state.value
+        val isTeamBusy = currentState.teamIsRunning ||
+            teamCycleJob?.isActive == true ||
+            projectTeamChatRouter.hasActiveConfirmedStart()
+        val runningProjectId = currentState.runningTeamProjectId
         val pending = projectTeamChatRouter.matchStartConfirmation(
             projectId = projectId,
             chatId = targetChatId,
             replyText = text,
-            teamIsRunning = _state.value.teamIsRunning,
-            runningProjectId = _state.value.runningTeamProjectId,
-        ) ?: return false
+            teamIsRunning = isTeamBusy,
+            runningProjectId = runningProjectId,
+            activeTeamCycleJob = teamCycleJob,
+        )
+        if (pending == null) {
+            // If the owner tapped the suggested Start AI Team confirmation button in another chat
+            // while an accepted start or another project is already starting/running, preserve BOTH
+            // the running job and this chat's pending confirmation instead of falling through to
+            // generic task creation (which would wipe this confirmation or queue a bogus task).
+            val isBlockedConfirmationButton = messageType != GroupMessageType.NORMAL &&
+                projectId != null &&
+                targetChatId != null &&
+                projectTeamChatRouter.isAwaitingStartConfirmation(projectId, targetChatId) &&
+                com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isStartConfirmationReply(text) &&
+                (isTeamBusy || (runningProjectId != null && runningProjectId != projectId))
+            if (isBlockedConfirmationButton) {
+                val toast = if (runningProjectId != null && runningProjectId != projectId) {
+                    val runningName = currentState.teamProjects.firstOrNull { it.id == runningProjectId }?.name ?: "another project"
+                    str(R.string.team_locked_by_other_project, runningName)
+                } else if (isThaiUiLanguage()) {
+                    "AI Team กำลังเริ่มทำงานอยู่แล้วครับ"
+                } else {
+                    "AI Team is already running"
+                }
+                _state.update { it.copy(toastMessage = toast) }
+                return true
+            }
+            return false
+        }
         val originProjectId = pending.projectId
         val originChatId = pending.chatId
+        val started = confirmAndStartPendingTeamWork(originProjectId, originChatId = originChatId)
+        if (!started) {
+            if (messageType != GroupMessageType.NORMAL) {
+                val isBusyNow = _state.value.teamIsRunning ||
+                    teamCycleJob?.isActive == true ||
+                    projectTeamChatRouter.hasActiveConfirmedStart()
+                if (isBusyNow) {
+                    val toast = if (isThaiUiLanguage()) {
+                        "AI Team กำลังเริ่มทำงานอยู่แล้วครับ"
+                    } else {
+                        "AI Team is already running"
+                    }
+                    _state.update { it.copy(toastMessage = toast) }
+                }
+                return true
+            }
+            return false
+        }
         appendProjectTeamMessage(
             projectId = originProjectId,
             chatId = originChatId,
@@ -11554,7 +11666,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             messageType = messageType,
         )
         clearTeamChatDraft(originProjectId, originChatId)
-        confirmAndStartPendingTeamWork(originProjectId, originChatId = originChatId)
         return true
     }
 
@@ -11732,7 +11843,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         val runningId = _state.value.runningTeamProjectId
-        val canAutoStart = !_state.value.teamIsRunning && (runningId == null || runningId == projectId) && projectId != null
+        val isTeamBusy = _state.value.teamIsRunning ||
+            teamCycleJob?.isActive == true ||
+            projectTeamChatRouter.hasActiveConfirmedStart()
+        val canAutoStart = !isTeamBusy && (runningId == null || runningId == projectId) && projectId != null
         if (canAutoStart) {
             submitAutonomousTeamObjective(finalizedObjective, originChatId = targetChatId)
         } else if (_state.value.teamIsRunning && runningId == projectId) {

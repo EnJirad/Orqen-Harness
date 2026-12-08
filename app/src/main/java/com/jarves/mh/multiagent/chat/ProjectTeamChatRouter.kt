@@ -29,6 +29,15 @@ data class PendingTeamDirective(
 )
 
 /**
+ * Result of atomically claiming a pending Start AI Team confirmation and launching its
+ * exclusive execution job.
+ */
+data class ClaimedStartConfirmation(
+    val confirmation: PendingStartConfirmation,
+    val job: Job,
+)
+
+/**
  * Thread-safe pure-Kotlin router that pins autonomous AI Team lifecycle events,
  * Start AI Team inspections, pending start confirmations, queued directives,
  * resumes, and auto-resumes to their originating `(projectId, chatId)`.
@@ -41,6 +50,8 @@ class ProjectTeamChatRouter {
     private val pendingConfirmations = LinkedHashMap<ProjectChatSessionKey, PendingStartConfirmation>()
     private val startInspectionJobs = LinkedHashMap<ProjectChatSessionKey, Job>()
     private val directives = ArrayDeque<PendingTeamDirective>()
+    private var activeConfirmedStartProjectId: String? = null
+    private var activeConfirmedStartJob: Job? = null
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
         val cleanProject = projectId.trim()
@@ -120,7 +131,8 @@ class ProjectTeamChatRouter {
      *
      * Returns `null` when:
      * - [projectId] or [chatId] is blank or does not match the originating chat,
-     * - another project is already running or the team is already running, or
+     * - another project is already running, the team is already running, an external team cycle job
+     *   is active, or another confirmed Start AI Team job is already starting/running, or
      * - [replyText] is not a concise confirmation reply (e.g. a question, negation, or new task spec).
      */
     fun matchStartConfirmation(
@@ -129,15 +141,108 @@ class ProjectTeamChatRouter {
         replyText: String,
         teamIsRunning: Boolean,
         runningProjectId: String?,
+        activeTeamCycleJob: Job? = null,
     ): PendingStartConfirmation? {
         val cleanProject = projectId?.trim().orEmpty()
         val cleanChat = chatId?.trim().orEmpty()
         if (cleanProject.isBlank() || cleanChat.isBlank()) return null
         if (teamIsRunning) return null
+        if (activeTeamCycleJob != null && !activeTeamCycleJob.isCompleted && !activeTeamCycleJob.isCancelled) {
+            return null
+        }
         val cleanRunning = runningProjectId?.trim()?.takeIf { it.isNotBlank() }
         if (cleanRunning != null && cleanRunning != cleanProject) return null
         if (!isStartConfirmationReply(replyText)) return null
-        return getPendingStartConfirmation(cleanProject, cleanChat)
+        return synchronized(lock) {
+            val activeConfirmed = activeConfirmedStartJob
+            if (activeConfirmed != null && !activeConfirmed.isCompleted && !activeConfirmed.isCancelled) {
+                return@synchronized null
+            }
+            pendingConfirmations[ProjectChatSessionKey(cleanProject, cleanChat)]
+        }
+    }
+
+    fun hasActiveConfirmedStart(projectId: String? = null): Boolean = synchronized(lock) {
+        val active = activeConfirmedStartJob
+        if (active == null || active.isCompleted || active.isCancelled) return@synchronized false
+        val cleanProject = projectId?.trim()?.takeIf { it.isNotBlank() }
+        cleanProject == null || activeConfirmedStartProjectId == cleanProject
+    }
+
+    /**
+     * Atomically verifies that no AI Team execution is already running or starting, consumes the
+     * pending Start AI Team confirmation strictly for `(projectId, chatId)`, cancels any in-flight
+     * inspection for that exact chat, binds `(projectId, chatId)` as the project's active task chat,
+     * invokes [onClaimed] synchronously BEFORE starting the coroutine (so callers can mark
+     * `teamIsRunning = true`, `runningTeamProjectId = projectId`, and `teamCycleJob = job` before
+     * any delay or IO), and launches the execution coroutine under the same exclusive guard.
+     *
+     * Never cancels an already-active execution job and never clears any pending confirmation when
+     * rejected.
+     */
+    fun tryLaunchConfirmedStart(
+        scope: CoroutineScope,
+        projectId: String,
+        chatId: String?,
+        teamIsRunning: Boolean,
+        runningProjectId: String?,
+        externalActiveJob: Job? = null,
+        onClaimed: (PendingStartConfirmation, Job) -> Unit = { _, _ -> },
+        block: suspend CoroutineScope.(PendingStartConfirmation) -> Unit,
+    ): ClaimedStartConfirmation? {
+        val cleanProject = projectId.trim()
+        if (cleanProject.isBlank()) return null
+        val requestedChat = chatId?.trim()?.takeIf { it.isNotBlank() }
+
+        var claimedConfirmation: PendingStartConfirmation? = null
+        var inspectionToCancel: Job? = null
+        lateinit var job: Job
+
+        val accepted = synchronized(lock) {
+            if (teamIsRunning) return@synchronized false
+            val cleanRunning = runningProjectId?.trim()?.takeIf { it.isNotBlank() }
+            if (cleanRunning != null && cleanRunning != cleanProject) return@synchronized false
+            if (externalActiveJob != null && !externalActiveJob.isCompleted && !externalActiveJob.isCancelled) {
+                return@synchronized false
+            }
+            val existingConfirmed = activeConfirmedStartJob
+            if (existingConfirmed != null && !existingConfirmed.isCompleted && !existingConfirmed.isCancelled) {
+                return@synchronized false
+            }
+            val key = if (requestedChat != null) {
+                ProjectChatSessionKey(cleanProject, requestedChat)
+            } else {
+                pendingConfirmations.keys.lastOrNull { it.projectId == cleanProject }
+            } ?: return@synchronized false
+
+            val pending = pendingConfirmations[key] ?: return@synchronized false
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                block(pending)
+            }
+            pendingConfirmations.remove(key)
+            projectTaskChatIds[cleanProject] = pending.chatId
+            inspectionToCancel = startInspectionJobs.remove(key)
+            activeConfirmedStartProjectId = cleanProject
+            activeConfirmedStartJob = job
+            claimedConfirmation = pending
+            true
+        }
+
+        if (!accepted) return null
+        val pending = claimedConfirmation ?: return null
+
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (activeConfirmedStartJob === job) {
+                    activeConfirmedStartJob = null
+                    activeConfirmedStartProjectId = null
+                }
+            }
+        }
+        inspectionToCancel?.cancel()
+        onClaimed(pending, job)
+        job.start()
+        return ClaimedStartConfirmation(confirmation = pending, job = job)
     }
 
     fun isAwaitingStartConfirmation(projectId: String?, chatId: String?): Boolean {
@@ -337,7 +442,12 @@ class ProjectTeamChatRouter {
             val pendingKeysToRemove = pendingConfirmations.keys.filter { it.projectId == cleanProject }
             pendingKeysToRemove.forEach { pendingConfirmations.remove(it) }
             val inspectionKeysToRemove = startInspectionJobs.keys.filter { it.projectId == cleanProject }
-            val removedJobs = inspectionKeysToRemove.mapNotNull { startInspectionJobs.remove(it) }
+            val removedJobs = inspectionKeysToRemove.mapNotNull { startInspectionJobs.remove(it) }.toMutableList()
+            if (activeConfirmedStartProjectId == cleanProject) {
+                activeConfirmedStartJob?.let { removedJobs += it }
+                activeConfirmedStartJob = null
+                activeConfirmedStartProjectId = null
+            }
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()
             directives.addAll(kept)

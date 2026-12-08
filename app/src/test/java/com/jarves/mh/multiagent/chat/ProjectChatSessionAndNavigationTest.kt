@@ -751,7 +751,45 @@ class ProjectChatSessionAndNavigationTest {
             startFnBody.contains("teamCycleJob ="),
         )
 
-        // resumeTeamWork captures targetChatId synchronously BEFORE launching teamCycleJob coroutine
+        // confirmAndStartPendingTeamWork must atomically claim & launch confirmed start via
+        // projectTeamChatRouter.tryLaunchConfirmedStart, NEVER cancel an active teamCycleJob,
+        // and synchronously mark teamIsRunning + runningTeamProjectId BEFORE delay(240L) and IO profile sync.
+        val confirmFnStart = mainVm.indexOf("private fun confirmAndStartPendingTeamWork(")
+        val confirmFnEnd = mainVm.indexOf("private fun isThaiUiLanguage(): Boolean", startIndex = confirmFnStart)
+        assertTrue("confirmAndStartPendingTeamWork must exist", confirmFnStart > 0 && confirmFnEnd > confirmFnStart)
+        val confirmFnBody = mainVm.substring(confirmFnStart, confirmFnEnd)
+        assertTrue(
+            "confirmAndStartPendingTeamWork must use projectTeamChatRouter.tryLaunchConfirmedStart",
+            confirmFnBody.contains("projectTeamChatRouter.tryLaunchConfirmedStart("),
+        )
+        assertFalse(
+            "confirmAndStartPendingTeamWork must NOT cancel shared teamCycleJob",
+            confirmFnBody.contains("teamCycleJob?.cancel()"),
+        )
+        val confirmRunningMarkIdx = confirmFnBody.indexOf("teamIsRunning = true")
+        val confirmDelayIdx = confirmFnBody.indexOf("delay(240L)")
+        val confirmSyncIdx = confirmFnBody.indexOf("syncTeamProfilesForProject(activeProj)")
+        assertTrue(
+            "confirmAndStartPendingTeamWork must set teamIsRunning = true BEFORE delay(240L) and syncTeamProfilesForProject",
+            confirmRunningMarkIdx in 1 until confirmDelayIdx && confirmDelayIdx < confirmSyncIdx,
+        )
+        val confirmRunningProjectIdx = confirmFnBody.indexOf("runningTeamProjectId = activeProj.id")
+        assertTrue(
+            "confirmAndStartPendingTeamWork must set runningTeamProjectId synchronously BEFORE delay(240L)",
+            confirmRunningProjectIdx in 1 until confirmDelayIdx,
+        )
+
+        // submitAutonomousTeamObjective must also set teamIsRunning + runningTeamProjectId synchronously BEFORE IO sync
+        val submitFnStart = mainVm.indexOf("fun submitAutonomousTeamObjective(")
+        val submitFnLaunch = mainVm.indexOf("syncTeamProfilesForProject(activeProj)", startIndex = submitFnStart)
+        assertTrue("submitAutonomousTeamObjective must exist", submitFnStart > 0 && submitFnLaunch > submitFnStart)
+        val submitPreSync = mainVm.substring(submitFnStart, submitFnLaunch)
+        assertTrue(
+            "submitAutonomousTeamObjective must mark teamIsRunning = true synchronously before syncTeamProfilesForProject",
+            submitPreSync.contains("teamIsRunning = true") && submitPreSync.contains("runningTeamProjectId = activeProj.id"),
+        )
+
+        // resumeTeamWork captures targetChatId synchronously AND marks teamIsRunning = true BEFORE launching teamCycleJob coroutine
         val resumeFnStart = mainVm.indexOf("fun resumeTeamWork(originChatId: String?)")
         val resumeFnLaunch = mainVm.indexOf("teamCycleJob = viewModelScope.launch", startIndex = resumeFnStart)
         assertTrue("resumeTeamWork(originChatId) must exist", resumeFnStart > 0)
@@ -760,6 +798,10 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(
             "resumeTeamWork must capture targetChatId synchronously before viewModelScope.launch",
             resumePreLaunch.contains("val targetChatId = resolveTaskChatIdOrActive("),
+        )
+        assertTrue(
+            "resumeTeamWork must set teamIsRunning = true synchronously before viewModelScope.launch",
+            resumePreLaunch.contains("teamIsRunning = true") && resumePreLaunch.contains("runningTeamProjectId = activeProj.id"),
         )
 
         // PocketDevApp wires explicit activeTeamChatId into Start and Resume callbacks
@@ -1254,5 +1296,200 @@ class ProjectChatSessionAndNavigationTest {
         otherProjectHold.complete(Unit)
         jobOtherProject.join()
         assertFalse(jobOtherProject.isCancelled)
+    }
+
+    @Test
+    fun confirmingStartAiTeamInChatBDuringChatAStartupWindowDoesNotCancelChatA() = runBlocking {
+        val root = tempFolder.newFolder("sessions_confirmed_start_exclusivity")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val router = ProjectTeamChatRouter()
+        val projectId = "proj-A"
+
+        val chatAId = store.ensureInitialized(projectId, nowMillis = 1_000L).activeChatId
+        val chatBId = store.createNewChat(projectId, nowMillis = 2_000L).activeChatId
+
+        // Both Chat A and Chat B have pending Start AI Team confirmations in the same project
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatAId,
+                proactiveObjective = "Continue proj-A from chat A",
+                hasRecoverableTasks = true,
+            ),
+        )
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                proactiveObjective = "Continue proj-A from chat B",
+                hasRecoverableTasks = true,
+            ),
+        )
+
+        var teamIsRunning = false
+        var runningProjectId: String? = null
+        var sharedTeamCycleJob: Job? = null
+
+        val chatAEnteredStartupWindow = CompletableDeferred<Unit>()
+        val releaseChatAStartupWindow = CompletableDeferred<Unit>()
+        var chatACompleted = false
+
+        // 1. Owner confirms Chat A: onClaimed synchronously marks teamIsRunning = true BEFORE delay/IO startup window
+        val claimedA = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { _, claimedJob ->
+                sharedTeamCycleJob = claimedJob
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) { pending ->
+            try {
+                // Simulates the 240 ms confirmation delay + syncTeamProfilesForProject IO window
+                chatAEnteredStartupWindow.complete(Unit)
+                releaseChatAStartupWindow.await()
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = pending.chatId,
+                    message = GroupChatMessage(
+                        id = "confirm-a-started",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat A confirmed start executed",
+                        timestamp = 3_000L,
+                        messageType = GroupMessageType.TASK_ASSIGNMENT,
+                    ),
+                )
+                chatACompleted = true
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+
+        assertTrue("Chat A confirmation must be claimed", claimedA != null)
+        // Synchronous invariants immediately upon return (even before delay/IO finishes):
+        assertTrue("teamIsRunning must be set synchronously on claim", teamIsRunning)
+        assertEquals(projectId, runningProjectId)
+        assertTrue(router.hasActiveConfirmedStart(projectId))
+        assertFalse("Chat A pending confirmation must be consumed on claim", router.isAwaitingStartConfirmation(projectId, chatAId))
+        assertTrue("Chat B pending confirmation must remain untouched", router.isAwaitingStartConfirmation(projectId, chatBId))
+
+        chatAEnteredStartupWindow.await()
+
+        // 2. During Chat A's startup window, Owner attempts to confirm Chat B (even if caller passed stale teamIsRunning = false!)
+        assertNull(
+            "matchStartConfirmation must reject Chat B while Chat A's confirmed start is active (even with stale flags)",
+            router.matchStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                replyText = "โอเค ทำต่อเลย",
+                teamIsRunning = false,
+                runningProjectId = null,
+            ),
+        )
+        assertNull(
+            "matchStartConfirmation must reject Chat B when teamIsRunning is true",
+            router.matchStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                replyText = "โอเค ทำต่อเลย",
+                teamIsRunning = teamIsRunning,
+                runningProjectId = runningProjectId,
+                activeTeamCycleJob = sharedTeamCycleJob,
+            ),
+        )
+
+        var chatBBodyRan = false
+        val claimedBWhileARunning = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatBId,
+            teamIsRunning = false, // even with stale false, activeConfirmedStartJob + externalActiveJob block it!
+            runningProjectId = null,
+            externalActiveJob = sharedTeamCycleJob,
+        ) {
+            chatBBodyRan = true
+        }
+
+        assertNull("Confirming Chat B during Chat A's startup window must be rejected", claimedBWhileARunning)
+        assertFalse("Chat B execution body must NOT run while Chat A is starting", chatBBodyRan)
+        assertFalse("Chat A's accepted start job must NOT be cancelled by Chat B", claimedA!!.job.isCancelled)
+        assertTrue("Chat B's pending confirmation must remain intact after rejection", router.isAwaitingStartConfirmation(projectId, chatBId))
+        assertEquals(chatAId, router.resolveTaskChatId(projectId))
+
+        // 3. Release Chat A's startup window and confirm Chat A completes cleanly in Chat A
+        releaseChatAStartupWindow.complete(Unit)
+        claimedA.job.join()
+
+        assertFalse(claimedA.job.isCancelled)
+        assertTrue("Chat A confirmed execution must finish cleanly", chatACompleted)
+        assertFalse("teamIsRunning must clear after Chat A finishes", teamIsRunning)
+        assertNull(runningProjectId)
+        assertFalse(router.hasActiveConfirmedStart(projectId))
+        assertEquals(listOf("Chat A confirmed start executed"), store.getMessages(projectId, chatAId).map { it.text })
+        assertTrue("Chat B must have zero leaked messages from Chat A", store.getMessages(projectId, chatBId).isEmpty())
+
+        // 4. Once Chat A has finished and team is idle again, Chat B's preserved confirmation can now succeed!
+        val matchedBAfterIdle = router.matchStartConfirmation(
+            projectId = projectId,
+            chatId = chatBId,
+            replyText = "โอเค ทำต่อเลย",
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            activeTeamCycleJob = sharedTeamCycleJob,
+        )
+        assertEquals(chatBId, matchedBAfterIdle?.chatId)
+
+        var chatBExecutedAfterIdle = false
+        val claimedBAfterIdle = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatBId,
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { _, claimedJob ->
+                sharedTeamCycleJob = claimedJob
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) { pending ->
+            try {
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = pending.chatId,
+                    message = GroupChatMessage(
+                        id = "confirm-b-started",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat B confirmed start executed",
+                        timestamp = 4_000L,
+                        messageType = GroupMessageType.TASK_ASSIGNMENT,
+                    ),
+                )
+                chatBExecutedAfterIdle = true
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+        assertTrue("Chat B must succeed once Chat A has completed", claimedBAfterIdle != null)
+        claimedBAfterIdle!!.job.join()
+        assertTrue(chatBExecutedAfterIdle)
+        assertFalse(router.isAwaitingStartConfirmation(projectId, chatBId))
+        assertEquals(listOf("Chat B confirmed start executed"), store.getMessages(projectId, chatBId).map { it.text })
     }
 }
