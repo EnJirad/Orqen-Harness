@@ -1196,6 +1196,7 @@ class GitHubCliGitAuthTest {
         try {
             runRealGit(repoA, "remote", "set-url", "--push", "origin", "https://github.com/EnJirad/Fork.git")
             val capturedFetchArgs = mutableListOf<List<String>>()
+            val capturedExactFetchConfigs = mutableListOf<Pair<File, String>>()
             val engineA = LocalFirstGitEngine(
                 workspaceDir = repoA,
                 githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
@@ -1211,6 +1212,10 @@ class GitHubCliGitAuthTest {
                         )
                         "fetch" in args -> {
                             capturedFetchArgs += args
+                            args.firstOrNull { it.startsWith("include.path=") }
+                                ?.removePrefix("include.path=")
+                                ?.let(::File)
+                                ?.let { cfg -> capturedExactFetchConfigs += cfg to cfg.readText() }
                             Result.failure(IllegalStateException("stop-after-capturing-fetch"))
                         }
                         else -> null
@@ -1221,7 +1226,12 @@ class GitHubCliGitAuthTest {
             engineA.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
             assertEquals("Expected recovery fetch to be attempted once", 1, capturedFetchArgs.size)
             val fetchArgs = capturedFetchArgs.single()
-            assertTrue("Recovery fetch must target rejecting GitHub HTTPS pushurl: $fetchArgs", fetchArgs.contains("https://github.com/EnJirad/Fork.git"))
+            val (cfgFileA, cfgTextA) = capturedExactFetchConfigs.single()
+            val fetchTokenA = fetchArgs[fetchArgs.indexOf("--") + 1]
+            assertTrue("Recovery fetch must use synthetic no-rewrite alias token: $fetchArgs", fetchTokenA.startsWith("orqen-exact-fetch-"))
+            assertFalse("Recovery fetch must NOT pass literal URL that url.*.insteadOf can rewrite again: $fetchArgs", fetchArgs.contains("https://github.com/EnJirad/Fork.git"))
+            assertTrue("Exact-fetch config must map token strictly to rejecting GitHub HTTPS pushurl:\n$cfgTextA", cfgTextA.contains("[url \"https://github.com/EnJirad/Fork.git\"]") && cfgTextA.contains("insteadOf = $fetchTokenA"))
+            assertFalse("Temporary exact-fetch gitconfig must be cleaned up after fetch", cfgFileA.exists())
             assertTrue("Recovery fetch must target refs/heads/main: $fetchArgs", fetchArgs.contains("refs/heads/main"))
             assertFalse("Recovery fetch must NOT pass remote name 'origin': $fetchArgs", fetchArgs.contains("origin"))
             assertTrue(
@@ -1238,6 +1248,7 @@ class GitHubCliGitAuthTest {
             runRealGit(repoB, "remote", "set-url", "--push", "origin", "https://gitlab.com/team/fork.git")
             var verifierCalled = false
             val capturedFetchArgs = mutableListOf<List<String>>()
+            val capturedExactFetchConfigs = mutableListOf<Pair<File, String>>()
             val engineB = LocalFirstGitEngine(
                 workspaceDir = repoB,
                 githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
@@ -1256,6 +1267,10 @@ class GitHubCliGitAuthTest {
                         )
                         "fetch" in args -> {
                             capturedFetchArgs += args
+                            args.firstOrNull { it.startsWith("include.path=") }
+                                ?.removePrefix("include.path=")
+                                ?.let(::File)
+                                ?.let { cfg -> capturedExactFetchConfigs += cfg to cfg.readText() }
                             Result.failure(IllegalStateException("stop-after-capturing-fetch"))
                         }
                         else -> null
@@ -1267,7 +1282,12 @@ class GitHubCliGitAuthTest {
             assertFalse("GitHub CLI verifier must not be called for non-GitHub pushurl", verifierCalled)
             assertEquals(1, capturedFetchArgs.size)
             val fetchArgs = capturedFetchArgs.single()
-            assertTrue("Recovery fetch must target rejecting GitLab pushurl: $fetchArgs", fetchArgs.contains("https://gitlab.com/team/fork.git"))
+            val (cfgFileB, cfgTextB) = capturedExactFetchConfigs.single()
+            val fetchTokenB = fetchArgs[fetchArgs.indexOf("--") + 1]
+            assertTrue("Recovery fetch must use synthetic no-rewrite alias token: $fetchArgs", fetchTokenB.startsWith("orqen-exact-fetch-"))
+            assertFalse("Recovery fetch must NOT pass literal URL that url.*.insteadOf can rewrite again: $fetchArgs", fetchArgs.contains("https://gitlab.com/team/fork.git"))
+            assertTrue("Exact-fetch config must map token strictly to rejecting GitLab pushurl:\n$cfgTextB", cfgTextB.contains("[url \"https://gitlab.com/team/fork.git\"]") && cfgTextB.contains("insteadOf = $fetchTokenB"))
+            assertFalse("Temporary exact-fetch gitconfig must be cleaned up after fetch", cfgFileB.exists())
             assertFalse("Recovery fetch must NOT pass remote name 'origin': $fetchArgs", fetchArgs.contains("origin"))
             assertTrue(
                 "Recovery fetch for non-GitHub pushurl must NEVER attach GitHub CLI credentials: $fetchArgs",
@@ -1479,6 +1499,183 @@ class GitHubCliGitAuthTest {
             assertFalse("Must not integrate fetch-only:\n$workspaceLog", workspaceLog.contains("fetch-only"))
             assertFalse("Must not arbitrarily integrate push1-only:\n$workspaceLog", workspaceLog.contains("push1-only"))
             assertFalse("Must not arbitrarily integrate push2-only:\n$workspaceLog", workspaceLog.contains("push2-only"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun formatExactFetchUrlConfig_escapesQuotesAndBackslashesAndRejectsControlChars() {
+        val token = GitHubCliGitAuth.createExactFetchAliasToken()
+        assertTrue(token.startsWith("orqen-exact-fetch-"))
+        assertTrue(token.endsWith("://target"))
+
+        val formatted = GitHubCliGitAuth.formatExactFetchUrlConfig(
+            exactUrl = """/tmp/dir "a"\b=1#2/repo.git""",
+            aliasToken = token,
+        )
+        assertEquals(
+            "[url \"/tmp/dir \\\"a\\\"\\\\b=1#2/repo.git\"]\n\tinsteadOf = $token\n",
+            formatted,
+        )
+        assertEquals(null, GitHubCliGitAuth.formatExactFetchUrlConfig("https://github.com/a/b\ninjected", token))
+        assertEquals(null, GitHubCliGitAuth.formatExactFetchUrlConfig("", token))
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_pushInsteadOfWithMatchingInsteadOf_fetchesRejectingRepoNotRewrittenRepo() = runBlocking {
+        val root = Files.createTempDirectory("orqen-nff-pushinsteadof-vs-insteadof-engine").toFile()
+        try {
+            val repoB = createBareRepo(File(root, "repo_b.git"))
+            val repoC = createBareRepo(File(root, "repo_c.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "push", repoB.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", repoC.absolutePath, "main:refs/heads/main")
+
+            // origin uses an alias rewritten by pushInsteadOf -> repoB, while a separate insteadOf
+            // rule matches repoB -> repoC. Passing repoB literally to `git fetch` would rewrite
+            // repoB to repoC and integrate commits from the wrong repository.
+            runRealGit(workspace, "remote", "add", "origin", "alias://team/app.git")
+            runRealGit(workspace, "config", "url.${repoB.absolutePath}.pushInsteadOf", "alias://team/app.git")
+            runRealGit(workspace, "config", "url.${repoC.absolutePath}.insteadOf", repoB.absolutePath)
+
+            commitAndPushFromClone(root, repoB, "clone-b", "from_b.txt", "b\n", "repo-b: rejecting push repo commit")
+            commitAndPushFromClone(root, repoC, "clone-c", "from_c.txt", "c\n", "repo-c: unrelated insteadOf repo commit")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "ours: local change")
+
+            val engine = LocalFirstGitEngine(workspace)
+            val result = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertTrue("Expected recovery against repoB without re-applying insteadOf->repoC: ${result.message} / ${result.errorDetails}", result.success)
+
+            val workspaceLog = runRealGit(workspace, "log", "--format=%s")
+            val repoBLog = runRealGit(repoB, "log", "--format=%s", "refs/heads/main")
+            assertTrue("Workspace must integrate repoB commit:\n$workspaceLog", workspaceLog.contains("repo-b: rejecting push repo commit"))
+            assertTrue("Workspace must keep local commit:\n$workspaceLog", workspaceLog.contains("ours: local change"))
+            assertFalse("Workspace MUST NOT integrate repoC commit via second insteadOf rewrite:\n$workspaceLog", workspaceLog.contains("repo-c: unrelated insteadOf repo commit"))
+            assertTrue("repoB must contain both its commit and ours:\n$repoBLog", repoBLog.contains("repo-b: rejecting push repo commit") && repoBLog.contains("ours: local change"))
+            assertFalse("repoB MUST NOT receive repoC's unrelated commit:\n$repoBLog", repoBLog.contains("repo-c: unrelated insteadOf repo commit"))
+            assertTrue(File(workspace, "from_b.txt").exists())
+            assertFalse(File(workspace, "from_c.txt").exists())
+            val leftoverTempConfigs = File(workspace, ".git").listFiles().orEmpty().filter { it.name.startsWith("orqen-exact-fetch-") }
+            assertTrue("No temporary exact-fetch gitconfig files should remain: $leftoverTempConfigs", leftoverTempConfigs.isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_chainedInsteadOfAndEqualsInPath_fetchesExactRejectingRepo() = runBlocking {
+        val root = Files.createTempDirectory("orqen-nff-chained-insteadof-eq").toFile()
+        try {
+            val repoA = createBareRepo(File(root, "repo_a.git"))
+            val repoB = createBareRepo(File(root, "repo=b #1.git"))
+            val repoC = createBareRepo(File(root, "repo_c.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "push", repoA.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", repoB.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", repoC.absolutePath, "main:refs/heads/main")
+
+            // Chained insteadOf rules: origin=repoA -> repoB (applied once on push), while a
+            // separate insteadOf maps repoB -> repoC. Also exercises `=`, space, and `#` in path.
+            runRealGit(workspace, "remote", "add", "origin", repoA.absolutePath)
+            runRealGit(workspace, "config", "url.${repoB.absolutePath}.insteadOf", repoA.absolutePath)
+            runRealGit(workspace, "config", "url.${repoC.absolutePath}.insteadOf", repoB.absolutePath)
+
+            commitAndPushFromClone(root, repoB, "clone-b", "b_eq.txt", "b\n", "repo-b-eq: expected commit")
+            commitAndPushFromClone(root, repoC, "clone-c", "c_wrong.txt", "c\n", "repo-c-wrong: chained insteadOf commit")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "ours: local eq change")
+
+            val engine = LocalFirstGitEngine(workspace)
+            val result = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertTrue("Expected recovery against repo=b #1.git to succeed: ${result.message} / ${result.errorDetails}", result.success)
+
+            val repoBLog = runRealGit(repoB, "log", "--format=%s", "refs/heads/main")
+            assertTrue(repoBLog.contains("repo-b-eq: expected commit"))
+            assertTrue(repoBLog.contains("ours: local eq change"))
+            assertFalse(repoBLog.contains("repo-c-wrong: chained insteadOf commit"))
+            assertTrue(File(workspace, "b_eq.txt").exists())
+            assertFalse(File(workspace, "c_wrong.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_nonFastForwardRecovery_pushInsteadOfWithMatchingInsteadOf_fetchesRejectingRepoNotRewrittenRepo() {
+        val root = Files.createTempDirectory("orqen-guest-nff-pushinsteadof-vs-insteadof").toFile()
+        try {
+            val repoB = createBareRepo(File(root, "repo=b #guest.git"))
+            val repoC = createBareRepo(File(root, "repo_c.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "push", repoB.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", repoC.absolutePath, "main:refs/heads/main")
+
+            // pushInsteadOf rewrites alias -> repoB, while another insteadOf matches repoB -> repoC.
+            runRealGit(workspace, "remote", "add", "origin", "alias://team/guest-app.git")
+            runRealGit(workspace, "config", "url.${repoB.absolutePath}.pushInsteadOf", "alias://team/guest-app.git")
+            runRealGit(workspace, "config", "url.${repoC.absolutePath}.insteadOf", repoB.absolutePath)
+
+            commitAndPushFromClone(root, repoB, "clone-b", "from_b.txt", "b\n", "repo-b: guest rejecting push commit")
+            commitAndPushFromClone(root, repoC, "clone-c", "from_c.txt", "c\n", "repo-c: guest wrong insteadOf commit")
+
+            File(workspace, "ours.txt").writeText("ours via guest script\n")
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(
+                profile = profile,
+                commitMessage = "ours: guest no-rewrite commit",
+            )
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Guest push recovery should fetch repoB without re-applying insteadOf->repoC:\n$output", 0, exitCode)
+            assertFalse("gh must NEVER be called for non-GitHub rejecting push target", markerFile.exists())
+            assertTrue("Expected recovery marker:\n$output", output.contains("ORQEN_PUSH_RECOVERED=1"))
+
+            val workspaceLog = runRealGit(workspace, "log", "--format=%s")
+            val repoBLog = runRealGit(repoB, "log", "--format=%s", "refs/heads/main")
+            assertTrue("Workspace must integrate repoB commit:\n$workspaceLog", workspaceLog.contains("repo-b: guest rejecting push commit"))
+            assertTrue("Workspace must keep guest commit:\n$workspaceLog", workspaceLog.contains("ours: guest no-rewrite commit"))
+            assertFalse("Workspace MUST NOT integrate repoC commit:\n$workspaceLog", workspaceLog.contains("repo-c: guest wrong insteadOf commit"))
+            assertTrue("repoB must contain both its commit and ours:\n$repoBLog", repoBLog.contains("repo-b: guest rejecting push commit") && repoBLog.contains("ours: guest no-rewrite commit"))
+            assertFalse("repoB MUST NOT receive repoC's commit:\n$repoBLog", repoBLog.contains("repo-c: guest wrong insteadOf commit"))
+            assertTrue(File(workspace, "from_b.txt").exists())
+            assertFalse(File(workspace, "from_c.txt").exists())
+            val leftoverTempConfigs = File(workspace, ".git").listFiles().orEmpty().filter { it.name.startsWith("orqen-exact-fetch-") }
+            assertTrue("No temporary exact-fetch gitconfig files should remain: $leftoverTempConfigs", leftoverTempConfigs.isEmpty())
         } finally {
             root.deleteRecursively()
         }

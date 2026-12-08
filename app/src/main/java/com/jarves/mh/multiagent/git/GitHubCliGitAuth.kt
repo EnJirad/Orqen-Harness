@@ -2,6 +2,7 @@ package com.jarves.mh.multiagent.git
 
 import java.io.File
 import java.net.URI
+import java.util.UUID
 
 /**
  * Classification of a Git remote URL for scoping GitHub CLI authentication.
@@ -590,6 +591,34 @@ object GitHubCliGitAuth {
     }
 
     /**
+     * Generates a unique synthetic URL token used as the target argument of a recovery `git fetch`.
+     * Paired with [formatExactFetchUrlConfig] via `-c include.path=<file>`, Git rewrites this
+     * synthetic token directly to the exact rejecting push URL once and stops (non-recursively),
+     * preventing any configured `url.*.insteadOf` rules from rewriting the already-resolved push
+     * URL a second time to a different repository.
+     */
+    internal fun createExactFetchAliasToken(): String =
+        "orqen-exact-fetch-${UUID.randomUUID().toString().replace("-", "")}://target"
+
+    /**
+     * Formats a temporary Git config snippet mapping [aliasToken] to [exactUrl] via
+     * `url.<exactUrl>.insteadOf`. Returns null when [exactUrl] is blank or contains control
+     * characters that cannot be represented safely in a Git config subsection header.
+     */
+    internal fun formatExactFetchUrlConfig(
+        exactUrl: String,
+        aliasToken: String,
+    ): String? {
+        if (exactUrl.isBlank() || aliasToken.isBlank()) return null
+        if (exactUrl.any { it == '\n' || it == '\r' || it == '\u0000' }) return null
+        if (aliasToken.any { it == '\n' || it == '\r' || it == '\u0000' }) return null
+        val escapedUrl = exactUrl
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        return "[url \"$escapedUrl\"]\n\tinsteadOf = $aliasToken\n"
+    }
+
+    /**
      * Builds scoped Git `-c` arguments that wire GitHub CLI (`gh auth git-credential`) EXCLUSIVELY
      * for [GitRemoteClassification.SupportedGitHubHttps] remotes.
      *
@@ -1115,7 +1144,21 @@ object GitHubCliGitAuth {
             appendLine("        git \"\$@\"")
             appendLine("      }")
             appendLine("    fi")
-            appendLine("    if run_recovery_fetch_git fetch --no-tags -- \"\$REJECT_FETCH_URL\" \"refs/heads/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("    RECOVERY_FETCH_EXIT=1")
+            appendLine("    ABS_GIT_DIR=\$(git rev-parse --absolute-git-dir 2>/dev/null || (cd \"\$GIT_DIR_PATH\" 2>/dev/null && pwd) || true)")
+            appendLine("    if [ -n \"\$ABS_GIT_DIR\" ]; then")
+            appendLine("      EXACT_FETCH_TOKEN=\"orqen-exact-fetch-\$\$-\$(date +%s 2>/dev/null || echo 0)://target\"")
+            appendLine("      EXACT_FETCH_CFG=\"\$ABS_GIT_DIR/orqen-exact-fetch-\$\$.gitconfig\"")
+            appendLine("      REJECT_FETCH_URL_CFG=\$(printf '%s\\n' \"\$REJECT_FETCH_URL\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/\"/\\\\\"/g')")
+            appendLine("      if printf '[url \"%s\"]\\n\\tinsteadOf = %s\\n' \"\$REJECT_FETCH_URL_CFG\" \"\$EXACT_FETCH_TOKEN\" > \"\$EXACT_FETCH_CFG\"; then")
+            appendLine("        set +e")
+            appendLine("        run_recovery_fetch_git -c \"include.path=\$EXACT_FETCH_CFG\" fetch --no-tags -- \"\$EXACT_FETCH_TOKEN\" \"refs/heads/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1")
+            appendLine("        RECOVERY_FETCH_EXIT=\$?")
+            appendLine("        set -e")
+            appendLine("      fi")
+            appendLine("      rm -f \"\$EXACT_FETCH_CFG\"")
+            appendLine("    fi")
+            appendLine("    if [ \"\$RECOVERY_FETCH_EXIT\" -eq 0 ]; then")
             appendLine("      if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
             appendLine("        echo '${GitPushDiagnostics.MARKER_DIRTY_WORKTREE}' >>\"\$PUSH_LOG\"")
             appendLine("      else")

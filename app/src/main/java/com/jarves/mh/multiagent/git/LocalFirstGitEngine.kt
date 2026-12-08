@@ -411,15 +411,40 @@ class LocalFirstGitEngine(
             rawOutput = pushOutput,
         ) ?: return null
         val branchRef = "refs/heads/$branchName"
-        if (runRemoteGit(
+        val exactFetchToken = GitHubCliGitAuth.createExactFetchAliasToken()
+        val exactFetchConfigContent = GitHubCliGitAuth.formatExactFetchUrlConfig(
+            exactUrl = rejectingEndpoint.fetchUrl,
+            aliasToken = exactFetchToken,
+        ) ?: return null
+        val gitDir = runGit("rev-parse", "--absolute-git-dir")
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.isDirectory }
+            ?: File(canonicalWorkspace, ".git").takeIf { it.isDirectory }
+            ?: return null
+        val exactFetchConfig = runCatching {
+            File.createTempFile("orqen-exact-fetch-", ".gitconfig", gitDir)
+        }.getOrNull() ?: return null
+        val fetchResult = try {
+            if (runCatching { exactFetchConfig.writeText(exactFetchConfigContent) }.isFailure) {
+                return null
+            }
+            runRemoteGit(
                 rejectingEndpoint.classification,
+                "-c",
+                "include.path=${exactFetchConfig.absolutePath}",
                 "fetch",
                 "--no-tags",
                 "--",
-                rejectingEndpoint.fetchUrl,
+                exactFetchToken,
                 branchRef,
-            ).isFailure
-        ) {
+            )
+        } finally {
+            exactFetchConfig.delete()
+        }
+        if (fetchResult.isFailure) {
             return null
         }
         val remoteRef = "FETCH_HEAD"
