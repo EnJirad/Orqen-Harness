@@ -1076,7 +1076,440 @@ class GitHubCliGitAuthTest {
         }
     }
 
+    // --- 6. Non-fast-forward recovery against actual rejecting push endpoint -
+
+    @Test
+    fun resolveRejectingPushEndpoint_handlesSingleMultiAnonymizedAndAmbiguousPushOutputs() {
+        // 1. Anonymized SSH push URL (`git@` stripped by git in `To ...`) matches configured pushurl.
+        val sshPushOut = """
+            To github.com:EnJirad/Fork.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'github.com:EnJirad/Fork.git'
+        """.trimIndent()
+        val sshEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(
+            rawEffectivePushUrls = "git@github.com:EnJirad/Fork.git\n",
+            rawOutput = sshPushOut,
+        )
+        assertTrue(sshEndpoint != null)
+        assertEquals("git@github.com:EnJirad/Fork.git", sshEndpoint!!.fetchUrl)
+        assertTrue(sshEndpoint.classification is GitRemoteClassification.NonGitHub)
+
+        // 2. Mixed multi-pushurl: GitLab failed with auth, GitHub HTTPS rejected non-fast-forward -> picks GitHub HTTPS only.
+        val mixedOut = """
+            fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled
+            To https://github.com/EnJirad/Fork.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'https://github.com/EnJirad/Fork.git'
+        """.trimIndent()
+        val mixedEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(
+            rawEffectivePushUrls = "https://gitlab.com/team/mirror.git\nhttps://github.com/EnJirad/Fork.git\n",
+            rawOutput = mixedOut,
+        )
+        assertTrue(mixedEndpoint != null)
+        assertEquals("https://github.com/EnJirad/Fork.git", mixedEndpoint!!.fetchUrl)
+        assertTrue(mixedEndpoint.classification is GitRemoteClassification.SupportedGitHubHttps)
+
+        // 3. Multi-pushurl where BOTH targets rejected with non-fast-forward -> ambiguous (null).
+        val bothRejectedOut = """
+            To /tmp/mirror1.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to '/tmp/mirror1.git'
+            To /tmp/mirror2.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to '/tmp/mirror2.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(
+                rawEffectivePushUrls = "/tmp/mirror1.git\n/tmp/mirror2.git\n",
+                rawOutput = bothRejectedOut,
+            ),
+        )
+
+        // 4. Multi-pushurl where mirror1 ALREADY updated a ref and mirror2 rejected non-fast-forward -> null.
+        val oneUpdatedOut = """
+            To /tmp/mirror1.git
+               1111111..2222222  main -> main
+            To /tmp/mirror2.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to '/tmp/mirror2.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(
+                rawEffectivePushUrls = "/tmp/mirror1.git\n/tmp/mirror2.git\n",
+                rawOutput = oneUpdatedOut,
+            ),
+        )
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_fetchesRejectingPushUrlInsteadOfFetchUrl() = runBlocking {
+        val root = Files.createTempDirectory("orqen-nff-pushurl-engine").toFile()
+        try {
+            val fetchBare = createBareRepo(File(root, "fetch-upstream.git"))
+            val pushBare = createBareRepo(File(root, "push-fork.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            // Seed both remotes with the shared base commit.
+            runRealGit(workspace, "remote", "add", "origin", fetchBare.absolutePath)
+            runRealGit(workspace, "push", "-u", "origin", "main")
+            runRealGit(workspace, "push", pushBare.absolutePath, "main:refs/heads/main")
+            // Point pushurl at pushBare while keeping fetch URL at fetchBare.
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", pushBare.absolutePath)
+
+            // Diverge BOTH repositories with distinct commits.
+            commitAndPushFromClone(root, fetchBare, "fetch-clone", "fetch_only.txt", "from-fetch\n", "fetch-repo: unrelated upstream commit")
+            commitAndPushFromClone(root, pushBare, "push-clone", "push_only.txt", "from-push\n", "push-repo: fork remote commit")
+
+            // Local workspace creates a new commit and pushes via LocalFirstGitEngine.
+            File(workspace, "ours.txt").writeText("ours\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "ours: local change")
+
+            val engine = LocalFirstGitEngine(workspace)
+            val result = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertTrue("Expected non-fast-forward recovery against pushurl to succeed: ${result.message} / ${result.errorDetails}", result.success)
+
+            val workspaceLog = runRealGit(workspace, "log", "--format=%s")
+            val pushBareLog = runRealGit(pushBare, "log", "--format=%s", "refs/heads/main")
+            assertTrue("Workspace must integrate push-repo commit:\n$workspaceLog", workspaceLog.contains("push-repo: fork remote commit"))
+            assertTrue("Workspace must keep local commit:\n$workspaceLog", workspaceLog.contains("ours: local change"))
+            assertFalse("Workspace MUST NOT integrate commit from fetch-only repository:\n$workspaceLog", workspaceLog.contains("fetch-repo: unrelated upstream commit"))
+            assertTrue("Push repo must contain both its commit and ours:\n$pushBareLog", pushBareLog.contains("push-repo: fork remote commit") && pushBareLog.contains("ours: local change"))
+            assertFalse("Push repo MUST NOT receive fetch-repo's unrelated commit:\n$pushBareLog", pushBareLog.contains("fetch-repo: unrelated upstream commit"))
+            assertFalse("Fetch-only file must not exist in workspace", File(workspace, "fetch_only.txt").exists())
+            assertTrue("Push-repo file must exist in workspace", File(workspace, "push_only.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_usesRejectingPushEndpointAuthPolicy() = runBlocking {
+        // Case A: SSH fetch URL + GitHub HTTPS pushurl -> recovery fetch MUST target the GitHub HTTPS pushurl WITH gh credential helper.
+        val repoA = createTempRepoWithCommit("git@github.com:EnJirad/Upstream.git")
+        try {
+            runRealGit(repoA, "remote", "set-url", "--push", "origin", "https://github.com/EnJirad/Fork.git")
+            val capturedFetchArgs = mutableListOf<List<String>>()
+            val engineA = LocalFirstGitEngine(
+                workspaceDir = repoA,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier { GitHubCliAuthVerification.Authenticated("EnJirad") },
+                gitCommandRunner = hybridGitRunner(repoA) { args, _ ->
+                    when {
+                        "push" in args -> Result.failure(
+                            IllegalStateException(
+                                "To https://github.com/EnJirad/Fork.git\n" +
+                                    " ! [rejected]        main -> main (fetch first)\n" +
+                                    "error: failed to push some refs to 'https://github.com/EnJirad/Fork.git'",
+                            ),
+                        )
+                        "fetch" in args -> {
+                            capturedFetchArgs += args
+                            Result.failure(IllegalStateException("stop-after-capturing-fetch"))
+                        }
+                        else -> null
+                    }
+                },
+            )
+
+            engineA.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertEquals("Expected recovery fetch to be attempted once", 1, capturedFetchArgs.size)
+            val fetchArgs = capturedFetchArgs.single()
+            assertTrue("Recovery fetch must target rejecting GitHub HTTPS pushurl: $fetchArgs", fetchArgs.contains("https://github.com/EnJirad/Fork.git"))
+            assertTrue("Recovery fetch must target refs/heads/main: $fetchArgs", fetchArgs.contains("refs/heads/main"))
+            assertFalse("Recovery fetch must NOT pass remote name 'origin': $fetchArgs", fetchArgs.contains("origin"))
+            assertTrue(
+                "Recovery fetch for GitHub HTTPS pushurl must attach GitHub CLI credential helper: $fetchArgs",
+                fetchArgs.contains("credential.https://github.com.helper=!/root/.local/bin/gh auth git-credential"),
+            )
+        } finally {
+            repoA.deleteRecursively()
+        }
+
+        // Case B: GitHub HTTPS fetch URL + GitLab HTTPS pushurl -> recovery fetch MUST target GitLab pushurl WITHOUT gh credential helper.
+        val repoB = createTempRepoWithCommit("https://github.com/EnJirad/Upstream.git")
+        try {
+            runRealGit(repoB, "remote", "set-url", "--push", "origin", "https://gitlab.com/team/fork.git")
+            var verifierCalled = false
+            val capturedFetchArgs = mutableListOf<List<String>>()
+            val engineB = LocalFirstGitEngine(
+                workspaceDir = repoB,
+                githubAuthProfile = GitHubCliAuthProfile.forGuestProot(expectedLogin = "EnJirad"),
+                authVerifier = GitHubCliAuthVerifier {
+                    verifierCalled = true
+                    GitHubCliAuthVerification.Authenticated("EnJirad")
+                },
+                gitCommandRunner = hybridGitRunner(repoB) { args, _ ->
+                    when {
+                        "push" in args -> Result.failure(
+                            IllegalStateException(
+                                "To https://gitlab.com/team/fork.git\n" +
+                                    " ! [rejected]        main -> main (fetch first)\n" +
+                                    "error: failed to push some refs to 'https://gitlab.com/team/fork.git'",
+                            ),
+                        )
+                        "fetch" in args -> {
+                            capturedFetchArgs += args
+                            Result.failure(IllegalStateException("stop-after-capturing-fetch"))
+                        }
+                        else -> null
+                    }
+                },
+            )
+
+            engineB.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse("GitHub CLI verifier must not be called for non-GitHub pushurl", verifierCalled)
+            assertEquals(1, capturedFetchArgs.size)
+            val fetchArgs = capturedFetchArgs.single()
+            assertTrue("Recovery fetch must target rejecting GitLab pushurl: $fetchArgs", fetchArgs.contains("https://gitlab.com/team/fork.git"))
+            assertFalse("Recovery fetch must NOT pass remote name 'origin': $fetchArgs", fetchArgs.contains("origin"))
+            assertTrue(
+                "Recovery fetch for non-GitHub pushurl must NEVER attach GitHub CLI credentials: $fetchArgs",
+                fetchArgs.none { it.contains("gh auth git-credential") },
+            )
+        } finally {
+            repoB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_refusesAmbiguousMultiPushUrlRejection() = runBlocking {
+        val root = Files.createTempDirectory("orqen-nff-multi-ambiguous").toFile()
+        try {
+            val fetchBare = createBareRepo(File(root, "fetch.git"))
+            val pushBare1 = createBareRepo(File(root, "push1.git"))
+            val pushBare2 = createBareRepo(File(root, "push2.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "remote", "add", "origin", fetchBare.absolutePath)
+            runRealGit(workspace, "push", "-u", "origin", "main")
+            runRealGit(workspace, "push", pushBare1.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", pushBare2.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", pushBare1.absolutePath)
+            runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", pushBare2.absolutePath)
+
+            commitAndPushFromClone(root, fetchBare, "fetch-clone", "fetch.txt", "f\n", "fetch-only")
+            commitAndPushFromClone(root, pushBare1, "push1-clone", "p1.txt", "1\n", "push1-only")
+            commitAndPushFromClone(root, pushBare2, "push2-clone", "p2.txt", "2\n", "push2-only")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "ours: local")
+            val headBefore = runRealGit(workspace, "rev-parse", "HEAD").trim()
+
+            val engine = LocalFirstGitEngine(workspace)
+            val result = engine.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse("Ambiguous multi-pushurl non-fast-forward must not silently integrate one repo", result.success)
+            assertEquals(GitPushFailureKind.NON_FAST_FORWARD, result.failureKind)
+            assertEquals("HEAD must remain untouched when multi-pushurl rejection is ambiguous", headBefore, runRealGit(workspace, "rev-parse", "HEAD").trim())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_nonFastForwardRecovery_fetchesRejectingPushUrlInsteadOfFetchUrl() {
+        val root = Files.createTempDirectory("orqen-guest-nff-pushurl").toFile()
+        try {
+            val fetchBare = createBareRepo(File(root, "fetch-upstream.git"))
+            val pushBare = createBareRepo(File(root, "push-fork.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "remote", "add", "origin", fetchBare.absolutePath)
+            runRealGit(workspace, "push", "-u", "origin", "main")
+            runRealGit(workspace, "push", pushBare.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", pushBare.absolutePath)
+
+            commitAndPushFromClone(root, fetchBare, "fetch-clone", "fetch_only.txt", "from-fetch\n", "fetch-repo: unrelated upstream commit")
+            commitAndPushFromClone(root, pushBare, "push-clone", "push_only.txt", "from-push\n", "push-repo: fork remote commit")
+
+            File(workspace, "ours.txt").writeText("ours via guest script\n")
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(
+                profile = profile,
+                commitMessage = "ours: guest commit",
+            )
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Guest push script should recover against rejecting pushurl:\n$output", 0, exitCode)
+            assertFalse("gh must NEVER be invoked for non-GitHub pushurl", markerFile.exists())
+            assertTrue("Expected recovery marker in output:\n$output", output.contains("ORQEN_PUSH_RECOVERED=1"))
+
+            val workspaceLog = runRealGit(workspace, "log", "--format=%s")
+            val pushBareLog = runRealGit(pushBare, "log", "--format=%s", "refs/heads/main")
+            assertTrue("Workspace must integrate push-repo commit:\n$workspaceLog", workspaceLog.contains("push-repo: fork remote commit"))
+            assertTrue("Workspace must keep guest commit:\n$workspaceLog", workspaceLog.contains("ours: guest commit"))
+            assertFalse("Workspace MUST NOT integrate fetch-repo commit:\n$workspaceLog", workspaceLog.contains("fetch-repo: unrelated upstream commit"))
+            assertFalse("Push repo MUST NOT receive fetch-repo commit:\n$pushBareLog", pushBareLog.contains("fetch-repo: unrelated upstream commit"))
+            assertFalse(File(workspace, "fetch_only.txt").exists())
+            assertTrue(File(workspace, "push_only.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_nonFastForwardRecovery_pushInsteadOfLocalBare_recoversWithoutInvokingGh() {
+        val root = Files.createTempDirectory("orqen-guest-nff-insteadof").toFile()
+        try {
+            val bare = createBareRepo(File(root, "EnJirad/Demo.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val markerFile = File(root, "gh-was-called")
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    touch '${markerFile.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            // Fetch URL is GitHub HTTPS, pushInsteadOf redirects pushes to local bare repo.
+            runRealGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/Demo.git")
+            runRealGit(workspace, "config", "url.${root.absolutePath}/.pushInsteadOf", "https://github.com/")
+            runRealGit(workspace, "push", "-u", "origin", "main")
+
+            // Another clone pushes a new commit to the local bare push target.
+            commitAndPushFromClone(root, bare, "other-clone", "mirror.txt", "mirror\n", "mirror: remote commit")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(
+                profile = profile,
+                commitMessage = "ours: insteadof commit",
+            )
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Recovery against pushInsteadOf bare target should succeed without gh:\n$output", 0, exitCode)
+            assertFalse("gh must NEVER be called even during non-fast-forward recovery", markerFile.exists())
+            assertTrue(output.contains("ORQEN_PUSH_RECOVERED=1"))
+            val bareLog = runRealGit(bare, "log", "--format=%s", "refs/heads/main")
+            assertTrue(bareLog.contains("mirror: remote commit"))
+            assertTrue(bareLog.contains("ours: insteadof commit"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_nonFastForwardRecovery_refusesAmbiguousMultiPushUrlRejection() {
+        val root = Files.createTempDirectory("orqen-guest-nff-multi-ambiguous").toFile()
+        try {
+            val fetchBare = createBareRepo(File(root, "fetch.git"))
+            val pushBare1 = createBareRepo(File(root, "push1.git"))
+            val pushBare2 = createBareRepo(File(root, "push2.git"))
+            val workspace = File(root, "workspace").apply { mkdirs() }
+            val fakeHome = File(root, "home").apply { mkdirs() }
+            val fakeGh = File(root, "fake-gh").apply {
+                writeText("#!/bin/sh\nexit 1\n")
+                setExecutable(true)
+            }
+
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "remote", "add", "origin", fetchBare.absolutePath)
+            runRealGit(workspace, "push", "-u", "origin", "main")
+            runRealGit(workspace, "push", pushBare1.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", pushBare2.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", pushBare1.absolutePath)
+            runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", pushBare2.absolutePath)
+
+            commitAndPushFromClone(root, fetchBare, "fetch-clone", "fetch.txt", "f\n", "fetch-only")
+            commitAndPushFromClone(root, pushBare1, "push1-clone", "p1.txt", "1\n", "push1-only")
+            commitAndPushFromClone(root, pushBare2, "push2-clone", "p2.txt", "2\n", "push2-only")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            val profile = GitHubCliAuthProfile(
+                ghExecutablePath = fakeGh.absolutePath,
+                homeDir = fakeHome.absolutePath,
+                expectedLogin = "EnJirad",
+            )
+            val script = GitHubCliGitAuth.buildGuestPushScript(
+                profile = profile,
+                commitMessage = "ours: preserved local commit",
+            )
+            val (exitCode, output) = runShellScript(workspace, script)
+
+            assertEquals("Ambiguous multi-pushurl rejection must exit non-zero:\n$output", 1, exitCode)
+            assertFalse("Must NOT report recovery when multiple push URLs rejected:\n$output", output.contains("ORQEN_PUSH_RECOVERED=1"))
+            val workspaceLog = runRealGit(workspace, "log", "--format=%s")
+            assertTrue("Local commit must be preserved:\n$workspaceLog", workspaceLog.contains("ours: preserved local commit"))
+            assertFalse("Must not integrate fetch-only:\n$workspaceLog", workspaceLog.contains("fetch-only"))
+            assertFalse("Must not arbitrarily integrate push1-only:\n$workspaceLog", workspaceLog.contains("push1-only"))
+            assertFalse("Must not arbitrarily integrate push2-only:\n$workspaceLog", workspaceLog.contains("push2-only"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     // --- Helpers ------------------------------------------------------------
+
+    private fun createBareRepo(dir: File): File {
+        dir.mkdirs()
+        runRealGit(dir, "init", "--bare")
+        runRealGit(dir, "symbolic-ref", "HEAD", "refs/heads/main")
+        return dir
+    }
+
+    private fun commitAndPushFromClone(
+        root: File,
+        bareRemote: File,
+        cloneName: String,
+        fileName: String,
+        content: String,
+        message: String,
+    ) {
+        val cloneDir = File(root, cloneName)
+        runRealGit(root, "clone", bareRemote.absolutePath, cloneDir.absolutePath)
+        runRealGit(cloneDir, "config", "user.name", "Other Dev")
+        runRealGit(cloneDir, "config", "user.email", "other@orqen.local")
+        runRealGit(cloneDir, "config", "commit.gpgsign", "false")
+        File(cloneDir, fileName).writeText(content)
+        runRealGit(cloneDir, "add", "-A")
+        runRealGit(cloneDir, "commit", "-m", message)
+        runRealGit(cloneDir, "push", "origin", "main")
+    }
 
     private fun initEmptyRepo(dir: File) {
         runRealGit(dir, "init")

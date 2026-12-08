@@ -293,8 +293,6 @@ class LocalFirstGitEngine(
         stripLegacyGitHubCredentials(remoteName)
         val rawEffectivePushUrls = resolveEffectivePushUrls(remoteName)
         val pushTarget = GitHubCliGitAuth.classifyEffectivePushUrls(rawEffectivePushUrls)
-        val rawFetchUrl = runGit("remote", "get-url", remoteName).getOrDefault("").trim()
-        val fetchClassification = GitHubCliGitAuth.classifyRemote(rawFetchUrl)
 
         if (pushTarget.hasSupportedGitHubHttps) {
             val primaryGitHubTarget = pushTarget.supportedGitHubHttpsTargets.first()
@@ -365,8 +363,9 @@ class LocalFirstGitEngine(
             val recovered = recoverFromNonFastForward(
                 remoteName = remoteName,
                 branchName = targetBranch,
+                rawEffectivePushUrls = rawEffectivePushUrls,
                 pushTarget = pushTarget,
-                fetchClassification = fetchClassification,
+                pushOutput = pushOutput,
                 isAutoPush = isAutoPush,
                 headSha = headSha,
             )
@@ -394,19 +393,36 @@ class LocalFirstGitEngine(
     }
 
     /**
-     * Integrates the remote branch before retrying a non-fast-forward push.
+     * Integrates the branch from the actual rejecting push endpoint before retrying a
+     * non-fast-forward push (never fetching from the named remote's fetch URL).
      * Returns null when recovery was not possible so the caller reports the original failure.
      */
     private fun recoverFromNonFastForward(
         remoteName: String,
         branchName: String,
+        rawEffectivePushUrls: String,
         pushTarget: GitEffectivePushTarget,
-        fetchClassification: GitRemoteClassification,
+        pushOutput: String,
         isAutoPush: Boolean,
         headSha: String,
     ): GitOperationResult? {
-        if (runRemoteGit(fetchClassification, "fetch", remoteName, branchName).isFailure) return null
-        val remoteRef = "$remoteName/$branchName"
+        val rejectingEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(
+            rawEffectivePushUrls = rawEffectivePushUrls,
+            rawOutput = pushOutput,
+        ) ?: return null
+        val branchRef = "refs/heads/$branchName"
+        if (runRemoteGit(
+                rejectingEndpoint.classification,
+                "fetch",
+                "--no-tags",
+                "--",
+                rejectingEndpoint.fetchUrl,
+                branchRef,
+            ).isFailure
+        ) {
+            return null
+        }
+        val remoteRef = "FETCH_HEAD"
         val counts = runGit("rev-list", "--left-right", "--count", "$remoteRef...HEAD").getOrNull() ?: return null
         val parts = counts.trim().split(Regex("\\s+"))
         if (parts.size != 2) return null
@@ -461,8 +477,8 @@ class LocalFirstGitEngine(
             return GitOperationResult(
                 success = false,
                 commitSha = headSha,
-                message = "Git push blocked: could not fast-forward onto $remoteRef.",
-                errorDetails = integrate.exceptionOrNull()?.message.orEmpty(),
+                message = "Git push blocked: could not fast-forward onto ${rejectingEndpoint.sanitizedUrl} ($branchName).",
+                errorDetails = GitHubCliGitAuth.sanitizeSecrets(integrate.exceptionOrNull()?.message.orEmpty()),
                 recoverable = true,
                 localCommitPreserved = headSha.isNotBlank(),
             )

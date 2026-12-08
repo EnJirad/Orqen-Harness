@@ -66,6 +66,35 @@ data class GitEffectivePushTarget(
 }
 
 /**
+ * The concrete push endpoint that rejected a `git push` with a non-fast-forward error, paired with
+ * its classification so recovery `git fetch` targets the exact rejecting repository with that
+ * endpoint's own credential policy (never the named remote's fetch URL).
+ */
+class GitRejectingPushEndpoint(
+    val fetchUrl: String,
+    val sanitizedUrl: String,
+    val classification: GitRemoteClassification,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is GitRejectingPushEndpoint) return false
+        return fetchUrl == other.fetchUrl &&
+            sanitizedUrl == other.sanitizedUrl &&
+            classification == other.classification
+    }
+
+    override fun hashCode(): Int {
+        var result = fetchUrl.hashCode()
+        result = 31 * result + sanitizedUrl.hashCode()
+        result = 31 * result + classification.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "GitRejectingPushEndpoint(sanitizedUrl=$sanitizedUrl, classification=$classification)"
+}
+
+/**
  * Execution profile tying Git and GitHub CLI (`gh`) to the exact same environment and account
  * that the app logged into.
  */
@@ -244,6 +273,20 @@ object GitHubCliGitAuth {
         """(?:https?://[^\s'"]+|ssh://[^\s'"]+|git@[A-Za-z0-9._-]+:[^\s'"]+)""",
         RegexOption.IGNORE_CASE,
     )
+    private val NON_FAST_FORWARD_LINE_REGEX = Regex(
+        """fetch first|non-fast-forward|remote contains work|tip of your current branch is behind""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PUSH_REF_UPDATED_LINE_REGEX = Regex(
+        """^\s*(?:[0-9a-f]{4,}\.\.[0-9a-f]{4,}|\+\s+[0-9a-f]{4,}\.\.\.[0-9a-f]{4,}|\*\s+\[new (?:branch|tag|reference)\]|\-\s+\[deleted\])\s+""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val FAILED_TO_PUSH_URL_REGEX = Regex(
+        """error:\s*failed to push some refs to\s+['"]([^'"]+)['"]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SCHEME_USERINFO_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@""")
+    private val SCP_USERINFO_REGEX = Regex("""^[^/:@]+@([^/:]+:)""")
 
     /**
      * Classifies [remoteUrl] strictly. Only HTTPS remotes targeting a supported GitHub host
@@ -422,6 +465,127 @@ object GitHubCliGitAuth {
         val primary = pushTarget.primaryClassification
         val url = pushTarget.primarySanitizedUrl.takeIf { it.isNotBlank() }
         return primary to url
+    }
+
+    /**
+     * Resolves the concrete push endpoint that rejected a `git push` with a non-fast-forward error
+     * so recovery `git fetch` targets the actual rejecting push URL instead of the remote's fetch
+     * endpoint.
+     *
+     * Returns `null` when recovery cannot unambiguously target a single push endpoint (e.g. no
+     * effective push URLs, multiple distinct push URLs rejected with non-fast-forward, or another
+     * push URL in a multi-pushurl remote already accepted a ref update during the same push).
+     */
+    fun resolveRejectingPushEndpoint(
+        rawEffectivePushUrls: String?,
+        rawOutput: String,
+    ): GitRejectingPushEndpoint? {
+        val configuredEndpoints = rawEffectivePushUrls.orEmpty()
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .mapNotNull { rawUrl ->
+                val classification = classifyRemote(rawUrl)
+                when (classification) {
+                    is GitRemoteClassification.SupportedGitHubHttps -> GitRejectingPushEndpoint(
+                        fetchUrl = classification.sanitizedUrl,
+                        sanitizedUrl = classification.sanitizedUrl,
+                        classification = classification,
+                    )
+                    is GitRemoteClassification.NonGitHub -> GitRejectingPushEndpoint(
+                        fetchUrl = rawUrl,
+                        sanitizedUrl = classification.sanitizedUrl,
+                        classification = classification,
+                    )
+                    GitRemoteClassification.InvalidOrEmpty -> null
+                }
+            }
+            .toList()
+        if (configuredEndpoints.isEmpty()) return null
+
+        val rejectingNormalizedUrls = mutableListOf<String>()
+        var otherTargetUpdatedRef = false
+
+        var currentTo: String? = null
+        var currentHasNff = false
+        var currentUpdatedRef = false
+
+        fun flushSection() {
+            val target = currentTo?.takeIf { it.isNotBlank() } ?: return
+            if (currentHasNff) {
+                val norm = normalizeUrlForMatching(target)
+                if (norm.isNotBlank() && norm !in rejectingNormalizedUrls) {
+                    rejectingNormalizedUrls += norm
+                }
+            } else if (currentUpdatedRef) {
+                otherTargetUpdatedRef = true
+            }
+        }
+
+        for (rawLine in rawOutput.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith("To ")) {
+                flushSection()
+                currentTo = line.removePrefix("To ").trim()
+                currentHasNff = false
+                currentUpdatedRef = false
+            } else {
+                if (NON_FAST_FORWARD_LINE_REGEX.containsMatchIn(line)) {
+                    currentHasNff = true
+                } else if (PUSH_REF_UPDATED_LINE_REGEX.containsMatchIn(line)) {
+                    currentUpdatedRef = true
+                }
+            }
+        }
+        flushSection()
+
+        if (rejectingNormalizedUrls.isEmpty() && NON_FAST_FORWARD_LINE_REGEX.containsMatchIn(rawOutput)) {
+            for (match in FAILED_TO_PUSH_URL_REGEX.findAll(rawOutput)) {
+                val url = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                val norm = normalizeUrlForMatching(url)
+                if (norm.isNotBlank() && norm !in rejectingNormalizedUrls) {
+                    rejectingNormalizedUrls += norm
+                }
+            }
+        }
+
+        if (otherTargetUpdatedRef || rejectingNormalizedUrls.size > 1) {
+            return null
+        }
+
+        val rejectingNorm = rejectingNormalizedUrls.singleOrNull()
+        if (rejectingNorm != null) {
+            val matched = configuredEndpoints.firstOrNull {
+                normalizeUrlForMatching(it.sanitizedUrl) == rejectingNorm ||
+                    normalizeUrlForMatching(it.fetchUrl) == rejectingNorm
+            }
+            if (matched != null) return matched
+            if (configuredEndpoints.size == 1) return configuredEndpoints.single()
+            return null
+        }
+
+        return if (configuredEndpoints.size == 1) configuredEndpoints.single() else null
+    }
+
+    internal fun normalizeUrlForMatching(url: String): String {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isBlank()) return ""
+        val withoutSchemeUser = SCHEME_USERINFO_REGEX.replace(trimmed, "$1")
+        val withoutScpUser = SCP_USERINFO_REGEX.replace(withoutSchemeUser, "$1")
+        val schemeIdx = withoutScpUser.indexOf("://")
+        if (schemeIdx > 0) {
+            val scheme = withoutScpUser.substring(0, schemeIdx).lowercase()
+            val rest = withoutScpUser.substring(schemeIdx + 3)
+            val slashIdx = rest.indexOf('/')
+            return if (slashIdx >= 0) {
+                val hostPort = rest.substring(0, slashIdx).lowercase()
+                val path = rest.substring(slashIdx)
+                "$scheme://$hostPort$path"
+            } else {
+                "$scheme://${rest.lowercase()}"
+            }
+        }
+        return withoutScpUser
     }
 
     /**
@@ -744,20 +908,24 @@ object GitHubCliGitAuth {
             appendLine("  fi")
             appendLine("fi")
             // Resolve the EFFECTIVE push URLs (honoring remote.<name>.pushurl, url.<base>.pushInsteadOf,
-            // and url.<base>.insteadOf) separately from the fetch URL.
+            // and url.<base>.insteadOf). Never use the named remote's fetch URL for push auth or recovery.
             appendLine("RAW_PUSH_URLS=\$(git remote get-url --push --all \"\$REMOTE_NAME\" 2>/dev/null || git remote get-url --push \"\$REMOTE_NAME\" 2>/dev/null || git remote get-url \"\$REMOTE_NAME\" 2>/dev/null || true)")
-            appendLine("CLEAN_PUSH_URLS=\$(printf '%s\\n' \"\$RAW_PUSH_URLS\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
-            appendLine("RAW_FETCH_URL=\$(git remote get-url \"\$REMOTE_NAME\" 2>/dev/null || true)")
-            appendLine("CLEAN_FETCH_URL=\$(printf '%s' \"\$RAW_FETCH_URL\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
             appendLine("IS_GITHUB_HTTPS=0")
             appendLine("HAS_NON_GITHUB_PUSH=0")
             appendLine("PRIMARY_GITHUB_PUSH_URL=\"\"")
             appendLine("FIRST_PUSH_URL=\"\"")
+            appendLine("FIRST_RAW_PUSH_URL=\"\"")
+            appendLine("PUSH_URL_COUNT=0")
             appendLine("PUSHURL_SCAN_TMP=\"\$GIT_DIR_PATH/orqen-effective-pushurls.tmp\"")
-            appendLine("printf '%s\\n' \"\$CLEAN_PUSH_URLS\" > \"\$PUSHURL_SCAN_TMP\"")
-            appendLine("while IFS= read -r _pu; do")
-            appendLine("  [ -z \"\$_pu\" ] && continue")
-            appendLine("  if [ -z \"\$FIRST_PUSH_URL\" ]; then FIRST_PUSH_URL=\"\$_pu\"; fi")
+            appendLine("printf '%s\\n' \"\$RAW_PUSH_URLS\" > \"\$PUSHURL_SCAN_TMP\"")
+            appendLine("while IFS= read -r _rpu || [ -n \"\$_rpu\" ]; do")
+            appendLine("  [ -z \"\$_rpu\" ] && continue")
+            appendLine("  PUSH_URL_COUNT=\$((PUSH_URL_COUNT + 1))")
+            appendLine("  _pu=\$(printf '%s' \"\$_rpu\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("  if [ -z \"\$FIRST_PUSH_URL\" ]; then")
+            appendLine("    FIRST_PUSH_URL=\"\$_pu\"")
+            appendLine("    FIRST_RAW_PUSH_URL=\"\$_rpu\"")
+            appendLine("  fi")
             appendLine("  echo \"ORQEN_PUSH_URL=\$_pu\"")
             appendLine("  if printf '%s' \"\$_pu\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
             appendLine("    IS_GITHUB_HTTPS=1")
@@ -829,49 +997,153 @@ object GitHubCliGitAuth {
             appendLine("    git \"\$@\"")
             appendLine("  }")
             appendLine("fi")
-            appendLine("IS_FETCH_GITHUB_HTTPS=0")
-            appendLine("if printf '%s' \"\$CLEAN_FETCH_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
-            appendLine("  IS_FETCH_GITHUB_HTTPS=1")
-            appendLine("fi")
-            appendLine("if [ \"\$IS_FETCH_GITHUB_HTTPS\" = \"1\" ] && { [ -x \"\$GH_BIN\" ] || command -v \"\$GH_BIN\" >/dev/null 2>&1; }; then")
-            appendLine("  run_fetch_git() {")
-            appendLine("    git -c credential.helper= -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=$quotedHelperCmd' \"\$@\"")
-            appendLine("  }")
-            appendLine("else")
-            appendLine("  run_fetch_git() {")
-            appendLine("    git \"\$@\"")
-            appendLine("  }")
-            appendLine("fi")
+            appendLine("normalize_push_url() {")
+            appendLine("  _nu=\$(printf '%s' \"\$1\" | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+\$//' -e 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@#\\1#' -e 's#^[^/:@]+@([^/:]+:)#\\1#' -e 's#/+\$##')")
+            appendLine("  case \"\$_nu\" in")
+            appendLine("    *://*)")
+            appendLine("      _scheme=\$(printf '%s' \"\${_nu%%://*}\" | tr 'A-Z' 'a-z')")
+            appendLine("      _rest=\${_nu#*://}")
+            appendLine("      _host=\${_rest%%/*}")
+            appendLine("      _host_lc=\$(printf '%s' \"\$_host\" | tr 'A-Z' 'a-z')")
+            appendLine("      case \"\$_rest\" in")
+            appendLine("        */*) _path=\"/\${_rest#*/}\" ;;")
+            appendLine("        *) _path=\"\" ;;")
+            appendLine("      esac")
+            appendLine("      printf '%s://%s%s' \"\$_scheme\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("      ;;")
+            appendLine("    *)")
+            appendLine("      printf '%s' \"\$_nu\"")
+            appendLine("      ;;")
+            appendLine("  esac")
+            appendLine("}")
             appendLine("PUSHED=0")
             appendLine("if run_push_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
             appendLine("  PUSHED=1")
-            appendLine("elif grep -qiE 'fetch first|non-fast-forward|remote contains work' \"\$PUSH_LOG\" 2>/dev/null; then")
-            appendLine("  echo 'ORQEN_PUSH_RECOVERY=non-fast-forward' >>\"\$PUSH_LOG\"")
-            appendLine("  if run_fetch_git fetch \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-            appendLine("    if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
-            appendLine("      echo '${GitPushDiagnostics.MARKER_DIRTY_WORKTREE}' >>\"\$PUSH_LOG\"")
-            appendLine("    else")
-            appendLine("      AHEAD=\$(git rev-list --count \"\$REMOTE_NAME/\$BRANCH..HEAD\" 2>/dev/null || echo 0)")
-            appendLine("      BEHIND=\$(git rev-list --count \"HEAD..\$REMOTE_NAME/\$BRANCH\" 2>/dev/null || echo 0)")
-            appendLine("      if [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt $maxAutoIntegrateCommits ]; then")
-            appendLine("        echo '${GitPushDiagnostics.MARKER_DIVERGED_TOO_FAR}' >>\"\$PUSH_LOG\"")
-            appendLine("      elif [ \"\$AHEAD\" = \"0\" ]; then")
-            appendLine("        git merge --ff-only \"\$REMOTE_NAME/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1 || echo 'ORQEN_PUSH_FAILED=ff-merge' >>\"\$PUSH_LOG\"")
-            appendLine("      elif ! git rebase \"\$REMOTE_NAME/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-            appendLine("        git rebase --abort >/dev/null 2>&1 || true")
-            appendLine("        echo '${GitPushDiagnostics.MARKER_REBASE_CONFLICT}' >>\"\$PUSH_LOG\"")
+            appendLine("elif grep -qiE 'fetch first|non-fast-forward|remote contains work|tip of your current branch is behind' \"\$PUSH_LOG\" 2>/dev/null; then")
+            appendLine("  REJECT_PUSH_URL=\"\"")
+            appendLine("  REJECT_AMBIGUOUS=0")
+            appendLine("  OTHER_PUSH_UPDATED=0")
+            appendLine("  REJECT_URLS_TMP=\"\$GIT_DIR_PATH/orqen-reject-urls.tmp\"")
+            appendLine("  : > \"\$REJECT_URLS_TMP\"")
+            appendLine("  CUR_TO=\"\"")
+            appendLine("  CUR_NFF=0")
+            appendLine("  CUR_UPDATED=0")
+            appendLine("  while IFS= read -r _line || [ -n \"\$_line\" ]; do")
+            appendLine("    _line_clean=\$(printf '%s' \"\$_line\" | tr -d '\\r')")
+            appendLine("    case \"\$_line_clean\" in")
+            appendLine("      \"To \"*)")
+            appendLine("        if [ -n \"\$CUR_TO\" ]; then")
+            appendLine("          if [ \"\$CUR_NFF\" = \"1\" ]; then")
+            appendLine("            printf '%s\\n' \"\$CUR_TO\" >> \"\$REJECT_URLS_TMP\"")
+            appendLine("          elif [ \"\$CUR_UPDATED\" = \"1\" ]; then")
+            appendLine("            OTHER_PUSH_UPDATED=1")
+            appendLine("          fi")
+            appendLine("        fi")
+            appendLine("        CUR_TO=\${_line_clean#To }")
+            appendLine("        CUR_NFF=0")
+            appendLine("        CUR_UPDATED=0")
+            appendLine("        ;;")
+            appendLine("      *)")
+            appendLine("        if printf '%s' \"\$_line_clean\" | grep -qiE 'fetch first|non-fast-forward|remote contains work|tip of your current branch is behind'; then")
+            appendLine("          CUR_NFF=1")
+            appendLine("        elif printf '%s' \"\$_line_clean\" | grep -qE '^[[:space:]]*([0-9a-fA-F]{4,}\\.\\.[0-9a-fA-F]{4,}|\\+[[:space:]]+[0-9a-fA-F]{4,}\\.\\.\\.[0-9a-fA-F]{4,}|\\*[[:space:]]+\\[new (branch|tag|reference)\\]|-[[:space:]]+\\[deleted\\])[[:space:]]+'; then")
+            appendLine("          CUR_UPDATED=1")
+            appendLine("        fi")
+            appendLine("        ;;")
+            appendLine("    esac")
+            appendLine("  done < \"\$PUSH_LOG\"")
+            appendLine("  if [ -n \"\$CUR_TO\" ]; then")
+            appendLine("    if [ \"\$CUR_NFF\" = \"1\" ]; then")
+            appendLine("      printf '%s\\n' \"\$CUR_TO\" >> \"\$REJECT_URLS_TMP\"")
+            appendLine("    elif [ \"\$CUR_UPDATED\" = \"1\" ]; then")
+            appendLine("      OTHER_PUSH_UPDATED=1")
+            appendLine("    fi")
+            appendLine("  fi")
+            appendLine("  if [ ! -s \"\$REJECT_URLS_TMP\" ]; then")
+            appendLine("    sed -nE \"s/.*[Ee]rror:[[:space:]]*failed to push some refs to ['\\\"]([^'\\\"]+)['\\\"].*/\\1/p\" \"\$PUSH_LOG\" >> \"\$REJECT_URLS_TMP\" 2>/dev/null || true")
+            appendLine("  fi")
+            appendLine("  REJECT_MATCH_COUNT=0")
+            appendLine("  LAST_NORM_REJECT=\"\"")
+            appendLine("  RAW_PUSHURL_MATCH_TMP=\"\$GIT_DIR_PATH/orqen-match-pushurls.tmp\"")
+            appendLine("  printf '%s\\n' \"\$RAW_PUSH_URLS\" > \"\$RAW_PUSHURL_MATCH_TMP\"")
+            appendLine("  while IFS= read -r _rej || [ -n \"\$_rej\" ]; do")
+            appendLine("    [ -z \"\$_rej\" ] && continue")
+            appendLine("    _norm_rej=\$(normalize_push_url \"\$_rej\")")
+            appendLine("    [ -z \"\$_norm_rej\" ] && continue")
+            appendLine("    if [ \"\$_norm_rej\" = \"\$LAST_NORM_REJECT\" ]; then")
+            appendLine("      continue")
+            appendLine("    fi")
+            appendLine("    LAST_NORM_REJECT=\"\$_norm_rej\"")
+            appendLine("    REJECT_MATCH_COUNT=\$((REJECT_MATCH_COUNT + 1))")
+            appendLine("    if [ \"\$REJECT_MATCH_COUNT\" -gt 1 ]; then")
+            appendLine("      REJECT_AMBIGUOUS=1")
+            appendLine("      break")
+            appendLine("    fi")
+            appendLine("    _matched=\"\"")
+            appendLine("    while IFS= read -r _cfg || [ -n \"\$_cfg\" ]; do")
+            appendLine("      [ -z \"\$_cfg\" ] && continue")
+            appendLine("      _norm_cfg=\$(normalize_push_url \"\$_cfg\")")
+            appendLine("      if [ \"\$_norm_cfg\" = \"\$_norm_rej\" ]; then")
+            appendLine("        _matched=\"\$_cfg\"")
+            appendLine("        break")
             appendLine("      fi")
-            appendLine("      if ! grep -q 'ORQEN_PUSH_FAILED=' \"\$PUSH_LOG\" 2>/dev/null; then")
-            appendLine("        if run_push_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-            appendLine("          PUSHED=1")
-            appendLine("          echo 'ORQEN_PUSH_RECOVERED=1' >>\"\$PUSH_LOG\"")
-            appendLine("        else")
-            appendLine("          echo 'ORQEN_PUSH_FAILED=retry-rejected' >>\"\$PUSH_LOG\"")
+            appendLine("    done < \"\$RAW_PUSHURL_MATCH_TMP\"")
+            appendLine("    if [ -n \"\$_matched\" ]; then")
+            appendLine("      REJECT_PUSH_URL=\"\$_matched\"")
+            appendLine("    elif [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
+            appendLine("      REJECT_PUSH_URL=\"\$FIRST_RAW_PUSH_URL\"")
+            appendLine("    fi")
+            appendLine("  done < \"\$REJECT_URLS_TMP\"")
+            appendLine("  rm -f \"\$REJECT_URLS_TMP\" \"\$RAW_PUSHURL_MATCH_TMP\"")
+            appendLine("  if [ \"\$REJECT_AMBIGUOUS\" = \"1\" ] || [ \"\$OTHER_PUSH_UPDATED\" = \"1\" ]; then")
+            appendLine("    REJECT_PUSH_URL=\"\"")
+            appendLine("  elif [ -z \"\$REJECT_PUSH_URL\" ] && [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
+            appendLine("    REJECT_PUSH_URL=\"\$FIRST_RAW_PUSH_URL\"")
+            appendLine("  fi")
+            appendLine("  if [ -n \"\$REJECT_PUSH_URL\" ]; then")
+            appendLine("    echo 'ORQEN_PUSH_RECOVERY=non-fast-forward' >>\"\$PUSH_LOG\"")
+            appendLine("    REJECT_CLEAN_URL=\$(printf '%s' \"\$REJECT_PUSH_URL\" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]+@#\\1#')")
+            appendLine("    if printf '%s' \"\$REJECT_CLEAN_URL\" | grep -qiE '^https://github\\.com(:443)?/[^/]+/[^/]+'; then")
+            appendLine("      REJECT_FETCH_URL=\"\$REJECT_CLEAN_URL\"")
+            appendLine("      run_recovery_fetch_git() {")
+            appendLine("        git -c credential.helper= -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=$quotedHelperCmd' \"\$@\"")
+            appendLine("      }")
+            appendLine("    else")
+            appendLine("      REJECT_FETCH_URL=\"\$REJECT_PUSH_URL\"")
+            appendLine("      run_recovery_fetch_git() {")
+            appendLine("        git \"\$@\"")
+            appendLine("      }")
+            appendLine("    fi")
+            appendLine("    if run_recovery_fetch_git fetch --no-tags -- \"\$REJECT_FETCH_URL\" \"refs/heads/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("      if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
+            appendLine("        echo '${GitPushDiagnostics.MARKER_DIRTY_WORKTREE}' >>\"\$PUSH_LOG\"")
+            appendLine("      else")
+            appendLine("        AHEAD=\$(git rev-list --count \"FETCH_HEAD..HEAD\" 2>/dev/null || echo 0)")
+            appendLine("        BEHIND=\$(git rev-list --count \"HEAD..FETCH_HEAD\" 2>/dev/null || echo 0)")
+            appendLine("        AHEAD=\"\${AHEAD:-0}\"")
+            appendLine("        BEHIND=\"\${BEHIND:-0}\"")
+            appendLine("        if [ \"\$BEHIND\" -eq 0 ]; then")
+            appendLine("          echo 'ORQEN_PUSH_FAILED=no-remote-commits' >>\"\$PUSH_LOG\"")
+            appendLine("        elif [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt $maxAutoIntegrateCommits ]; then")
+            appendLine("          echo '${GitPushDiagnostics.MARKER_DIVERGED_TOO_FAR}' >>\"\$PUSH_LOG\"")
+            appendLine("        elif [ \"\$AHEAD\" = \"0\" ]; then")
+            appendLine("          git merge --ff-only FETCH_HEAD >>\"\$PUSH_LOG\" 2>&1 || echo 'ORQEN_PUSH_FAILED=ff-merge' >>\"\$PUSH_LOG\"")
+            appendLine("        elif ! git rebase FETCH_HEAD >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("          git rebase --abort >/dev/null 2>&1 || true")
+            appendLine("          echo '${GitPushDiagnostics.MARKER_REBASE_CONFLICT}' >>\"\$PUSH_LOG\"")
+            appendLine("        fi")
+            appendLine("        if ! grep -q 'ORQEN_PUSH_FAILED=' \"\$PUSH_LOG\" 2>/dev/null; then")
+            appendLine("          if run_push_git push -u \"\$REMOTE_NAME\" \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+            appendLine("            PUSHED=1")
+            appendLine("            echo 'ORQEN_PUSH_RECOVERED=1' >>\"\$PUSH_LOG\"")
+            appendLine("          else")
+            appendLine("            echo 'ORQEN_PUSH_FAILED=retry-rejected' >>\"\$PUSH_LOG\"")
+            appendLine("          fi")
             appendLine("        fi")
             appendLine("      fi")
+            appendLine("    else")
+            appendLine("      echo 'ORQEN_PUSH_FAILED=fetch' >>\"\$PUSH_LOG\"")
             appendLine("    fi")
-            appendLine("  else")
-            appendLine("    echo 'ORQEN_PUSH_FAILED=fetch' >>\"\$PUSH_LOG\"")
             appendLine("  fi")
             appendLine("fi")
             appendLine("cat \"\$PUSH_LOG\"")
