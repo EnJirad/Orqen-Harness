@@ -269,12 +269,43 @@ class GitHubApkBuildService(
             append("  git -c user.name=orqen -c user.email=orqen@users.noreply.github.com ")
             append("commit -m 'ci: sync project and build/test with GitHub Actions'\n")
             append("fi\n")
-            append("git push -u origin HEAD:'$branch'\n")
+            // Push, and on a non-fast-forward rejection integrate the remote ref once before
+            // giving up. Never force push: the remote history must stay intact. Each refusal
+            // records a marker so the caller can report the real blocker instead of git's trailer.
+            append("git push -u origin HEAD:'$branch' || {\n")
+            append("  git fetch origin '$branch' || { echo 'ORQEN_PUSH_FAILED=fetch'; exit 1; }\n")
+            append("  if [ -n \"\$(git status --porcelain)\" ]; then echo 'ORQEN_PUSH_FAILED=dirty-worktree'; exit 1; fi\n")
+            append("  AHEAD=\$(git rev-list --count 'origin/$branch..HEAD' 2>/dev/null || echo 0)\n")
+            append("  BEHIND=\$(git rev-list --count 'HEAD..origin/$branch' 2>/dev/null || echo 0)\n")
+            append("  if [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt 25 ]; then\n")
+            append("    echo 'ORQEN_PUSH_FAILED=diverged-too-far'; exit 1\n")
+            append("  fi\n")
+            append("  git rebase 'origin/$branch' || {\n")
+            append("    git rebase --abort >/dev/null 2>&1\n")
+            append("    echo 'ORQEN_PUSH_FAILED=rebase-conflict'; exit 1\n")
+            append("  }\n")
+            append("  git push -u origin HEAD:'$branch'\n")
+            append("}\n")
         }
         onProgress("Pushing project & workflow to $repo@$branch")
         val push = shell.run(workspace, GUEST_WORKSPACE, pushScript)
         if (push.first != 0) {
-            onProgress("Push status: ${push.second.takeLast(200).ifBlank { "already up to date" }}")
+            // Dropping this failure used to let the run continue and report a build for a commit
+            // that never reached the remote, so the delivered APK could be stale.
+            val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
+                .diagnoseWithScriptMarkers(push.second)
+            val detail = com.jarves.mh.multiagent.git.GitPushDiagnostics
+                .highlights(push.second, limit = 1)
+                .firstOrNull()
+            return GitHubApkBuildResult(
+                error = buildString {
+                    append("Push to $repo@$branch failed: ")
+                    append(diagnosis.summary)
+                    if (!detail.isNullOrBlank()) append(" [$detail]")
+                    append(" -- ")
+                    append(diagnosis.remedy)
+                },
+            )
         }
 
         onProgress("Starting GitHub Actions run")

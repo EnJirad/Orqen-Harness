@@ -9759,8 +9759,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("git add -A")
                     appendLine("git diff --cached --quiet || git commit -m 'chore: sync from ORQEN AI Team'")
                     appendLine("BRANCH=\$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)")
-                    appendLine("git push -u origin \"\$BRANCH\"")
-                    appendLine("echo \"ORQEN_PUSHED_SHA=\$(git rev-parse HEAD 2>/dev/null || true)\"")
+                    appendLine("PUSH_LOG=\"\$(git rev-parse --git-dir 2>/dev/null || echo .git)/orqen-push.log\"")
+                    appendLine(": > \"\$PUSH_LOG\"")
+                    appendLine("PUSHED=0")
+                    appendLine("if git push -u origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+                    appendLine("  PUSHED=1")
+                    appendLine("elif grep -qiE 'fetch first|non-fast-forward|remote contains work' \"\$PUSH_LOG\" 2>/dev/null; then")
+                    appendLine("  echo 'ORQEN_PUSH_RECOVERY=non-fast-forward' >>\"\$PUSH_LOG\"")
+                    appendLine("  if git fetch origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+                    appendLine("    if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
+                    appendLine("      echo 'ORQEN_PUSH_FAILED=dirty-worktree' >>\"\$PUSH_LOG\"")
+                    appendLine("    else")
+                    appendLine("      AHEAD=\$(git rev-list --count \"origin/\$BRANCH..HEAD\" 2>/dev/null || echo 0)")
+                    appendLine("      BEHIND=\$(git rev-list --count \"HEAD..origin/\$BRANCH\" 2>/dev/null || echo 0)")
+                    // Same bound as LocalFirstGitEngine: a fast-forward is always safe, but rewriting a
+                    // long local history onto a remote lineage is a decision for the user, not a repair.
+                    appendLine("      if [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt 25 ]; then")
+                    appendLine("        echo 'ORQEN_PUSH_FAILED=diverged-too-far' >>\"\$PUSH_LOG\"")
+                    appendLine("      elif [ \"\$AHEAD\" = \"0\" ]; then")
+                    appendLine("        git merge --ff-only \"origin/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1 || echo 'ORQEN_PUSH_FAILED=ff-merge' >>\"\$PUSH_LOG\"")
+                    appendLine("      elif ! git rebase \"origin/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+                    appendLine("        git rebase --abort >/dev/null 2>&1 || true")
+                    appendLine("        echo 'ORQEN_PUSH_FAILED=rebase-conflict' >>\"\$PUSH_LOG\"")
+                    appendLine("      fi")
+                    appendLine("      if ! grep -q 'ORQEN_PUSH_FAILED=' \"\$PUSH_LOG\" 2>/dev/null; then")
+                    appendLine("        if git push -u origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
+                    appendLine("          PUSHED=1")
+                    appendLine("          echo 'ORQEN_PUSH_RECOVERED=1' >>\"\$PUSH_LOG\"")
+                    appendLine("        else")
+                    appendLine("          echo 'ORQEN_PUSH_FAILED=retry-rejected' >>\"\$PUSH_LOG\"")
+                    appendLine("        fi")
+                    appendLine("      fi")
+                    appendLine("    fi")
+                    appendLine("  else")
+                    appendLine("    echo 'ORQEN_PUSH_FAILED=fetch' >>\"\$PUSH_LOG\"")
+                    appendLine("  fi")
+                    appendLine("fi")
+                    appendLine("cat \"\$PUSH_LOG\"")
+                    appendLine("if [ \"\$PUSHED\" = \"1\" ]; then")
+                    appendLine("  echo \"ORQEN_PUSHED_SHA=\$(git rev-parse HEAD 2>/dev/null || true)\"")
+                    appendLine("else")
+                    appendLine("  exit 1")
+                    appendLine("fi")
                 }
                 val outFile = File(getApplication<Application>().cacheDir, "team-git-push-${System.nanoTime()}.log")
                 val proc = installer.process(
@@ -9786,11 +9826,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 withContext(Dispatchers.Main) {
                     if (exit == 0) {
+                        val recovered = sanitizedLog.contains("ORQEN_PUSH_RECOVERED=1")
+                        val recoveredSuffix = if (recovered) {
+                            " (ระบบ fetch และ rebase commit จาก remote ให้ก่อน push แล้ว)"
+                        } else {
+                            ""
+                        }
                         _state.update {
                             it.copy(
                                 teamGitPushRunning = false,
                                 teamActiveProjectHasGitRemote = true,
-                                toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว — กำลังรอบิ้ว APK บน GitHub Actions…",
+                                toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว$recoveredSuffix — กำลังรอบิ้ว APK บน GitHub Actions…",
                             )
                         }
                         appendProjectTeamMessage(
@@ -9802,21 +9848,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         startPostPushApkDelivery(project = project, commitSha = pushedSha)
                     } else {
-                        val errSnippet = sanitizedLog.lines().lastOrNull { it.isNotBlank() }?.take(140) ?: "exit code $exit"
+                        // The last log line is git's generic trailer ("error: failed to push some refs
+                        // to '<url>'"), which hides the actual cause printed above it. Diagnose the
+                        // whole log instead and tell the user what to do about it.
+                        // The script performs the recovery itself, so when it refuses to continue it
+                        // knows more than git's output does; that reason wins when present.
+                        val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
+                            .diagnoseWithScriptMarkers(sanitizedLog)
+                        val detail = com.jarves.mh.multiagent.git.GitPushDiagnostics
+                            .highlights(sanitizedLog, limit = 1)
+                            .firstOrNull()
+                        val failureToast = buildString {
+                            append("Push ขึ้น Git ไม่สำเร็จ: ")
+                            append(diagnosis.summary)
+                            if (!detail.isNullOrBlank()) {
+                                append(" [")
+                                append(detail.take(90))
+                                append(']')
+                            }
+                        }
                         _state.update {
                             it.copy(
                                 teamGitPushRunning = false,
-                                toastMessage = "Push ขึ้น Git ไม่สำเร็จ: $errSnippet",
+                                toastMessage = failureToast,
                             )
                         }
+                        appendProjectTeamMessage(
+                            projectId = project.id,
+                            senderSlot = AgentSlot.AGENT_1,
+                            senderName = agentNameFor(AgentSlot.AGENT_1),
+                            text = buildString {
+                                append("Push โปรเจกต์ '${project.name}' ขึ้น Git ไม่สำเร็จครับ\n")
+                                append("สาเหตุ: ")
+                                append(diagnosis.summary)
+                                append("\nวิธีแก้: ")
+                                append(diagnosis.remedy)
+                                if (!detail.isNullOrBlank()) {
+                                    append("\nรายละเอียดจาก git: ")
+                                    append(detail)
+                                }
+                            },
+                            messageType = GroupMessageType.SYSTEM,
+                        )
                     }
                 }
             } catch (err: Throwable) {
+                val raw = err.message.orEmpty()
+                val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics.diagnose(raw)
+                val message = if (raw.isNotBlank() && diagnosis.kind != com.jarves.mh.multiagent.git.GitPushFailureKind.UNKNOWN) {
+                    diagnosis.summary
+                } else {
+                    raw.take(120).ifBlank { err.javaClass.simpleName }
+                }
                 withContext(Dispatchers.Main) {
                     _state.update {
                         it.copy(
                             teamGitPushRunning = false,
-                            toastMessage = "Push ขึ้น Git ไม่สำเร็จ: ${err.message?.take(120) ?: err.javaClass.simpleName}",
+                            toastMessage = "Push ขึ้น Git ไม่สำเร็จ: $message",
                         )
                     }
                 }

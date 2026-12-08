@@ -237,11 +237,16 @@ class LocalFirstGitEngine(
     /**
      * Pushes already-committed local commits to the configured remote ONLY if [policy] authorizes it.
      * Never silently ignores push failures.
+     *
+     * When the remote moved ahead (non-fast-forward), the branch is first integrated with the
+     * remote ref through a fast-forward merge or a rebase, then the push is retried once. Force
+     * pushing is never used, so no remote history can be discarded.
      */
     suspend fun pushLocalCommits(
         policy: GitPushAuthorizationPolicy,
         remoteName: String = "origin",
         branchName: String? = null,
+        autoRecoverNonFastForward: Boolean = true,
     ): GitOperationResult = withContext(Dispatchers.IO) {
         if (!isGitRepository()) {
             return@withContext GitOperationResult(
@@ -270,20 +275,106 @@ class LocalFirstGitEngine(
         }
         val targetBranch = branchName?.takeIf { it.isNotBlank() } ?: state.activeBranch
         val pushRes = runGit("push", "-u", remoteName, targetBranch)
-        if (pushRes.isFailure) {
+        if (pushRes.isSuccess) {
+            val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
             return@withContext GitOperationResult(
+                success = true,
+                commitSha = sha,
+                message = "Pushed $targetBranch ($sha) to $remoteName.",
+            )
+        }
+        val pushOutput = pushRes.exceptionOrNull()?.message.orEmpty()
+        val diagnosis = GitPushDiagnostics.diagnose(pushOutput)
+        if (autoRecoverNonFastForward && diagnosis.autoRecoverable) {
+            val recovered = recoverFromNonFastForward(remoteName, targetBranch)
+            if (recovered != null) return@withContext recovered
+        }
+        GitOperationResult(
+            success = false,
+            message = "Git push failed: ${diagnosis.summary}",
+            errorDetails = GitPushDiagnostics.describeFailure(pushOutput),
+            recoverable = diagnosis.autoRecoverable,
+        )
+    }
+
+    /**
+     * Integrates the remote branch before retrying a non-fast-forward push.
+     * Returns null when recovery was not possible so the caller reports the original failure.
+     */
+    private fun recoverFromNonFastForward(remoteName: String, branchName: String): GitOperationResult? {
+        if (runGit("fetch", remoteName, branchName).isFailure) return null
+        val remoteRef = "$remoteName/$branchName"
+        val counts = runGit("rev-list", "--left-right", "--count", "$remoteRef...HEAD").getOrNull() ?: return null
+        val parts = counts.trim().split(Regex("\\s+"))
+        if (parts.size != 2) return null
+        val behind = parts[0].toIntOrNull() ?: return null
+        val ahead = parts[1].toIntOrNull() ?: return null
+        if (behind == 0) return null
+        if (!GitPushDiagnostics.isAutoIntegratable(ahead, behind)) {
+            // Rewriting a long local history onto a remote lineage is a decision, not a repair.
+            return GitOperationResult(
                 success = false,
-                message = "Git push failed.",
-                errorDetails = pushRes.exceptionOrNull()?.message.orEmpty(),
+                message = "Git push blocked: histories diverged too far to integrate automatically " +
+                    "(ahead $ahead, behind $behind).",
+                errorDetails = "Local and remote have $ahead and $behind unique commits. Confirm the remote " +
+                    "URL points at the intended repository, then reconcile manually (git pull --rebase) " +
+                    "before pushing again.",
                 recoverable = true,
             )
         }
+
+        val dirty = runGit("status", "--porcelain=v1", "-uall").getOrDefault("").isNotBlank()
+        if (dirty) {
+            return GitOperationResult(
+                success = false,
+                message = "Git push blocked: remote is ahead ($behind commit(s)) and local changes are uncommitted.",
+                errorDetails = "Commit or stash local changes first, then push again.",
+                recoverable = true,
+            )
+        }
+
+        val integrate = if (ahead == 0) {
+            runGit("merge", "--ff-only", remoteRef)
+        } else {
+            val rebase = runGit("rebase", remoteRef)
+            if (rebase.isFailure) {
+                runGit("rebase", "--abort")
+                return GitOperationResult(
+                    success = false,
+                    message = "Git push blocked: local commits conflict with the remote (ahead $ahead, behind $behind).",
+                    errorDetails = "Resolve the conflicts manually (git pull --rebase) and push again.",
+                    recoverable = true,
+                )
+            }
+            Result.success("")
+        }
+        if (integrate.isFailure) {
+            return GitOperationResult(
+                success = false,
+                message = "Git push blocked: could not fast-forward onto $remoteRef.",
+                errorDetails = integrate.exceptionOrNull()?.message.orEmpty(),
+                recoverable = true,
+            )
+        }
+
+        val retry = runGit("push", "-u", remoteName, branchName)
         val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
-        GitOperationResult(
-            success = true,
-            commitSha = sha,
-            message = "Pushed $targetBranch ($sha) to $remoteName.",
-        )
+        return if (retry.isSuccess) {
+            GitOperationResult(
+                success = true,
+                commitSha = sha,
+                message = "Integrated $behind remote commit(s) into $branchName and pushed ($sha).",
+            )
+        } else {
+            val retryOutput = retry.exceptionOrNull()?.message.orEmpty()
+            GitOperationResult(
+                success = false,
+                message = "Git push failed after integrating remote commits: " +
+                    GitPushDiagnostics.diagnose(retryOutput).summary,
+                errorDetails = GitPushDiagnostics.describeFailure(retryOutput),
+                recoverable = true,
+            )
+        }
     }
 
     /**
