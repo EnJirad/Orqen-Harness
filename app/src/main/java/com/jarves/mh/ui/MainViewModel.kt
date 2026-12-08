@@ -8471,7 +8471,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     android.util.Log.w("OrqenMainViewModel", "Failed to schedule TaskRecoveryJobService", err)
                 }
                 val reconciled = withContext(Dispatchers.IO) {
-                    autonomousSupervisorEngine.reconcileActiveTasksOnce(team)
+                    val resumedIds = autonomousSupervisorEngine.reconcileActiveTasksOnce(team)
+                    resumedIds.forEach { tid ->
+                        val reconciledTask = orqenTaskStore.getTask(tid)
+                        if (reconciledTask?.projectId == activeProj.id && projectTeamChatRouter.getTaskOwnerChatId(tid) == null) {
+                            projectTeamChatRouter.bindTaskChat(activeProj.id, tid, targetChatId)
+                        }
+                    }
+                    resumedIds
                 }
                 if (reconciled.isEmpty()) {
                     val result = withContext(Dispatchers.IO) {
@@ -11396,6 +11403,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return keywords.any { lower.contains(it) }
     }
 
+    private fun canChatPerformLiveRoleHandover(
+        projectId: String,
+        chatId: String,
+        state: AppUiState = _state.value,
+    ): Boolean = projectTeamChatRouter.canApplyLiveRoleHandover(
+        projectId = projectId,
+        chatId = chatId,
+        teamIsRunning = state.teamIsRunning,
+        runningProjectId = state.runningTeamProjectId,
+        externalActiveJob = teamCycleJob,
+    )
+
+    private fun canChatMutateProjectTask(
+        projectId: String,
+        chatId: String,
+        taskId: String,
+        linkedConversationIds: Collection<String> = emptyList(),
+        state: AppUiState = _state.value,
+    ): Boolean = projectTeamChatRouter.canChatMutateTask(
+        projectId = projectId,
+        chatId = chatId,
+        taskId = taskId,
+        teamIsRunning = state.teamIsRunning,
+        runningProjectId = state.runningTeamProjectId,
+        externalActiveJob = teamCycleJob,
+        linkedConversationIds = linkedConversationIds,
+    )
+
+    private fun findResumableTaskIdForProjectChat(projectId: String, chatId: String): String? {
+        val resumableStatuses = setOf(
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+        )
+        fun isEligible(t: com.jarves.mh.multiagent.persistence.TaskEntity): Boolean {
+            if (t.projectId != projectId || t.ownerStopRequested || t.status !in resumableStatuses) return false
+            if (t.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED &&
+                autonomousSupervisorEngine.isHardOwnerBlock(t)
+            ) {
+                return false
+            }
+            val linkedConversationIds = runCatching {
+                orqenTaskStore.listConversationsForTask(t.taskId).map { it.conversationId }
+            }.getOrDefault(emptyList())
+            return canChatMutateProjectTask(
+                projectId = projectId,
+                chatId = chatId,
+                taskId = t.taskId,
+                linkedConversationIds = linkedConversationIds,
+            )
+        }
+        val preferred = activeSupervisedTaskId?.let { orqenTaskStore.getTask(it) }?.takeIf(::isEligible)
+        return (preferred ?: orqenTaskStore.listTasksForProject(projectId).firstOrNull(::isEligible))?.taskId
+    }
+
+    private fun postLiveRoleHandoverOwnershipBlockedMessage(
+        projectId: String,
+        chatId: String,
+        takeover: AgentState,
+        relieved: AgentState,
+    ) {
+        val ownerName = effectiveOwnerName()
+        val activeOwner = projectTeamChatRouter.activeExecutionOwner()
+        val text = if (activeOwner != null && activeOwner.projectId != projectId) {
+            if (isThaiUiLanguage()) {
+                "ขออภัยครับ $ownerName ตอนนี้ทีม AI กำลังรันงานของโปรเจกต์อื่นอยู่ จึงไม่สามารถสลับหน้าที่จาก ${relieved.config.name} เป็น ${takeover.config.name} ได้ในขณะนี้ครับ"
+            } else {
+                "Sorry $ownerName, the AI Team is currently running a task in another project, so I cannot hand over ${relieved.config.name} to ${takeover.config.name} right now."
+            }
+        } else {
+            if (isThaiUiLanguage()) {
+                "ขออภัยครับ $ownerName งานของทีม AI ที่กำลังดำเนินการอยู่ถูกสร้างจากอีกแชทหนึ่ง จึงไม่สามารถสลับหน้าที่ระหว่าง ${relieved.config.name} และ ${takeover.config.name} จากแชทนี้ได้ครับ กรุณาสลับไปสั่งในแชทต้นทางของงานนั้น หรือรอให้งานจบก่อนนะครับ"
+            } else {
+                "Sorry $ownerName, the active AI Team run belongs to another chat, so I cannot hand over ${relieved.config.name} to ${takeover.config.name} from this chat. Please switch to the originating chat or wait until the run finishes."
+            }
+        }
+        appendProjectTeamMessage(
+            projectId = projectId,
+            chatId = chatId,
+            senderSlot = AgentSlot.AGENT_1,
+            senderName = agentNameFor(AgentSlot.AGENT_1),
+            text = text,
+            messageType = GroupMessageType.NORMAL,
+        )
+    }
+
+    private data class LiveRoleHandoverIoResult(
+        val blockedByOwnership: Boolean,
+        val reassignedSteps: Int = 0,
+        val resumableTaskId: String? = null,
+        val hasAnyActiveTask: Boolean = false,
+    )
+
     private fun tryHandleLiveRoleHandover(
         projectId: String,
         chatId: String,
@@ -11412,15 +11515,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ownerName = effectiveOwnerName()
         val takeover = handover.takeoverAgent
         val relieved = handover.relievedAgent
+        // Check execution ownership BEFORE launching IO or calling applyLiveRoleHandover so a chat
+        // that does not own the active AI Team run can never mutate another chat's running steps.
+        if (!canChatPerformLiveRoleHandover(projectId, chatId)) {
+            postLiveRoleHandoverOwnershipBlockedMessage(projectId, chatId, takeover, relieved)
+            return true
+        }
         viewModelScope.launch {
-            val reassignedSteps = withContext(Dispatchers.IO) {
-                com.jarves.mh.multiagent.collab.TeamGroupChatRouter.applyLiveRoleHandover(
+            val ioResult = withContext(Dispatchers.IO) {
+                if (!canChatPerformLiveRoleHandover(projectId, chatId)) {
+                    return@withContext LiveRoleHandoverIoResult(blockedByOwnership = true)
+                }
+                val activeStatuses = setOf(
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PLANNING,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+                    com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+                )
+                val taskOwnershipFilter: (com.jarves.mh.multiagent.persistence.TaskEntity) -> Boolean = { task ->
+                    val linkedConversationIds = runCatching {
+                        orqenTaskStore.listConversationsForTask(task.taskId).map { it.conversationId }
+                    }.getOrDefault(emptyList())
+                    canChatMutateProjectTask(
+                        projectId = projectId,
+                        chatId = chatId,
+                        taskId = task.taskId,
+                        linkedConversationIds = linkedConversationIds,
+                    )
+                }
+                val activeTasks = orqenTaskStore.listTasksForProject(projectId)
+                    .filter { !it.ownerStopRequested && it.status in activeStatuses }
+                if (activeTasks.isNotEmpty() && activeTasks.none(taskOwnershipFilter)) {
+                    return@withContext LiveRoleHandoverIoResult(
+                        blockedByOwnership = true,
+                        hasAnyActiveTask = true,
+                    )
+                }
+                val reassignedSteps = com.jarves.mh.multiagent.collab.TeamGroupChatRouter.applyLiveRoleHandover(
                     store = orqenTaskStore,
                     projectId = projectId,
                     takeoverAgentId = takeover.config.slot.id,
                     relievedAgentId = relieved.config.slot.id,
+                    taskFilter = taskOwnershipFilter,
+                )
+                if (!canChatPerformLiveRoleHandover(projectId, chatId)) {
+                    return@withContext LiveRoleHandoverIoResult(
+                        blockedByOwnership = true,
+                        reassignedSteps = reassignedSteps,
+                        hasAnyActiveTask = activeTasks.isNotEmpty(),
+                    )
+                }
+                val resumable = findResumableTaskIdForProjectChat(projectId, chatId)
+                LiveRoleHandoverIoResult(
+                    blockedByOwnership = false,
+                    reassignedSteps = reassignedSteps,
+                    resumableTaskId = resumable,
+                    hasAnyActiveTask = resumable != null || activeTasks.isNotEmpty(),
                 )
             }
+            if (ioResult.blockedByOwnership || !canChatPerformLiveRoleHandover(projectId, chatId)) {
+                postLiveRoleHandoverOwnershipBlockedMessage(projectId, chatId, takeover, relieved)
+                return@launch
+            }
+            val reassignedSteps = ioResult.reassignedSteps
             // Free the relieved agent to chat with the Owner while the takeover agent steps in
             val runningIdNow = _state.value.runningTeamProjectId
             if (runningIdNow == null || runningIdNow == projectId) {
@@ -11476,29 +11636,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (isTeamExecutionBusy(_state.value)) {
                 return@launch
             }
-            val (resumableTaskId, hasAnyActiveTask) = withContext(Dispatchers.IO) {
-                val resumable = findResumableTaskIdForProject(projectId)
-                val anyActive = resumable != null || orqenTaskStore.listTasksForProject(projectId).any { t ->
-                    !t.ownerStopRequested &&
-                        t.status in setOf(
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PLANNING,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
-                            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
-                        )
-                }
-                resumable to anyActive
-            }
-            if (isTeamExecutionBusy(_state.value)) {
-                return@launch
-            }
-            if (resumableTaskId != null) {
+            if (ioResult.resumableTaskId != null) {
                 tryAutoResumeTeamWork(
                     expectedProjectId = projectId,
-                    taskId = resumableTaskId,
+                    taskId = ioResult.resumableTaskId,
                     originChatId = null,
                     fallbackChatId = chatId,
                     requireDashboard = false,
@@ -11506,7 +11647,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     allowWhenPaused = true,
                     cancelPendingAutoResume = true,
                 )
-            } else if (!hasAnyActiveTask && userMessage.length > 10) {
+            } else if (!ioResult.hasAnyActiveTask && userMessage.length > 10) {
                 // No active task yet — dispatch the takeover agent's task non-preemptively
                 submitAutonomousTeamObjective(
                     objective = "[Handover to ${takeover.config.name} (${takeover.config.slot.id})] $userMessage",

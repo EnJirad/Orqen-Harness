@@ -162,6 +162,10 @@ object TeamGroupChatRouter {
     /**
      * Reassigns active/pending steps in [store] for [projectId] from [relievedAgentId] to [takeoverAgentId],
      * preserving all COMPLETED steps so the takeover agent continues right where the relieved agent left off.
+     *
+     * Only tasks accepted by [taskFilter] are mutated, and [taskFilter] is re-evaluated before each
+     * task/step mutation inside a store transaction so a live role handover requested from another chat
+     * can never mutate steps or emit events on an execution/task owned by a different chat.
      */
     fun applyLiveRoleHandover(
         store: com.jarves.mh.multiagent.persistence.OrqenTaskStore,
@@ -169,6 +173,7 @@ object TeamGroupChatRouter {
         takeoverAgentId: String,
         relievedAgentId: String,
         nowMs: Long = System.currentTimeMillis(),
+        taskFilter: (com.jarves.mh.multiagent.persistence.TaskEntity) -> Boolean = { true },
     ): Int {
         val activeStatuses = setOf(
             com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
@@ -187,39 +192,45 @@ object TeamGroupChatRouter {
             com.jarves.mh.multiagent.persistence.StepStatus.FAILED,
             com.jarves.mh.multiagent.persistence.StepStatus.BLOCKED,
         )
-        var reassigned = 0
-        val tasks = store.listTasksForProject(projectId).filter { it.status in activeStatuses }
-        for (task in tasks) {
-            val steps = store.listStepsForTask(task.taskId)
-            for (step in steps) {
-                if (step.assignedAgentId == relievedAgentId && step.status in nonTerminalStepStatuses) {
-                    val nextStatus = if (step.status == com.jarves.mh.multiagent.persistence.StepStatus.RUNNING) {
-                        com.jarves.mh.multiagent.persistence.StepStatus.READY
-                    } else {
-                        step.status
+        return store.runInTransaction {
+            var reassigned = 0
+            val tasks = store.listTasksForProject(projectId).filter { it.status in activeStatuses }
+            for (task in tasks) {
+                if (!taskFilter(task)) continue
+                var taskReassigned = 0
+                val steps = store.listStepsForTask(task.taskId)
+                for (step in steps) {
+                    if (!taskFilter(task)) break
+                    if (step.assignedAgentId == relievedAgentId && step.status in nonTerminalStepStatuses) {
+                        val nextStatus = if (step.status == com.jarves.mh.multiagent.persistence.StepStatus.RUNNING) {
+                            com.jarves.mh.multiagent.persistence.StepStatus.READY
+                        } else {
+                            step.status
+                        }
+                        store.upsertStep(
+                            step.copy(
+                                assignedAgentId = takeoverAgentId,
+                                status = nextStatus,
+                            ),
+                        )
+                        taskReassigned++
+                        reassigned++
                     }
-                    store.upsertStep(
-                        step.copy(
-                            assignedAgentId = takeoverAgentId,
-                            status = nextStatus,
+                }
+                if (taskReassigned > 0) {
+                    store.insertTaskEvent(
+                        com.jarves.mh.multiagent.persistence.TaskEventEntity(
+                            eventId = "evt-handover-${java.util.UUID.randomUUID().toString().take(8)}",
+                            taskId = task.taskId,
+                            eventType = "LIVE_ROLE_HANDOVER",
+                            eventPayload = "Handover: $relievedAgentId -> $takeoverAgentId ($taskReassigned steps reassigned)",
+                            timestamp = nowMs,
                         ),
                     )
-                    reassigned++
                 }
             }
-            if (reassigned > 0) {
-                store.insertTaskEvent(
-                    com.jarves.mh.multiagent.persistence.TaskEventEntity(
-                        eventId = "evt-handover-${java.util.UUID.randomUUID().toString().take(8)}",
-                        taskId = task.taskId,
-                        eventType = "LIVE_ROLE_HANDOVER",
-                        eventPayload = "Handover: $relievedAgentId -> $takeoverAgentId ($reassigned steps reassigned)",
-                        timestamp = nowMs,
-                    ),
-                )
-            }
+            reassigned
         }
-        return reassigned
     }
 
     fun selectResponder(

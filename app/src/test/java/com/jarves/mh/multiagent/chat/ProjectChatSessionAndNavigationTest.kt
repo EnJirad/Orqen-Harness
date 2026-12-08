@@ -3,11 +3,18 @@ package com.jarves.mh.multiagent.chat
 import com.jarves.mh.data.ChatDraftStore
 import com.jarves.mh.data.DraftChatMode
 import com.jarves.mh.multiagent.collab.SpvModePolicy
+import com.jarves.mh.multiagent.collab.TeamGroupChatRouter
 import com.jarves.mh.multiagent.model.AgentConfig
 import com.jarves.mh.multiagent.model.AgentRole
 import com.jarves.mh.multiagent.model.AgentRoleType
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
+import com.jarves.mh.multiagent.persistence.InMemoryOrqenTaskStore
+import com.jarves.mh.multiagent.persistence.PersistentTaskStatus
+import com.jarves.mh.multiagent.persistence.ProjectEntity
+import com.jarves.mh.multiagent.persistence.StepStatus
+import com.jarves.mh.multiagent.persistence.TaskEntity
+import com.jarves.mh.multiagent.persistence.TaskStepEntity
 import com.jarves.mh.multiagent.ui.TeamWorkspaceTab
 import com.jarves.mh.multiagent.ui.WorkspaceNavState
 import com.jarves.mh.multiagent.ui.WorkspaceNavigationBackStack
@@ -2159,6 +2166,26 @@ class ProjectChatSessionAndNavigationTest {
             "tryHandleLiveRoleHandover must scope fresh handover submission by expectedProjectId = projectId",
             handoverBody.contains("expectedProjectId = projectId"),
         )
+        val preCheckIdx = handoverBody.indexOf("if (!canChatPerformLiveRoleHandover(projectId, chatId))")
+        val launchIdx = handoverBody.indexOf("viewModelScope.launch {")
+        val ioCheckIdx = handoverBody.indexOf("if (!canChatPerformLiveRoleHandover(projectId, chatId))", startIndex = launchIdx)
+        val applyHandoverIdx = handoverBody.indexOf("applyLiveRoleHandover(")
+        assertTrue(
+            "tryHandleLiveRoleHandover must check execution ownership synchronously BEFORE launching IO and BEFORE calling applyLiveRoleHandover",
+            preCheckIdx in 1 until launchIdx && ioCheckIdx in (launchIdx + 1) until applyHandoverIdx,
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must pass taskFilter to applyLiveRoleHandover so another chat's task cannot be mutated",
+            handoverBody.contains("taskFilter = taskOwnershipFilter"),
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must scope resumable task lookup by chat ownership",
+            handoverBody.contains("findResumableTaskIdForProjectChat(projectId, chatId)"),
+        )
+        assertFalse(
+            "tryHandleLiveRoleHandover must NOT use unscoped findResumableTaskIdForProject(projectId)",
+            handoverBody.contains("findResumableTaskIdForProject(projectId)"),
+        )
 
         // 2. submitAutonomousTeamObjective must claim exclusively via projectTeamChatRouter.tryLaunchTeamExecution,
         // NEVER cancel an active teamCycleJob, and NEVER overwrite projectTaskChatIds before claiming.
@@ -2196,5 +2223,233 @@ class ProjectChatSessionAndNavigationTest {
             "Every teamCycleJob?.cancel() must be inside pauseTeamWork or stopTeamWork",
             cancelPositions.all { pos -> (pos in pauseStart until pauseEnd) || (pos in stopStart until stopEnd) },
         )
+    }
+
+    @Test
+    fun liveRoleHandoverCannotMutateExecutionOrTasksOwnedByAnotherChat() = runBlocking {
+        val projectId = "proj-handover-ownership"
+        val otherProjectId = "proj-other-ownership"
+        val chatStore = ProjectChatSessionStore()
+        val chatAId = chatStore.ensureInitialized(projectId).activeChatId
+        val chatBId = chatStore.createNewChat(projectId, title = "Chat B").activeChatId
+        val otherProjChatId = chatStore.ensureInitialized(otherProjectId).activeChatId
+        val router = ProjectTeamChatRouter()
+
+        val taskStore = InMemoryOrqenTaskStore()
+        taskStore.upsertProject(ProjectEntity(projectId = projectId, projectName = "Ownership Project", workspacePath = "/tmp/own"))
+        taskStore.upsertProject(ProjectEntity(projectId = otherProjectId, projectName = "Other Project", workspacePath = "/tmp/other"))
+
+        // Task A is currently RUNNING in proj-A (intentionally NOT yet individually bound in taskOriginChatIds,
+        // simulating a reconciled or in-startup task during Chat A's accepted Start AI Team run).
+        taskStore.upsertTask(
+            TaskEntity(
+                taskId = "T-CHAT-A",
+                projectId = projectId,
+                title = "Chat A Active Task",
+                description = "Owned by Chat A",
+                status = PersistentTaskStatus.RUNNING,
+            ),
+        )
+        taskStore.upsertStep(TaskStepEntity("S-A1", "T-CHAT-A", 0, "Done step", "done", "agent-02", StepStatus.COMPLETED))
+        taskStore.upsertStep(TaskStepEntity("S-A2", "T-CHAT-A", 1, "Running step", "run", "agent-01", StepStatus.RUNNING))
+
+        // Task B is a separate PAUSED task explicitly owned by Chat B in the same project.
+        taskStore.upsertTask(
+            TaskEntity(
+                taskId = "T-CHAT-B",
+                projectId = projectId,
+                title = "Chat B Paused Task",
+                description = "Owned by Chat B",
+                status = PersistentTaskStatus.PAUSED,
+            ),
+        )
+        taskStore.upsertStep(TaskStepEntity("S-B1", "T-CHAT-B", 0, "Chat B step", "pending", "agent-01", StepStatus.PENDING))
+        router.bindTaskChat(projectId, "T-CHAT-B", chatBId)
+
+        // 1. Chat A confirms Start AI Team — Chat A now owns the active execution for projectId.
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatAId,
+                proactiveObjective = "Continue Chat A execution",
+                hasRecoverableTasks = true,
+            ),
+        )
+        val chatAStarted = CompletableDeferred<Unit>()
+        val releaseChatA = CompletableDeferred<Unit>()
+        val claimedA = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            teamIsRunning = false,
+            runningProjectId = null,
+        ) {
+            chatAStarted.complete(Unit)
+            releaseChatA.await()
+        }
+        assertTrue("Chat A confirmed start must be accepted", claimedA != null)
+        chatAStarted.await()
+        assertEquals(ActiveTeamExecutionOwner(projectId, chatAId), router.activeExecutionOwner())
+
+        // 2. While Chat A owns the active execution, Chat B (and another project) MUST be blocked from
+        // live role handover — zero steps reassigned, S-A2 stays RUNNING on agent-01, zero handover events!
+        assertFalse(
+            "Chat B must NOT be allowed to apply live role handover during Chat A's active run",
+            router.canApplyLiveRoleHandover(projectId, chatBId),
+        )
+        assertFalse(
+            "Another project must NOT be allowed to apply live role handover during Chat A's active run",
+            router.canApplyLiveRoleHandover(otherProjectId, otherProjChatId),
+        )
+        assertFalse(
+            "Chat B must NOT be allowed to mutate T-CHAT-A during Chat A's active run",
+            router.canChatMutateTask(projectId, chatBId, "T-CHAT-A"),
+        )
+        val chatBReassignedDuringChatA = TeamGroupChatRouter.applyLiveRoleHandover(
+            store = taskStore,
+            projectId = projectId,
+            takeoverAgentId = "agent-03",
+            relievedAgentId = "agent-01",
+            taskFilter = { task -> router.canChatMutateTask(projectId, chatBId, task.taskId) },
+        )
+        assertEquals("Chat B must reassign 0 steps while Chat A owns the active run", 0, chatBReassignedDuringChatA)
+        val stepA2AfterChatB = taskStore.getStep("S-A2")
+        assertEquals("Chat A's running step must keep original agent", "agent-01", stepA2AfterChatB?.assignedAgentId)
+        assertEquals("Chat A's running step must stay RUNNING (not reset to READY)", StepStatus.RUNNING, stepA2AfterChatB?.status)
+        assertTrue(
+            "Chat B must NOT insert LIVE_ROLE_HANDOVER events into Chat A's task",
+            taskStore.listTaskEvents("T-CHAT-A").none { it.eventType == "LIVE_ROLE_HANDOVER" },
+        )
+
+        // 3. The OWNING chat (Chat A) IS allowed to perform live role handover on its own task (T-CHAT-A),
+        // while STILL preserving Chat B's separate paused task (T-CHAT-B) untouched!
+        assertTrue(
+            "Owning Chat A must be allowed to apply live role handover on its active run",
+            router.canApplyLiveRoleHandover(projectId, chatAId),
+        )
+        assertTrue(router.canChatMutateTask(projectId, chatAId, "T-CHAT-A"))
+        assertFalse(
+            "Owning Chat A must NOT mutate T-CHAT-B explicitly bound to Chat B",
+            router.canChatMutateTask(projectId, chatAId, "T-CHAT-B"),
+        )
+        val chatAReassigned = TeamGroupChatRouter.applyLiveRoleHandover(
+            store = taskStore,
+            projectId = projectId,
+            takeoverAgentId = "agent-03",
+            relievedAgentId = "agent-01",
+            taskFilter = { task -> router.canChatMutateTask(projectId, chatAId, task.taskId) },
+        )
+        assertEquals("Chat A should reassign only its own running step", 1, chatAReassigned)
+        assertEquals("agent-02", taskStore.getStep("S-A1")?.assignedAgentId)
+        assertEquals(StepStatus.COMPLETED, taskStore.getStep("S-A1")?.status)
+        assertEquals("agent-03", taskStore.getStep("S-A2")?.assignedAgentId)
+        assertEquals(StepStatus.READY, taskStore.getStep("S-A2")?.status)
+        assertEquals(1, taskStore.listTaskEvents("T-CHAT-A").count { it.eventType == "LIVE_ROLE_HANDOVER" })
+        // Chat B's task must remain completely untouched
+        assertEquals("agent-01", taskStore.getStep("S-B1")?.assignedAgentId)
+        assertEquals(StepStatus.PENDING, taskStore.getStep("S-B1")?.status)
+        assertTrue(taskStore.listTaskEvents("T-CHAT-B").none { it.eventType == "LIVE_ROLE_HANDOVER" })
+
+        // Complete Chat A's confirmed run and bind T-CHAT-A to Chat A
+        releaseChatA.complete(Unit)
+        claimedA!!.job.join()
+        assertNull("activeExecutionOwner must clear when confirmed run finishes", router.activeExecutionOwner())
+        router.bindTaskChat(projectId, "T-CHAT-A", chatAId)
+
+        // 4. Even when the team is IDLE, Chat B still cannot mutate Chat A's bound task (T-CHAT-A),
+        // and can only mutate its own task (T-CHAT-B).
+        taskStore.upsertStep(TaskStepEntity("S-A2", "T-CHAT-A", 1, "Running step", "run", "agent-01", StepStatus.RUNNING))
+        assertFalse(router.canChatMutateTask(projectId, chatBId, "T-CHAT-A"))
+        assertTrue(router.canChatMutateTask(projectId, chatBId, "T-CHAT-B"))
+        val idleChatBReassigned = TeamGroupChatRouter.applyLiveRoleHandover(
+            store = taskStore,
+            projectId = projectId,
+            takeoverAgentId = "agent-03",
+            relievedAgentId = "agent-01",
+            taskFilter = { task -> router.canChatMutateTask(projectId, chatBId, task.taskId) },
+        )
+        assertEquals("Idle Chat B should reassign only T-CHAT-B's step, never T-CHAT-A", 1, idleChatBReassigned)
+        assertEquals("agent-01", taskStore.getStep("S-A2")?.assignedAgentId)
+        assertEquals(StepStatus.RUNNING, taskStore.getStep("S-A2")?.status)
+        assertEquals("agent-03", taskStore.getStep("S-B1")?.assignedAgentId)
+        assertEquals(StepStatus.PENDING, taskStore.getStep("S-B1")?.status)
+
+        // 5. TOCTOU race: Chat B passes pre-check while idle, suspends before IO, Chat A claims execution
+        // via tryLaunchTeamExecution / tryLaunchAutomaticRecovery, then Chat B wakes up and attempts handover.
+        taskStore.upsertStep(TaskStepEntity("S-B1", "T-CHAT-B", 0, "Chat B step", "pending", "agent-01", StepStatus.PENDING))
+        val chatBPreCheckPassed = router.canApplyLiveRoleHandover(projectId, chatBId)
+        assertTrue("Pre-check passes while team is idle", chatBPreCheckPassed)
+
+        val chatBWaitingForIo = CompletableDeferred<Unit>()
+        val releaseChatBIo = CompletableDeferred<Unit>()
+        var chatBMutatedAfterRace = -1
+        val chatBCoroutine = launch {
+            chatBWaitingForIo.complete(Unit)
+            releaseChatBIo.await()
+            chatBMutatedAfterRace = if (router.canApplyLiveRoleHandover(projectId, chatBId)) {
+                TeamGroupChatRouter.applyLiveRoleHandover(
+                    store = taskStore,
+                    projectId = projectId,
+                    takeoverAgentId = "agent-03",
+                    relievedAgentId = "agent-01",
+                    taskFilter = { task -> router.canChatMutateTask(projectId, chatBId, task.taskId) },
+                )
+            } else {
+                0
+            }
+        }
+        chatBWaitingForIo.await()
+
+        // Chat A claims execution while Chat B is suspended before IO
+        val execStarted = CompletableDeferred<Unit>()
+        val releaseExec = CompletableDeferred<Unit>()
+        val execJob = router.tryLaunchTeamExecution(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            taskId = "T-CHAT-A",
+            teamIsRunning = false,
+            runningProjectId = null,
+        ) {
+            execStarted.complete(Unit)
+            releaseExec.await()
+        }
+        assertTrue(execJob != null)
+        execStarted.await()
+        assertEquals(ActiveTeamExecutionOwner(projectId, chatAId), router.activeExecutionOwner())
+
+        releaseChatBIo.complete(Unit)
+        chatBCoroutine.join()
+        assertEquals("Re-check inside IO must block Chat B after Chat A claimed execution", 0, chatBMutatedAfterRace)
+        assertEquals("agent-01", taskStore.getStep("S-A2")?.assignedAgentId)
+        assertEquals(StepStatus.RUNNING, taskStore.getStep("S-A2")?.status)
+        assertEquals("agent-01", taskStore.getStep("S-B1")?.assignedAgentId)
+
+        releaseExec.complete(Unit)
+        execJob!!.join()
+        assertNull(router.activeExecutionOwner())
+
+        // Verify automatic recovery slot also tracks owning chat accurately
+        val recStarted = CompletableDeferred<Unit>()
+        val releaseRec = CompletableDeferred<Unit>()
+        val recJob = router.tryLaunchAutomaticRecovery(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            taskId = "T-CHAT-A",
+            teamIsRunning = false,
+            runningProjectId = null,
+        ) {
+            recStarted.complete(Unit)
+            releaseRec.await()
+        }
+        assertTrue(recJob != null)
+        recStarted.await()
+        assertEquals(ActiveTeamExecutionOwner(projectId, chatAId), router.activeExecutionOwner())
+        assertTrue(router.canApplyLiveRoleHandover(projectId, chatAId))
+        assertFalse(router.canApplyLiveRoleHandover(projectId, chatBId))
+        releaseRec.complete(Unit)
+        recJob!!.join()
+        assertNull(router.activeExecutionOwner())
     }
 }

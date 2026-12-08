@@ -38,6 +38,14 @@ data class ClaimedStartConfirmation(
 )
 
 /**
+ * Identifies the `(projectId, chatId)` that currently owns the active AI Team execution.
+ */
+data class ActiveTeamExecutionOwner(
+    val projectId: String,
+    val chatId: String?,
+)
+
+/**
  * Thread-safe pure-Kotlin router that pins autonomous AI Team lifecycle events,
  * Start AI Team inspections, pending start confirmations, queued directives,
  * resumes, and auto-resumes to their originating `(projectId, chatId)`.
@@ -51,10 +59,13 @@ class ProjectTeamChatRouter {
     private val startInspectionJobs = LinkedHashMap<ProjectChatSessionKey, Job>()
     private val directives = ArrayDeque<PendingTeamDirective>()
     private var activeConfirmedStartProjectId: String? = null
+    private var activeConfirmedStartChatId: String? = null
     private var activeConfirmedStartJob: Job? = null
     private var activeAutoRecoveryProjectId: String? = null
+    private var activeAutoRecoveryChatId: String? = null
     private var activeAutoRecoveryJob: Job? = null
     private var activeTeamExecutionProjectId: String? = null
+    private var activeTeamExecutionChatId: String? = null
     private var activeTeamExecutionJob: Job? = null
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
@@ -73,6 +84,11 @@ class ProjectTeamChatRouter {
 
     fun bindTaskChat(projectId: String, taskId: String, chatId: String) {
         bindProjectTaskChat(projectId = projectId, chatId = chatId, taskId = taskId)
+    }
+
+    fun getTaskOwnerChatId(taskId: String?): String? {
+        val cleanTask = taskId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return synchronized(lock) { taskOriginChatIds[cleanTask] }
     }
 
     /**
@@ -214,6 +230,138 @@ class ProjectTeamChatRouter {
             (cleanProject == null || activeTeamExecutionProjectId == cleanProject)
     }
 
+    private fun activeExecutionOwnerLocked(): ActiveTeamExecutionOwner? {
+        val activeConfirmed = activeConfirmedStartJob
+        if (activeConfirmed != null && !activeConfirmed.isCompleted && !activeConfirmed.isCancelled) {
+            val proj = activeConfirmedStartProjectId
+            if (!proj.isNullOrBlank()) {
+                return ActiveTeamExecutionOwner(projectId = proj, chatId = activeConfirmedStartChatId)
+            }
+        }
+        val activeRecovery = activeAutoRecoveryJob
+        if (activeRecovery != null && !activeRecovery.isCompleted && !activeRecovery.isCancelled) {
+            val proj = activeAutoRecoveryProjectId
+            if (!proj.isNullOrBlank()) {
+                return ActiveTeamExecutionOwner(projectId = proj, chatId = activeAutoRecoveryChatId)
+            }
+        }
+        val activeTeamExec = activeTeamExecutionJob
+        if (activeTeamExec != null && !activeTeamExec.isCompleted && !activeTeamExec.isCancelled) {
+            val proj = activeTeamExecutionProjectId
+            if (!proj.isNullOrBlank()) {
+                return ActiveTeamExecutionOwner(projectId = proj, chatId = activeTeamExecutionChatId)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns the `(projectId, chatId)` that currently owns the active router-managed AI Team
+     * execution, or `null` when no router-managed execution is active.
+     */
+    fun activeExecutionOwner(): ActiveTeamExecutionOwner? = synchronized(lock) {
+        activeExecutionOwnerLocked()
+    }
+
+    private fun canApplyLiveRoleHandoverLocked(
+        cleanProject: String,
+        cleanChat: String,
+        teamIsRunning: Boolean,
+        runningProjectId: String?,
+        externalActiveJob: Job?,
+    ): Boolean {
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
+        val activeOwner = activeExecutionOwnerLocked()
+        if (activeOwner != null) {
+            return activeOwner.projectId == cleanProject && activeOwner.chatId == cleanChat
+        }
+        val cleanRunning = runningProjectId?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanRunning != null && cleanRunning != cleanProject) return false
+        val externalActive = externalActiveJob != null && !externalActiveJob.isCompleted && !externalActiveJob.isCancelled
+        if (teamIsRunning || cleanRunning != null || externalActive) {
+            return projectTaskChatIds[cleanProject] == cleanChat
+        }
+        return true
+    }
+
+    /**
+     * Returns `true` only when `(projectId, chatId)` is authorized to perform a live role handover:
+     * - If an AI Team execution is currently active, it MUST belong to the exact same `(projectId, chatId)`.
+     * - If another project or another chat owns the active execution, returns `false` so live role handover
+     *   cannot mutate running steps, task events, or team agent UI state owned by another chat.
+     */
+    fun canApplyLiveRoleHandover(
+        projectId: String,
+        chatId: String,
+        teamIsRunning: Boolean = false,
+        runningProjectId: String? = null,
+        externalActiveJob: Job? = null,
+    ): Boolean {
+        val cleanProject = projectId.trim()
+        val cleanChat = chatId.trim()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
+        return synchronized(lock) {
+            canApplyLiveRoleHandoverLocked(
+                cleanProject = cleanProject,
+                cleanChat = cleanChat,
+                teamIsRunning = teamIsRunning,
+                runningProjectId = runningProjectId,
+                externalActiveJob = externalActiveJob,
+            )
+        }
+    }
+
+    /**
+     * Returns `true` only when `(projectId, chatId)` is authorized to mutate [taskId] (e.g., via live
+     * role handover step reassignment or handover resume):
+     * 1. Any currently active AI Team execution must be owned by `(projectId, chatId)`.
+     * 2. If [taskId] is explicitly bound to an originating chat in [taskOriginChatIds] (or linked in
+     *    durable [linkedConversationIds]), that owner MUST match [chatId].
+     * 3. If [taskId] has no explicit per-task binding yet, a project-level active task binding for a
+     *    different chat blocks mutation so another chat's reconciled/pending task cannot be hijacked.
+     */
+    fun canChatMutateTask(
+        projectId: String,
+        chatId: String,
+        taskId: String,
+        teamIsRunning: Boolean = false,
+        runningProjectId: String? = null,
+        externalActiveJob: Job? = null,
+        linkedConversationIds: Collection<String> = emptyList(),
+    ): Boolean {
+        val cleanProject = projectId.trim()
+        val cleanChat = chatId.trim()
+        val cleanTask = taskId.trim()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
+        val cleanLinks = linkedConversationIds.mapNotNull { it.trim().takeIf { s -> s.isNotBlank() } }
+        return synchronized(lock) {
+            if (!canApplyLiveRoleHandoverLocked(
+                    cleanProject = cleanProject,
+                    cleanChat = cleanChat,
+                    teamIsRunning = teamIsRunning,
+                    runningProjectId = runningProjectId,
+                    externalActiveJob = externalActiveJob,
+                )
+            ) {
+                return@synchronized false
+            }
+            if (cleanTask.isNotBlank()) {
+                val taskOwner = taskOriginChatIds[cleanTask]
+                if (taskOwner != null) {
+                    return@synchronized taskOwner == cleanChat
+                }
+            }
+            if (cleanLinks.isNotEmpty()) {
+                return@synchronized cleanChat in cleanLinks
+            }
+            val projectOwner = projectTaskChatIds[cleanProject]
+            if (projectOwner != null && projectOwner != cleanChat) {
+                return@synchronized false
+            }
+            true
+        }
+    }
+
     /**
      * Atomically verifies that no AI Team execution is already running or starting, consumes the
      * pending Start AI Team confirmation strictly for `(projectId, chatId)`, cancels any in-flight
@@ -276,6 +424,7 @@ class ProjectTeamChatRouter {
             projectTaskChatIds[cleanProject] = pending.chatId
             inspectionToCancel = startInspectionJobs.remove(key)
             activeConfirmedStartProjectId = cleanProject
+            activeConfirmedStartChatId = pending.chatId
             activeConfirmedStartJob = job
             claimedConfirmation = pending
             true
@@ -289,6 +438,7 @@ class ProjectTeamChatRouter {
                 if (activeConfirmedStartJob === job) {
                     activeConfirmedStartJob = null
                     activeConfirmedStartProjectId = null
+                    activeConfirmedStartChatId = null
                 }
             }
         }
@@ -368,6 +518,7 @@ class ProjectTeamChatRouter {
                 }
             }
             activeAutoRecoveryProjectId = cleanProject
+            activeAutoRecoveryChatId = resolvedChat
             activeAutoRecoveryJob = job
             true
         }
@@ -379,6 +530,7 @@ class ProjectTeamChatRouter {
                 if (activeAutoRecoveryJob === job) {
                     activeAutoRecoveryJob = null
                     activeAutoRecoveryProjectId = null
+                    activeAutoRecoveryChatId = null
                 }
             }
         }
@@ -456,6 +608,7 @@ class ProjectTeamChatRouter {
                 }
             }
             activeTeamExecutionProjectId = cleanProject
+            activeTeamExecutionChatId = effectiveChat
             activeTeamExecutionJob = job
             true
         }
@@ -467,6 +620,7 @@ class ProjectTeamChatRouter {
                 if (activeTeamExecutionJob === job) {
                     activeTeamExecutionJob = null
                     activeTeamExecutionProjectId = null
+                    activeTeamExecutionChatId = null
                 }
             }
         }
@@ -486,6 +640,7 @@ class ProjectTeamChatRouter {
             if (activeTeamExecutionJob === job) {
                 activeTeamExecutionJob = null
                 activeTeamExecutionProjectId = null
+                activeTeamExecutionChatId = null
             }
         }
     }
@@ -692,16 +847,19 @@ class ProjectTeamChatRouter {
                 activeConfirmedStartJob?.let { removedJobs += it }
                 activeConfirmedStartJob = null
                 activeConfirmedStartProjectId = null
+                activeConfirmedStartChatId = null
             }
             if (activeAutoRecoveryProjectId == cleanProject) {
                 activeAutoRecoveryJob?.let { removedJobs += it }
                 activeAutoRecoveryJob = null
                 activeAutoRecoveryProjectId = null
+                activeAutoRecoveryChatId = null
             }
             if (activeTeamExecutionProjectId == cleanProject) {
                 activeTeamExecutionJob?.let { removedJobs += it }
                 activeTeamExecutionJob = null
                 activeTeamExecutionProjectId = null
+                activeTeamExecutionChatId = null
             }
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()
