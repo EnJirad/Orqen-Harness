@@ -52,6 +52,8 @@ class ProjectTeamChatRouter {
     private val directives = ArrayDeque<PendingTeamDirective>()
     private var activeConfirmedStartProjectId: String? = null
     private var activeConfirmedStartJob: Job? = null
+    private var activeAutoRecoveryProjectId: String? = null
+    private var activeAutoRecoveryJob: Job? = null
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
         val cleanProject = projectId.trim()
@@ -158,6 +160,10 @@ class ProjectTeamChatRouter {
             if (activeConfirmed != null && !activeConfirmed.isCompleted && !activeConfirmed.isCancelled) {
                 return@synchronized null
             }
+            val activeRecovery = activeAutoRecoveryJob
+            if (activeRecovery != null && !activeRecovery.isCompleted && !activeRecovery.isCancelled) {
+                return@synchronized null
+            }
             pendingConfirmations[ProjectChatSessionKey(cleanProject, cleanChat)]
         }
     }
@@ -167,6 +173,32 @@ class ProjectTeamChatRouter {
         if (active == null || active.isCompleted || active.isCancelled) return@synchronized false
         val cleanProject = projectId?.trim()?.takeIf { it.isNotBlank() }
         cleanProject == null || activeConfirmedStartProjectId == cleanProject
+    }
+
+    fun hasActiveAutoRecovery(projectId: String? = null): Boolean = synchronized(lock) {
+        val active = activeAutoRecoveryJob
+        if (active == null || active.isCompleted || active.isCancelled) return@synchronized false
+        val cleanProject = projectId?.trim()?.takeIf { it.isNotBlank() }
+        cleanProject == null || activeAutoRecoveryProjectId == cleanProject
+    }
+
+    /**
+     * Returns true when either a confirmed Start AI Team run or an automatic recovery run is
+     * currently claimed/active (optionally filtered to [projectId]).
+     */
+    fun hasActiveTeamExecution(projectId: String? = null): Boolean = synchronized(lock) {
+        val cleanProject = projectId?.trim()?.takeIf { it.isNotBlank() }
+        val activeConfirmed = activeConfirmedStartJob
+        val confirmedActive = activeConfirmed != null &&
+            !activeConfirmed.isCompleted &&
+            !activeConfirmed.isCancelled &&
+            (cleanProject == null || activeConfirmedStartProjectId == cleanProject)
+        if (confirmedActive) return@synchronized true
+        val activeRecovery = activeAutoRecoveryJob
+        activeRecovery != null &&
+            !activeRecovery.isCompleted &&
+            !activeRecovery.isCancelled &&
+            (cleanProject == null || activeAutoRecoveryProjectId == cleanProject)
     }
 
     /**
@@ -209,6 +241,10 @@ class ProjectTeamChatRouter {
             if (existingConfirmed != null && !existingConfirmed.isCompleted && !existingConfirmed.isCancelled) {
                 return@synchronized false
             }
+            val existingRecovery = activeAutoRecoveryJob
+            if (existingRecovery != null && !existingRecovery.isCompleted && !existingRecovery.isCancelled) {
+                return@synchronized false
+            }
             val key = if (requestedChat != null) {
                 ProjectChatSessionKey(cleanProject, requestedChat)
             } else {
@@ -243,6 +279,83 @@ class ProjectTeamChatRouter {
         onClaimed(pending, job)
         job.start()
         return ClaimedStartConfirmation(confirmation = pending, job = job)
+    }
+
+    /**
+     * Atomically verifies that no AI Team execution is already running or starting (including any
+     * accepted confirmed Start AI Team run, an active external `teamCycleJob`, or another automatic
+     * recovery job), binds `(projectId, chatId, taskId)` when provided, invokes [onClaimed]
+     * synchronously BEFORE starting the coroutine, and launches the exclusive automatic recovery
+     * coroutine.
+     *
+     * Never cancels an active job and never mutates task/chat bindings or invokes [onClaimed]
+     * when rejected.
+     */
+    fun tryLaunchAutomaticRecovery(
+        scope: CoroutineScope,
+        projectId: String,
+        chatId: String?,
+        taskId: String? = null,
+        teamIsRunning: Boolean,
+        teamIsPaused: Boolean = false,
+        allowWhenPaused: Boolean = false,
+        otherOperationRunning: Boolean = false,
+        runningProjectId: String? = null,
+        externalActiveJob: Job? = null,
+        onClaimed: (Job) -> Unit = {},
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job? {
+        val cleanProject = projectId.trim()
+        if (cleanProject.isBlank()) return null
+        val cleanChat = chatId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanTask = taskId?.trim()?.takeIf { it.isNotBlank() }
+
+        lateinit var job: Job
+        val accepted = synchronized(lock) {
+            if (teamIsRunning || otherOperationRunning) return@synchronized false
+            if (teamIsPaused && !allowWhenPaused) return@synchronized false
+            val cleanRunning = runningProjectId?.trim()?.takeIf { it.isNotBlank() }
+            if (cleanRunning != null) return@synchronized false
+            if (externalActiveJob != null && !externalActiveJob.isCompleted && !externalActiveJob.isCancelled) {
+                return@synchronized false
+            }
+            val existingConfirmed = activeConfirmedStartJob
+            if (existingConfirmed != null && !existingConfirmed.isCompleted && !existingConfirmed.isCancelled) {
+                return@synchronized false
+            }
+            val existingRecovery = activeAutoRecoveryJob
+            if (existingRecovery != null && !existingRecovery.isCompleted && !existingRecovery.isCancelled) {
+                return@synchronized false
+            }
+
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                block()
+            }
+            if (cleanChat != null) {
+                projectTaskChatIds[cleanProject] = cleanChat
+                if (cleanTask != null) {
+                    taskOriginChatIds[cleanTask] = cleanChat
+                    taskProjectIds[cleanTask] = cleanProject
+                }
+            }
+            activeAutoRecoveryProjectId = cleanProject
+            activeAutoRecoveryJob = job
+            true
+        }
+
+        if (!accepted) return null
+
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (activeAutoRecoveryJob === job) {
+                    activeAutoRecoveryJob = null
+                    activeAutoRecoveryProjectId = null
+                }
+            }
+        }
+        onClaimed(job)
+        job.start()
+        return job
     }
 
     fun isAwaitingStartConfirmation(projectId: String?, chatId: String?): Boolean {
@@ -447,6 +560,11 @@ class ProjectTeamChatRouter {
                 activeConfirmedStartJob?.let { removedJobs += it }
                 activeConfirmedStartJob = null
                 activeConfirmedStartProjectId = null
+            }
+            if (activeAutoRecoveryProjectId == cleanProject) {
+                activeAutoRecoveryJob?.let { removedJobs += it }
+                activeAutoRecoveryJob = null
+                activeAutoRecoveryProjectId = null
             }
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()

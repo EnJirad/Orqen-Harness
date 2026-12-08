@@ -13,6 +13,7 @@ import com.jarves.mh.multiagent.ui.WorkspaceNavState
 import com.jarves.mh.multiagent.ui.WorkspaceNavigationBackStack
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1491,5 +1492,373 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(chatBExecutedAfterIdle)
         assertFalse(router.isAwaitingStartConfirmation(projectId, chatBId))
         assertEquals(listOf("Chat B confirmed start executed"), store.getMessages(projectId, chatBId).map { it.text })
+    }
+
+    @Test
+    fun automaticRecoveryAfterIoSuspensionDoesNotCancelAcceptedStartAiTeamRun() = runBlocking {
+        val root = tempFolder.newFolder("sessions_auto_recovery_vs_confirmed_start")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val router = ProjectTeamChatRouter()
+        val projectId = "proj-A"
+
+        val oldChatId = store.ensureInitialized(projectId, nowMillis = 1_000L).activeChatId
+        val chatAId = store.createNewChat(projectId, nowMillis = 2_000L).activeChatId
+        val chatBId = store.createNewChat(projectId, nowMillis = 3_000L).activeChatId
+
+        // Bind a prior recoverable task to oldChatId, and give Chat A & Chat B pending Start AI Team confirmations
+        router.bindTaskChat(projectId, "task-old-recoverable", oldChatId)
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatAId,
+                proactiveObjective = "Continue proj-A from chat A",
+                hasRecoverableTasks = true,
+            ),
+        )
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                proactiveObjective = "Continue proj-A from chat B",
+                hasRecoverableTasks = true,
+            ),
+        )
+
+        var teamIsRunning = false
+        var runningProjectId: String? = null
+        var sharedTeamCycleJob: Job? = null
+        var activeSupervisedTaskId: String? = null
+
+        val recoveryEnteredIo = CompletableDeferred<Unit>()
+        val releaseRecoveryIo = CompletableDeferred<Unit>()
+        val chatAStarted = CompletableDeferred<Unit>()
+        val releaseChatA = CompletableDeferred<Unit>()
+        var recoveryClaimedDuringChatA = false
+        var recoveryBodyRanDuringChatA = false
+        var chatACompleted = false
+
+        // 1. Network recovery sees the team is idle, then suspends on IO to find a recoverable task
+        val networkRecoveryTask = launch {
+            assertFalse(teamIsRunning)
+            assertFalse(router.hasActiveTeamExecution())
+            recoveryEnteredIo.complete(Unit)
+            releaseRecoveryIo.await()
+            val recoverableTaskId = "task-old-recoverable"
+
+            // When IO returns, Chat A has ALREADY confirmed Start AI Team!
+            // Even if the caller passed stale teamIsRunning = false, router mutual exclusion rejects it.
+            val launchedWithStaleFlags = router.tryLaunchAutomaticRecovery(
+                scope = this@runBlocking,
+                projectId = projectId,
+                chatId = oldChatId,
+                taskId = recoverableTaskId,
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+                onClaimed = { job ->
+                    recoveryClaimedDuringChatA = true
+                    activeSupervisedTaskId = recoverableTaskId
+                    sharedTeamCycleJob = job
+                },
+            ) {
+                recoveryBodyRanDuringChatA = true
+            }
+            assertNull("Automatic recovery must be rejected while Chat A's confirmed start is active (even with stale flags)", launchedWithStaleFlags)
+
+            val launchedWithLiveState = router.tryLaunchAutomaticRecovery(
+                scope = this@runBlocking,
+                projectId = projectId,
+                chatId = oldChatId,
+                taskId = recoverableTaskId,
+                teamIsRunning = teamIsRunning,
+                runningProjectId = runningProjectId,
+                externalActiveJob = sharedTeamCycleJob,
+                onClaimed = { job ->
+                    recoveryClaimedDuringChatA = true
+                    activeSupervisedTaskId = recoverableTaskId
+                    sharedTeamCycleJob = job
+                },
+            ) {
+                recoveryBodyRanDuringChatA = true
+            }
+            assertNull("Automatic recovery must be rejected while teamIsRunning is true", launchedWithLiveState)
+        }
+        recoveryEnteredIo.await()
+
+        // 2. During network recovery's IO suspension, Chat A confirms Start AI Team
+        val claimedA = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { _, claimedJob ->
+                sharedTeamCycleJob = claimedJob
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) { pending ->
+            try {
+                chatAStarted.complete(Unit)
+                releaseChatA.await()
+                activeSupervisedTaskId = "task-chat-A"
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = pending.chatId,
+                    message = GroupChatMessage(
+                        id = "chat-a-accepted-run",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat A accepted Start AI Team completed",
+                        timestamp = 4_000L,
+                        messageType = GroupMessageType.COMPLETION_REPORT,
+                    ),
+                )
+                chatACompleted = true
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+        assertTrue("Chat A confirmation must succeed while team is idle", claimedA != null)
+        chatAStarted.await()
+
+        // 3. Release network recovery IO while Chat A is still in its startup window
+        releaseRecoveryIo.complete(Unit)
+        networkRecoveryTask.join()
+
+        assertFalse("Automatic recovery must NOT invoke onClaimed when rejected", recoveryClaimedDuringChatA)
+        assertFalse("Automatic recovery body must NOT execute when rejected", recoveryBodyRanDuringChatA)
+        assertNull("Automatic recovery must NOT overwrite activeSupervisedTaskId during Chat A startup", activeSupervisedTaskId)
+        assertFalse("Automatic recovery must NOT cancel Chat A's accepted Start AI Team job", claimedA!!.job.isCancelled)
+        assertEquals(
+            "Automatic recovery must NOT overwrite project task chat binding from Chat A back to oldChatId",
+            chatAId,
+            router.resolveTaskChatId(projectId),
+        )
+
+        // 4. Release Chat A and verify it finishes cleanly in Chat A with zero leakage
+        releaseChatA.complete(Unit)
+        claimedA.job.join()
+        assertTrue(chatACompleted)
+        assertEquals("task-chat-A", activeSupervisedTaskId)
+        assertFalse(teamIsRunning)
+        assertFalse(router.hasActiveTeamExecution())
+        assertEquals(listOf("Chat A accepted Start AI Team completed"), store.getMessages(projectId, chatAId).map { it.text })
+        assertTrue(store.getMessages(projectId, oldChatId).isEmpty())
+
+        // 5. Reverse race: once idle, automatic recovery CAN claim the exclusive execution slot,
+        // and while recovery is active, neither Chat B confirmation nor a duplicate recovery can cancel it
+        val recoveryStarted = CompletableDeferred<Unit>()
+        val releaseRecoveryRun = CompletableDeferred<Unit>()
+        var recoveryRunCompleted = false
+
+        val recoveryJob = router.tryLaunchAutomaticRecovery(
+            scope = this,
+            projectId = projectId,
+            chatId = oldChatId,
+            taskId = "task-old-recoverable",
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { claimedJob ->
+                activeSupervisedTaskId = "task-old-recoverable"
+                sharedTeamCycleJob = claimedJob
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) {
+            try {
+                recoveryStarted.complete(Unit)
+                releaseRecoveryRun.await()
+                recoveryRunCompleted = true
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+        assertTrue("Automatic recovery must succeed when team is idle", recoveryJob != null)
+        assertTrue(router.hasActiveAutoRecovery(projectId))
+        assertTrue(router.hasActiveTeamExecution(projectId))
+        recoveryStarted.await()
+
+        // While automatic recovery is active, Chat B confirmation and a second recovery must both be rejected
+        assertNull(
+            "matchStartConfirmation must reject Chat B while automatic recovery is active",
+            router.matchStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                replyText = "โอเค ทำต่อเลย",
+                teamIsRunning = false,
+                runningProjectId = null,
+            ),
+        )
+        assertNull(
+            "tryLaunchConfirmedStart must reject Chat B while automatic recovery is active",
+            router.tryLaunchConfirmedStart(
+                scope = this,
+                projectId = projectId,
+                chatId = chatBId,
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+            ) {},
+        )
+        assertNull(
+            "Duplicate automatic recovery must be rejected while first recovery is active",
+            router.tryLaunchAutomaticRecovery(
+                scope = this,
+                projectId = projectId,
+                chatId = oldChatId,
+                taskId = "task-duplicate",
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+            ) {},
+        )
+        assertTrue("Chat B's pending confirmation must remain preserved while recovery runs", router.isAwaitingStartConfirmation(projectId, chatBId))
+        assertFalse("Active recovery job must NOT be cancelled", recoveryJob!!.isCancelled)
+
+        // Release recovery -> state clears cleanly and Chat B can now confirm
+        releaseRecoveryRun.complete(Unit)
+        recoveryJob.join()
+        assertTrue(recoveryRunCompleted)
+        assertFalse(router.hasActiveAutoRecovery(projectId))
+        assertFalse(router.hasActiveTeamExecution(projectId))
+        assertEquals(
+            chatBId,
+            router.matchStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                replyText = "โอเค ทำต่อเลย",
+                teamIsRunning = teamIsRunning,
+                runningProjectId = runningProjectId,
+                activeTeamCycleJob = sharedTeamCycleJob,
+            )?.chatId,
+        )
+    }
+
+    @Test
+    fun automaticRecoveryPathsUseNonPreemptiveRouterClaimWithoutCancellingActiveRuns() {
+        val repoRoot = listOf(File("."), File("..")).firstOrNull { File(it, "app/src/main/java").isDirectory }
+        if (repoRoot == null) return
+
+        val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
+
+        fun extractFunction(signature: String, nextAnchor: String): String {
+            val start = mainVm.indexOf(signature)
+            val end = mainVm.indexOf(nextAnchor, startIndex = start)
+            assertTrue("Missing function $signature", start > 0 && end > start)
+            return mainVm.substring(start, end)
+        }
+
+        // 1. Network recovery must recheck/claim atomically via tryAutoResumeTeamWork after IO suspension,
+        // NEVER setting activeSupervisedTaskId directly or calling preemptive resumeTeamWork().
+        val networkRecoveryBody = extractFunction(
+            "private fun resumeAfterNetworkReturned()",
+            "fun setAutoInstallMissingTools(",
+        )
+        assertTrue(
+            "resumeAfterNetworkReturned must delegate to tryAutoResumeTeamWork",
+            networkRecoveryBody.contains("tryAutoResumeTeamWork("),
+        )
+        assertFalse(
+            "resumeAfterNetworkReturned must NOT directly overwrite activeSupervisedTaskId before claiming",
+            networkRecoveryBody.contains("activeSupervisedTaskId ="),
+        )
+        assertFalse(
+            "resumeAfterNetworkReturned must NOT call preemptive resumeTeamWork()",
+            networkRecoveryBody.contains("resumeTeamWork("),
+        )
+
+        // 2. Opened-project auto-resume must delegate to tryAutoResumeTeamWork without mutating
+        // activeSupervisedTaskId or calling preemptive resumeTeamWork().
+        val openedProjectRecoveryBody = extractFunction(
+            "private fun maybeAutoResumeOpenedProject(",
+            "fun createTeamProject(",
+        )
+        assertTrue(
+            "maybeAutoResumeOpenedProject must delegate to tryAutoResumeTeamWork",
+            openedProjectRecoveryBody.contains("tryAutoResumeTeamWork("),
+        )
+        assertFalse(
+            "maybeAutoResumeOpenedProject must NOT directly overwrite activeSupervisedTaskId before claiming",
+            openedProjectRecoveryBody.contains("activeSupervisedTaskId ="),
+        )
+        assertFalse(
+            "maybeAutoResumeOpenedProject must NOT call preemptive resumeTeamWork()",
+            openedProjectRecoveryBody.contains("resumeTeamWork("),
+        )
+
+        // 3. Cooldown auto-resume must delegate to tryAutoResumeTeamWork without mutating
+        // activeSupervisedTaskId or calling preemptive resumeTeamWork().
+        val scheduledRecoveryBody = extractFunction(
+            "private fun maybeScheduleAutoResumeForProject(",
+            "fun stopTeamWork()",
+        )
+        assertTrue(
+            "maybeScheduleAutoResumeForProject must delegate to tryAutoResumeTeamWork",
+            scheduledRecoveryBody.contains("tryAutoResumeTeamWork("),
+        )
+        assertFalse(
+            "maybeScheduleAutoResumeForProject must NOT directly overwrite activeSupervisedTaskId before claiming",
+            scheduledRecoveryBody.contains("activeSupervisedTaskId ="),
+        )
+        assertFalse(
+            "maybeScheduleAutoResumeForProject must NOT call preemptive resumeTeamWork()",
+            scheduledRecoveryBody.contains("resumeTeamWork("),
+        )
+
+        // 4. Model-verification auto-resume must also delegate to tryAutoResumeTeamWork without
+        // overwriting activeSupervisedTaskId or calling preemptive resumeTeamWork().
+        val modelVerifiedBody = extractFunction(
+            "private fun onAgentModelVerifiedUsable(",
+            "fun toggleAgentEnabled(",
+        )
+        assertTrue(
+            "onAgentModelVerifiedUsable must delegate to tryAutoResumeTeamWork",
+            modelVerifiedBody.contains("tryAutoResumeTeamWork("),
+        )
+        assertFalse(
+            "onAgentModelVerifiedUsable must NOT directly overwrite activeSupervisedTaskId before claiming",
+            modelVerifiedBody.contains("activeSupervisedTaskId ="),
+        )
+        assertFalse(
+            "onAgentModelVerifiedUsable must NOT call preemptive resumeTeamWork()",
+            modelVerifiedBody.contains("resumeTeamWork("),
+        )
+
+        // 5. tryAutoResumeTeamWork itself must use projectTeamChatRouter.tryLaunchAutomaticRecovery,
+        // NEVER cancel teamCycleJob, and only assign activeSupervisedTaskId inside onClaimed.
+        val tryAutoResumeBody = extractFunction(
+            "private fun tryAutoResumeTeamWork(",
+            "private suspend fun executeResumedTaskCycle(",
+        )
+        assertTrue(
+            "tryAutoResumeTeamWork must claim exclusively via projectTeamChatRouter.tryLaunchAutomaticRecovery",
+            tryAutoResumeBody.contains("projectTeamChatRouter.tryLaunchAutomaticRecovery("),
+        )
+        assertTrue(
+            "tryAutoResumeTeamWork must recheck isTeamExecutionBusy(state)",
+            tryAutoResumeBody.contains("isTeamExecutionBusy(state)"),
+        )
+        assertFalse(
+            "tryAutoResumeTeamWork must NEVER cancel an active teamCycleJob",
+            tryAutoResumeBody.contains("teamCycleJob?.cancel()"),
+        )
+        val onClaimedIdx = tryAutoResumeBody.indexOf("onClaimed = {")
+        val setActiveTaskIdx = tryAutoResumeBody.indexOf("activeSupervisedTaskId = taskId")
+        assertTrue(
+            "tryAutoResumeTeamWork must assign activeSupervisedTaskId ONLY inside onClaimed",
+            onClaimedIdx > 0 && setActiveTaskIdx > onClaimedIdx,
+        )
     }
 }

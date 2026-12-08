@@ -4155,21 +4155,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val label = interrupted.first().localizedLabel(getApplication())
                 _state.update { it.copy(toastMessage = str(R.string.vm_stack_resume_after_network, label)) }
             }
+            val activeProj = state.activeTeamProject
             val isInsideOpenProject = hasEnteredProjectThisSession &&
-                state.teamScreenMode == TeamScreenMode.DASHBOARD &&
-                state.activeTeamProject != null
-            if (isInsideOpenProject && !state.teamIsRunning && !state.isRunning) {
+                state.teamScreenMode == TeamScreenMode.DASHBOARD
+            if (activeProj != null && isInsideOpenProject && !isTeamExecutionBusy(state) && !state.isRunning) {
                 if (state.teamIsPaused) {
-                    runCatching { resumeTeamWork() }
-                } else if (state.teamContinuousConfig.autoResume) {
-                    val activeProj = state.activeTeamProject
-                    if (activeProj != null) {
-                        val recoverable = withContext(Dispatchers.IO) {
-                            findRecoverableTaskForProject(activeProj.id)
+                    val resumableTaskId = withContext(Dispatchers.IO) {
+                        findResumableTaskIdForProject(activeProj.id)
+                    }
+                    if (resumableTaskId != null) {
+                        runCatching {
+                            tryAutoResumeTeamWork(
+                                expectedProjectId = activeProj.id,
+                                taskId = resumableTaskId,
+                                requireDashboard = true,
+                                requireAutoResumeEnabled = false,
+                                requirePaused = true,
+                                allowWhenPaused = true,
+                                blockIfQuickChatRunning = true,
+                            )
                         }
-                        if (recoverable != null) {
-                            activeSupervisedTaskId = recoverable.taskId
-                            runCatching { resumeTeamWork() }
+                    }
+                } else if (state.teamContinuousConfig.autoResume) {
+                    val recoverable = withContext(Dispatchers.IO) {
+                        findRecoverableTaskForProject(activeProj.id)
+                    }
+                    if (recoverable != null) {
+                        runCatching {
+                            tryAutoResumeTeamWork(
+                                expectedProjectId = activeProj.id,
+                                taskId = recoverable.taskId,
+                                requireDashboard = true,
+                                requireAutoResumeEnabled = true,
+                                allowWhenPaused = false,
+                                blockIfQuickChatRunning = true,
+                            )
                         }
                     }
                 }
@@ -4903,42 +4923,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun maybeAutoResumeOpenedProject(project: Project) {
         val state = _state.value
         if (!state.teamContinuousConfig.autoResume) return
-        if (state.teamIsRunning || state.teamIsPaused) return
+        if (state.teamIsPaused || isTeamExecutionBusy(state)) return
         if (state.teamAgents.none { it.config.isEnabled }) return
 
         viewModelScope.launch {
             val recoverable = withContext(Dispatchers.IO) {
                 findRecoverableTaskForProject(project.id)
             } ?: return@launch
-            // Verify user is still inside this exact project and nothing else started in the meantime
-            val cur = _state.value
-            if (cur.teamScreenMode != TeamScreenMode.DASHBOARD ||
-                cur.activeTeamProject?.id != project.id ||
-                cur.teamIsRunning || cur.teamIsPaused
-            ) {
-                return@launch
-            }
-            activeSupervisedTaskId = recoverable.taskId
-            val resumeChatId = resolveTaskChatIdOrActive(
-                projectId = project.id,
+            // Atomically re-verify the user is still inside this exact project and no accepted
+            // Start AI Team run or active job started during the IO suspension before mutating
+            // activeSupervisedTaskId, task-chat bindings, or chat history.
+            tryAutoResumeTeamWork(
+                expectedProjectId = project.id,
                 taskId = recoverable.taskId,
-                explicitChatId = cur.activeTeamChatId,
-            )
-            projectTeamChatRouter.bindProjectTaskChat(project.id, resumeChatId, taskId = recoverable.taskId)
-            appendProjectTeamMessage(
-                projectId = project.id,
-                chatId = resumeChatId,
-                senderSlot = AgentSlot.AGENT_1,
-                senderName = agentNameFor(AgentSlot.AGENT_1),
-                text = if (isThaiUiLanguage()) {
-                    "พบงานที่ค้างไว้ในโปรเจกต์ '${project.name}' (${recoverable.taskId}) — กำลังกลับมาทำงานต่อจากจุดล่าสุดอัตโนมัติครับ"
-                } else {
-                    "Found unfinished work in '${project.name}' (${recoverable.taskId}) — resuming automatically from the latest checkpoint."
+                originChatId = null,
+                requireDashboard = true,
+                requireAutoResumeEnabled = true,
+                allowWhenPaused = false,
+                onClaimedBeforeResume = { claimedProj, claimedTaskId, resumeChatId ->
+                    appendProjectTeamMessage(
+                        projectId = claimedProj.id,
+                        chatId = resumeChatId,
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                        text = if (isThaiUiLanguage()) {
+                            "พบงานที่ค้างไว้ในโปรเจกต์ '${claimedProj.name}' ($claimedTaskId) — กำลังกลับมาทำงานต่อจากจุดล่าสุดอัตโนมัติครับ"
+                        } else {
+                            "Found unfinished work in '${claimedProj.name}' ($claimedTaskId) — resuming automatically from the latest checkpoint."
+                        },
+                        messageType = GroupMessageType.PROGRESS_UPDATE,
+                        workStatus = "Working",
+                    )
                 },
-                messageType = GroupMessageType.PROGRESS_UPDATE,
-                workStatus = "Working",
             )
-            resumeTeamWork(originChatId = resumeChatId)
         }
     }
 
@@ -8139,7 +8156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Prevent duplicate simultaneous Start button presses for the same active project
         if (_state.value.teamIsRunning && runningId == activeProj.id &&
-            (teamCycleJob?.isActive == true || projectTeamChatRouter.hasActiveConfirmedStart(activeProj.id))
+            (teamCycleJob?.isActive == true || projectTeamChatRouter.hasActiveTeamExecution(activeProj.id))
         ) {
             return
         }
@@ -8637,12 +8654,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateAgentActivities(ActivityType.PAUSED)
     }
 
-    fun resumeTeamWork() = resumeTeamWork(originChatId = null)
+    private fun isTeamExecutionBusy(state: AppUiState = _state.value): Boolean =
+        state.teamIsRunning ||
+            !state.runningTeamProjectId.isNullOrBlank() ||
+            teamCycleJob?.isActive == true ||
+            projectTeamChatRouter.hasActiveTeamExecution()
 
-    fun resumeTeamWork(originChatId: String?) {
-        autoResumeJob?.cancel()
-        autoResumeJob = null
-        val activeProj = _state.value.activeTeamProject
+    private fun findResumableTaskIdForProject(projectId: String): String? {
         val resumableStatuses = setOf(
             com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
             com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
@@ -8651,18 +8669,233 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
             com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
         )
-        val tid = activeSupervisedTaskId?.takeIf { id ->
-            val t = orqenTaskStore.getTask(id)
-            t != null && !t.ownerStopRequested && t.status in resumableStatuses &&
+        val preferred = activeSupervisedTaskId?.let { orqenTaskStore.getTask(it) }?.takeIf { t ->
+            t.projectId == projectId &&
+                !t.ownerStopRequested &&
+                t.status in resumableStatuses &&
                 (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
-        } ?: activeProj?.let { proj ->
-            orqenTaskStore.listTasksForProject(proj.id)
-                .firstOrNull { t ->
-                    !t.ownerStopRequested && t.status in resumableStatuses &&
-                        (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
-                }
-                ?.taskId
         }
+        return (preferred ?: orqenTaskStore.listTasksForProject(projectId).firstOrNull { t ->
+            !t.ownerStopRequested &&
+                t.status in resumableStatuses &&
+                (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+        })?.taskId
+    }
+
+    /**
+     * Non-preemptive automatic recovery entry point used by network recovery, opened-project
+     * auto-resume, cooldown auto-resume, and model-verification recovery.
+     *
+     * Atomically verifies via [ProjectTeamChatRouter.tryLaunchAutomaticRecovery] that no AI Team
+     * run (including an accepted confirmed Start AI Team run or active [teamCycleJob]) is starting
+     * or running. NEVER cancels an active [teamCycleJob] and NEVER overwrites
+     * [activeSupervisedTaskId] or task-chat bindings when rejected.
+     */
+    private fun tryAutoResumeTeamWork(
+        expectedProjectId: String,
+        taskId: String,
+        originChatId: String? = null,
+        requireDashboard: Boolean = true,
+        requireAutoResumeEnabled: Boolean = true,
+        requirePaused: Boolean = false,
+        allowWhenPaused: Boolean = false,
+        blockIfQuickChatRunning: Boolean = false,
+        resetAutoResumeCounter: Boolean = false,
+        cancelPendingAutoResume: Boolean = true,
+        onClaimedBeforeResume: ((Project, String, String) -> Unit)? = null,
+    ): Boolean {
+        val state = _state.value
+        val activeProj = state.activeTeamProject ?: return false
+        if (activeProj.id != expectedProjectId) return false
+        if (requireDashboard && (!hasEnteredProjectThisSession || state.teamScreenMode != TeamScreenMode.DASHBOARD)) {
+            return false
+        }
+        if (requireAutoResumeEnabled && !state.teamContinuousConfig.autoResume) return false
+        if (requirePaused && !state.teamIsPaused) return false
+        if (state.teamIsPaused && !allowWhenPaused) return false
+        if (blockIfQuickChatRunning && state.isRunning) return false
+        if (isTeamExecutionBusy(state)) return false
+        if (state.teamAgents.none { it.config.isEnabled }) return false
+
+        val targetChatId = resolveTaskChatIdOrActive(
+            projectId = activeProj.id,
+            taskId = taskId,
+            explicitChatId = originChatId,
+        )
+
+        val claimedJob = projectTeamChatRouter.tryLaunchAutomaticRecovery(
+            scope = viewModelScope,
+            projectId = activeProj.id,
+            chatId = targetChatId,
+            taskId = taskId,
+            teamIsRunning = state.teamIsRunning,
+            teamIsPaused = state.teamIsPaused,
+            allowWhenPaused = allowWhenPaused,
+            otherOperationRunning = blockIfQuickChatRunning && state.isRunning,
+            runningProjectId = state.runningTeamProjectId,
+            externalActiveJob = teamCycleJob,
+            onClaimed = { recoveryJob ->
+                val priorAutoResume = autoResumeJob
+                autoResumeJob = null
+                if (cancelPendingAutoResume) {
+                    priorAutoResume?.cancel()
+                }
+                if (resetAutoResumeCounter) {
+                    consecutiveAutoResumeCount = 0
+                }
+                activeSupervisedTaskId = taskId
+                teamCycleJob = recoveryJob
+                _state.update {
+                    it.copy(
+                        teamIsRunning = true,
+                        teamIsPaused = false,
+                        runningTeamProjectId = activeProj.id,
+                        activeSupervisedTaskId = taskId,
+                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                        teamBannerMessage = null,
+                        teamBannerDetail = null,
+                    )
+                }
+                onClaimedBeforeResume?.invoke(activeProj, taskId, targetChatId)
+            },
+        ) {
+            executeResumedTaskCycle(
+                activeProj = activeProj,
+                tid = taskId,
+                targetChatId = targetChatId,
+                allowFallbackToStartTeamWork = false,
+            )
+        }
+        return claimedJob != null
+    }
+
+    private suspend fun executeResumedTaskCycle(
+        activeProj: Project,
+        tid: String,
+        targetChatId: String,
+        allowFallbackToStartTeamWork: Boolean,
+    ) {
+        val resumableStatuses = setOf(
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
+            com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
+        )
+        var serviceStarted = false
+        try {
+            val task = withContext(Dispatchers.IO) { orqenTaskStore.getTask(tid) }
+            val canResumeTask = task != null && !task.ownerStopRequested && task.status in resumableStatuses &&
+                (task.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(task))
+            if (canResumeTask && task != null) {
+                val team = withContext(Dispatchers.IO) {
+                    orqenTaskStore.runInTransaction {
+                        // Reset any stuck/interrupted steps back to READY while preserving all COMPLETED steps!
+                        orqenTaskStore.listStepsForTask(tid).forEach { st ->
+                            if (st.status == com.jarves.mh.multiagent.persistence.StepStatus.BLOCKED ||
+                                st.status == com.jarves.mh.multiagent.persistence.StepStatus.FAILED ||
+                                st.status == com.jarves.mh.multiagent.persistence.StepStatus.RUNNING
+                            ) {
+                                orqenTaskStore.upsertStep(
+                                    st.copy(
+                                        status = com.jarves.mh.multiagent.persistence.StepStatus.READY,
+                                        retryCount = 0,
+                                    ),
+                                )
+                            }
+                        }
+                        orqenTaskStore.upsertTask(
+                            task.copy(
+                                pauseRequested = false,
+                                status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
+                                lastError = null,
+                                executionLeaseOwner = null,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    syncTeamProfilesForProject(activeProj)
+                }
+                startTeamForegroundService(activeProj.name, "Resuming autonomous task $tid")
+                serviceStarted = true
+                val resumedResult = withContext(Dispatchers.IO) {
+                    autonomousSupervisorEngine.superviseTask(
+                        taskId = tid,
+                        team = team,
+                        parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
+                    )
+                }
+                if (resumedResult != null) {
+                    if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                        consecutiveAutoResumeCount = 0
+                        notifyTeamTaskCompleted(activeProj.name, formatTeamTaskCompletionNotifDetail(activeProj.name, resumedResult.title))
+                    }
+                    appendProjectTeamMessage(
+                        projectId = activeProj.id,
+                        chatId = targetChatId,
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = agentNameFor(AgentSlot.AGENT_1),
+                        text = formatTeamTaskCompletionMessage(activeProj.name, resumedResult.title, resumedResult.taskId, resumedResult.status, resumedResult.lastError),
+                        messageType = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
+                            GroupMessageType.COMPLETION_REPORT
+                        } else {
+                            GroupMessageType.PROGRESS_UPDATE
+                        },
+                        workStatus = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) "Done" else null,
+                    )
+                }
+            } else {
+                val isCurrentCycle = teamCycleJob === kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+                if (isCurrentCycle) {
+                    teamCycleJob = null
+                    _state.update {
+                        it.copy(
+                            teamIsRunning = false,
+                            teamIsPaused = false,
+                            runningTeamProjectId = null,
+                        )
+                    }
+                    if (allowFallbackToStartTeamWork) {
+                        startTeamWork(originChatId = targetChatId)
+                    }
+                }
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            android.util.Log.e("OrqenMainViewModel", "Resume AI Team failed for task $tid", err)
+            val detail = err.message?.take(200) ?: err.javaClass.simpleName
+            _state.update {
+                it.copy(
+                    teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
+                    teamBannerMessage = "Resume AI Team failed",
+                    teamBannerDetail = detail,
+                    toastMessage = "Resume AI Team failed: $detail",
+                )
+            }
+        } finally {
+            val isCurrentCycle = teamCycleJob === kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+            if (isCurrentCycle) {
+                teamCycleJob = null
+                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+            }
+            if (serviceStarted) {
+                stopTeamForegroundService()
+            }
+            if (isCurrentCycle) {
+                maybeScheduleAutoResumeForProject(activeProj, tid, originChatId = targetChatId)
+            }
+        }
+    }
+
+    fun resumeTeamWork() = resumeTeamWork(originChatId = null)
+
+    fun resumeTeamWork(originChatId: String?) {
+        autoResumeJob?.cancel()
+        autoResumeJob = null
+        val activeProj = _state.value.activeTeamProject
+        val tid = activeProj?.let { findResumableTaskIdForProject(it.id) }
         if (tid != null && activeProj != null) {
             activeSupervisedTaskId = tid
             // Synchronously pin the resumed task's chat ID BEFORE launching async execution so
@@ -8685,107 +8918,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             teamCycleJob = viewModelScope.launch {
-                var serviceStarted = false
-                try {
-                    val task = withContext(Dispatchers.IO) { orqenTaskStore.getTask(tid) }
-                    val canResumeTask = task != null && !task.ownerStopRequested && task.status in resumableStatuses &&
-                        (task.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(task))
-                    if (canResumeTask && task != null) {
-                        val team = withContext(Dispatchers.IO) {
-                            orqenTaskStore.runInTransaction {
-                                // Reset any stuck/interrupted steps back to READY while preserving all COMPLETED steps!
-                                orqenTaskStore.listStepsForTask(tid).forEach { st ->
-                                    if (st.status == com.jarves.mh.multiagent.persistence.StepStatus.BLOCKED ||
-                                        st.status == com.jarves.mh.multiagent.persistence.StepStatus.FAILED ||
-                                        st.status == com.jarves.mh.multiagent.persistence.StepStatus.RUNNING
-                                    ) {
-                                        orqenTaskStore.upsertStep(
-                                            st.copy(
-                                                status = com.jarves.mh.multiagent.persistence.StepStatus.READY,
-                                                retryCount = 0,
-                                            ),
-                                        )
-                                    }
-                                }
-                                orqenTaskStore.upsertTask(
-                                    task.copy(
-                                        pauseRequested = false,
-                                        status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                                        lastError = null,
-                                        executionLeaseOwner = null,
-                                        updatedAt = System.currentTimeMillis(),
-                                    ),
-                                )
-                            }
-                            syncTeamProfilesForProject(activeProj)
-                        }
-                        startTeamForegroundService(activeProj.name, "Resuming autonomous task $tid")
-                        serviceStarted = true
-                        val resumedResult = withContext(Dispatchers.IO) {
-                            autonomousSupervisorEngine.superviseTask(
-                                taskId = tid,
-                                team = team,
-                                parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
-                            )
-                        }
-                        if (resumedResult != null) {
-                            if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
-                                consecutiveAutoResumeCount = 0
-                                notifyTeamTaskCompleted(activeProj.name, formatTeamTaskCompletionNotifDetail(activeProj.name, resumedResult.title))
-                            }
-                            appendProjectTeamMessage(
-                                projectId = activeProj.id,
-                                chatId = targetChatId,
-                                senderSlot = AgentSlot.AGENT_1,
-                                senderName = agentNameFor(AgentSlot.AGENT_1),
-                                text = formatTeamTaskCompletionMessage(activeProj.name, resumedResult.title, resumedResult.taskId, resumedResult.status, resumedResult.lastError),
-                                messageType = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
-                                    GroupMessageType.COMPLETION_REPORT
-                                } else {
-                                    GroupMessageType.PROGRESS_UPDATE
-                                },
-                                workStatus = if (resumedResult.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) "Done" else null,
-                            )
-                        }
-                    } else {
-                        if (teamCycleJob === coroutineContext[kotlinx.coroutines.Job]) {
-                            teamCycleJob = null
-                        }
-                        _state.update {
-                            it.copy(
-                                teamIsRunning = false,
-                                teamIsPaused = false,
-                                runningTeamProjectId = null,
-                            )
-                        }
-                        startTeamWork(originChatId = targetChatId)
-                    }
-                } catch (cancel: kotlinx.coroutines.CancellationException) {
-                    throw cancel
-                } catch (err: Throwable) {
-                    android.util.Log.e("OrqenMainViewModel", "Resume AI Team failed for task $tid", err)
-                    val detail = err.message?.take(200) ?: err.javaClass.simpleName
-                    _state.update {
-                        it.copy(
-                            teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
-                            teamBannerMessage = "Resume AI Team failed",
-                            teamBannerDetail = detail,
-                            toastMessage = "Resume AI Team failed: $detail",
-                        )
-                    }
-                } finally {
-                    val isCurrentCycle = teamCycleJob === coroutineContext[kotlinx.coroutines.Job]
-                    if (isCurrentCycle) {
-                        teamCycleJob = null
-                        _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
-                    }
-                    if (serviceStarted) {
-                        stopTeamForegroundService()
-                    }
-                    if (isCurrentCycle) {
-                        maybeScheduleAutoResumeForProject(activeProj, tid, originChatId = targetChatId)
-                    }
-                }
+                executeResumedTaskCycle(
+                    activeProj = activeProj,
+                    tid = tid,
+                    targetChatId = targetChatId,
+                    allowFallbackToStartTeamWork = true,
+                )
             }
             return
         }
@@ -8863,13 +9001,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (refreshed.ownerStopRequested || refreshed.pauseRequested ||
                 refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED ||
                 refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED ||
-                refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED ||
-                _state.value.teamIsRunning || _state.value.teamIsPaused
+                refreshed.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED
             ) {
                 return@launch
             }
-            activeSupervisedTaskId = taskId
-            resumeTeamWork(originChatId = targetChatId)
+            tryAutoResumeTeamWork(
+                expectedProjectId = project.id,
+                taskId = taskId,
+                originChatId = targetChatId,
+                requireDashboard = true,
+                requireAutoResumeEnabled = true,
+                allowWhenPaused = false,
+                cancelPendingAutoResume = false,
+            )
         }
     }
 
@@ -11182,7 +11326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val runningId = _state.value.runningTeamProjectId
                 val isTeamBusy = _state.value.teamIsRunning ||
                     teamCycleJob?.isActive == true ||
-                    projectTeamChatRouter.hasActiveConfirmedStart()
+                    projectTeamChatRouter.hasActiveTeamExecution()
                 val canAutoStart = !isTeamBusy && (runningId == null || runningId == projectId)
                 if (canAutoStart) {
                     submitAutonomousTeamObjective(finalizedObjective, attachmentPaths = savedPaths, originChatId = targetChatId)
@@ -11602,7 +11746,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentState = _state.value
         val isTeamBusy = currentState.teamIsRunning ||
             teamCycleJob?.isActive == true ||
-            projectTeamChatRouter.hasActiveConfirmedStart()
+            projectTeamChatRouter.hasActiveTeamExecution()
         val runningProjectId = currentState.runningTeamProjectId
         val pending = projectTeamChatRouter.matchStartConfirmation(
             projectId = projectId,
@@ -11644,7 +11788,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (messageType != GroupMessageType.NORMAL) {
                 val isBusyNow = _state.value.teamIsRunning ||
                     teamCycleJob?.isActive == true ||
-                    projectTeamChatRouter.hasActiveConfirmedStart()
+                    projectTeamChatRouter.hasActiveTeamExecution()
                 if (isBusyNow) {
                     val toast = if (isThaiUiLanguage()) {
                         "AI Team กำลังเริ่มทำงานอยู่แล้วครับ"
@@ -11845,7 +11989,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val runningId = _state.value.runningTeamProjectId
         val isTeamBusy = _state.value.teamIsRunning ||
             teamCycleJob?.isActive == true ||
-            projectTeamChatRouter.hasActiveConfirmedStart()
+            projectTeamChatRouter.hasActiveTeamExecution()
         val canAutoStart = !isTeamBusy && (runningId == null || runningId == projectId) && projectId != null
         if (canAutoStart) {
             submitAutonomousTeamObjective(finalizedObjective, originChatId = targetChatId)
@@ -12058,44 +12202,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     explicitChatId = null,
                 )
             }
-            if (autoResumeJob?.isActive == true) {
-                autoResumeJob?.cancel()
-                autoResumeJob = null
-                consecutiveAutoResumeCount = 0
-                resumeTeamWork(originChatId = activeTaskChatId)
-                resumedTaskNow = true
-            } else if (!_state.value.teamIsRunning && !wokeWaitingLoop && activeProj != null) {
-                val resumableTaskId = withContext(Dispatchers.IO) {
-                    val resumableStatuses = setOf(
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.READY,
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.QUEUED,
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RECOVERING,
-                        com.jarves.mh.multiagent.persistence.PersistentTaskStatus.RUNNING,
-                    )
-                    val preferred = activeSupervisedTaskId?.let { orqenTaskStore.getTask(it) }?.takeIf { t ->
-                        t.projectId == activeProj.id &&
-                            !t.ownerStopRequested &&
-                            t.status in resumableStatuses &&
-                            (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
+            val hasPendingAutoResume = autoResumeJob?.isActive == true
+            if (!isTeamExecutionBusy() && activeProj != null && (hasPendingAutoResume || !wokeWaitingLoop)) {
+                val resumableTaskId = if (hasPendingAutoResume && !activeSupervisedTaskId.isNullOrBlank()) {
+                    activeSupervisedTaskId
+                } else {
+                    withContext(Dispatchers.IO) {
+                        findResumableTaskIdForProject(activeProj.id)
                     }
-                    (preferred ?: orqenTaskStore.listTasksForProject(activeProj.id).firstOrNull { t ->
-                        !t.ownerStopRequested &&
-                            t.status in resumableStatuses &&
-                            (t.status != com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED || !autonomousSupervisorEngine.isHardOwnerBlock(t))
-                    })?.taskId
                 }
                 if (resumableTaskId != null) {
-                    activeSupervisedTaskId = resumableTaskId
-                    consecutiveAutoResumeCount = 0
-                    val resumedChatId = resolveTaskChatIdOrActive(
-                        projectId = activeProj.id,
+                    resumedTaskNow = tryAutoResumeTeamWork(
+                        expectedProjectId = activeProj.id,
                         taskId = resumableTaskId,
-                        explicitChatId = activeTaskChatId,
+                        originChatId = null,
+                        requireDashboard = false,
+                        requireAutoResumeEnabled = false,
+                        allowWhenPaused = true,
+                        resetAutoResumeCounter = true,
                     )
-                    resumeTeamWork(originChatId = resumedChatId)
-                    resumedTaskNow = true
                 }
             }
 
