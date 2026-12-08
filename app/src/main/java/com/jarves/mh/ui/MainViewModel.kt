@@ -8164,7 +8164,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(activeProj.id))
         }
         if (nextDirective != null) {
-            projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id)
+            projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, nextDirective.chatId)
+            projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, capturedOriginChatId)
             _state.update { st ->
                 st.copy(
                     teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
@@ -9216,7 +9217,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 }
                         }
-                        projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id)
+                        projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
                         projectTeamChatRouter.clearDirectives(activeProj.id)
                         com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), result.taskId)
                         com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), activeProj.id)
@@ -11070,7 +11071,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     explicitInstruction = text,
                     attachmentPaths = savedPaths,
                 ).ifBlank { text }
-                projectTeamChatRouter.clearPendingStartConfirmation(projectId)
+                projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)
                 projectTeamChatRouter.enqueueDirective(projectId, targetChatId, finalizedObjective)
                 _state.update { st ->
                     st.copy(
@@ -11645,8 +11646,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             explicitInstruction = text,
         ).ifBlank { text }
 
-        // Explicit new task cancels any pending Start confirmation prompt for this project
-        projectId?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
+        // Explicit new task cancels any pending Start confirmation prompt only for this chat
+        if (projectId != null && targetChatId != null) {
+            projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)
+        }
         _state.update { st ->
             st.copy(
                 teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(

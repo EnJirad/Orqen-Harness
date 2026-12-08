@@ -756,9 +756,17 @@ class ProjectChatSessionAndNavigationTest {
         val postFnStart = mainVm.indexOf("fun postTeamChatMessage(")
         val confirmHelperCall = mainVm.indexOf("if (tryConfirmPendingStartTeamWork(projectId, targetChatId, text, type, ownerName))", startIndex = postFnStart)
         val normalBranchStart = mainVm.indexOf("if (type == GroupMessageType.NORMAL || ownerRoute == null || !ownerRoute.shouldCreateTask)", startIndex = postFnStart)
-        val clearPendingInPost = mainVm.indexOf("clearPendingStartConfirmation(it)", startIndex = postFnStart)
+        val clearPendingInPost = mainVm.indexOf("projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)", startIndex = postFnStart)
         assertTrue("postTeamChatMessage must exist", postFnStart > 0)
         assertTrue("postTeamChatMessage must check tryConfirmPendingStartTeamWork", confirmHelperCall > postFnStart)
+        assertTrue(
+            "postTeamChatMessage must clear pending confirmation strictly for (projectId, targetChatId)",
+            clearPendingInPost > postFnStart,
+        )
+        assertFalse(
+            "postTeamChatMessage must NOT clear pending confirmation by projectId alone",
+            mainVm.substring(postFnStart, clearPendingInPost + 120).contains("clearPendingStartConfirmation(it)"),
+        )
         assertTrue(
             "tryConfirmPendingStartTeamWork must run before the Chat Mode early return so typing โอเค/ทำต่อ in the originating chat confirms Start AI Team",
             confirmHelperCall < normalBranchStart,
@@ -766,6 +774,35 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(
             "tryConfirmPendingStartTeamWork must run before generic task send clears pending confirmation",
             confirmHelperCall < clearPendingInPost,
+        )
+
+        // postTeamChatMessageWithImages must also clear pending confirmation strictly for (projectId, targetChatId)
+        val postImgFnStart = mainVm.indexOf("fun postTeamChatMessageWithImages(")
+        val postImgFnEnd = mainVm.indexOf("private fun isActionableTaskIntent(", startIndex = postImgFnStart)
+        assertTrue("postTeamChatMessageWithImages must exist", postImgFnStart > 0 && postImgFnEnd > postImgFnStart)
+        val postImgBody = mainVm.substring(postImgFnStart, postImgFnEnd)
+        assertTrue(
+            "postTeamChatMessageWithImages must clear pending confirmation strictly for (projectId, targetChatId)",
+            postImgBody.contains("projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)"),
+        )
+        assertFalse(
+            "postTeamChatMessageWithImages must NOT clear pending confirmation by projectId alone",
+            postImgBody.contains("clearPendingStartConfirmation(projectId)"),
+        )
+
+        // startTeamWork (queued directive) and submitAutonomousTeamObjective (completion) must also scope clears by chat
+        assertTrue(
+            "startTeamWork queued directive branch must clear confirmation scoped by chat",
+            startPreLaunch.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, nextDirective.chatId)") &&
+                startPreLaunch.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, capturedOriginChatId)"),
+        )
+        assertFalse(
+            "startTeamWork queued directive branch must NOT clear confirmation by projectId alone",
+            startPreLaunch.contains("clearPendingStartConfirmation(activeProj.id)"),
+        )
+        assertTrue(
+            "submitAutonomousTeamObjective completion must clear confirmation scoped by targetChatId",
+            mainVm.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)"),
         )
     }
 
@@ -831,14 +868,27 @@ class ProjectChatSessionAndNavigationTest {
             ),
         )
 
-        // Clearing chat-A2 leaves chat-A1 and proj-B untouched
+        // Clearing chat-A2 (e.g. a new text or image task submitted in chat B) leaves chat-A1 and proj-B untouched,
+        // so returning to chat-A1 and replying with confirmation still succeeds
         router.clearPendingStartConfirmation("proj-A", "chat-A2")
         assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
         assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
+        val stillConfirmableAfterChatBTask = router.matchStartConfirmation(
+            projectId = "proj-A",
+            chatId = "chat-A1",
+            replyText = "โอเค ทำต่อเลย",
+            teamIsRunning = false,
+            runningProjectId = null,
+        )
+        assertEquals("chat-A1", stillConfirmableAfterChatBTask?.chatId)
+        assertEquals("Continue proj-A work", stillConfirmableAfterChatBTask?.proactiveObjective)
 
         // Clearing chat-A1 removes only proj-A's confirmation
         router.clearPendingStartConfirmation("proj-A", "chat-A1")
         assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
+        assertNull(
+            router.matchStartConfirmation("proj-A", "chat-A1", "โอเค ทำต่อเลย", teamIsRunning = false, runningProjectId = null),
+        )
         assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
 
         // Confirmation reply matching recognizes concise Thai/English confirmations
