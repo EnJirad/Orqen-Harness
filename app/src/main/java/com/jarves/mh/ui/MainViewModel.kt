@@ -10538,12 +10538,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             ""
                         }
+                        val pushedToGitHub = effectivePushTarget.effectiveUrls.isEmpty() ||
+                            effectivePushTarget.effectiveUrls.any {
+                                com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(it) != null
+                            }
                         _state.update {
                             it.copy(
                                 teamGitPushRunning = false,
                                 teamActiveProjectHasGitRemote = true,
                                 teamGitPushAuthPrompt = com.jarves.mh.multiagent.git.GitPushPromptState(),
-                                toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว$recoveredSuffix — กำลังรอบิ้ว APK บน GitHub Actions…",
+                                toastMessage = if (pushedToGitHub) {
+                                    "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว$recoveredSuffix — กำลังรอบิ้ว APK บน GitHub Actions…"
+                                } else {
+                                    "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว$recoveredSuffix"
+                                },
                             )
                         }
                         appendProjectTeamMessage(
@@ -10551,10 +10559,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
-                            text = "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้วและดาวน์โหลด APK ลงเครื่องให้อัตโนมัติ",
+                            text = if (pushedToGitHub) {
+                                "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้วและดาวน์โหลด APK ลงเครื่องให้อัตโนมัติ"
+                            } else {
+                                "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ"
+                            },
                             messageType = GroupMessageType.SYSTEM,
                         )
-                        startPostPushApkDelivery(project = project, commitSha = pushedSha, originChatId = targetChatId)
+                        if (pushedToGitHub) {
+                            startPostPushApkDelivery(
+                                project = project,
+                                commitSha = pushedSha,
+                                originChatId = targetChatId,
+                                pushedRemoteUrls = effectivePushTarget.effectiveUrls,
+                            )
+                        }
                     } else {
                         val (remoteClassification, diagnosticRemoteUrl) = com.jarves.mh.multiagent.git.GitHubCliGitAuth
                             .resolveFailureClassification(effectivePushTarget, sanitizedLog)
@@ -10666,7 +10685,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState()) }
     }
 
-    private fun startPostPushApkDelivery(project: Project, commitSha: String?, originChatId: String? = null) {
+    private fun startPostPushApkDelivery(
+        project: Project,
+        commitSha: String?,
+        originChatId: String? = null,
+        pushedRemoteUrls: List<String> = emptyList(),
+    ) {
         val targetChatId = resolveTargetTeamChatId(project.id, originChatId)
         lastApkDeliveryTarget = Triple(project, commitSha, targetChatId)
         apkDeliveryJob?.cancel()
@@ -10674,9 +10698,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val canonical = resolveTeamCanonicalWorkspace(project)
             val wsDir = canonical.hostDir
             val savedUrl = teamGitPrefs.getString("git_url_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
-            val repoSlug = com.jarves.mh.multiagent.engine.ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsDir)
-                ?: com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(savedUrl)
-                ?: return@launch
+            val repoSlug = if (pushedRemoteUrls.isNotEmpty()) {
+                pushedRemoteUrls.firstNotNullOfOrNull {
+                    com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(it)
+                } ?: return@launch
+            } else {
+                com.jarves.mh.multiagent.engine.ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsDir)
+                    ?: com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(savedUrl)
+                    ?: return@launch
+            }
 
             val ghCliToken = if (installer.isGitHubCliInstalled()) {
                 runCatching {

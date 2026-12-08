@@ -1,12 +1,16 @@
 package com.jarves.mh.multiagent.ui
 
+import com.jarves.mh.multiagent.engine.ApkDeliveryManager
 import com.jarves.mh.multiagent.git.GitHubCliGitAuth
 import com.jarves.mh.multiagent.git.GitPushAuthOutcome
 import com.jarves.mh.multiagent.git.GitPushDiagnostics
 import com.jarves.mh.multiagent.git.GitPushPromptState
 import com.jarves.mh.ui.GitHubAuthStatus
+import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -220,6 +224,107 @@ class GitHubPushAuthUiTest {
                 cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF
             }
             assertFalse("UI copy must not contain emojis: $text", hasEmoji)
+        }
+    }
+
+    @Test
+    fun authPromptDialogHonorsEffectivePushUrlOverFetchUrlForManualAndAutoPush() {
+        // Case 1: Effective pushurl is GitLab (even if fetch URL was GitHub) -> never show GitHub connect dialog.
+        val gitlabPushTarget = GitHubCliGitAuth.classifyEffectivePushUrls("https://gitlab.com/team/app.git\n")
+        val gitlabLog = "fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled"
+        val (gitlabClassification, gitlabUrl) = GitHubCliGitAuth.resolveFailureClassification(gitlabPushTarget, gitlabLog)
+        val gitlabDiagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(gitlabLog, remoteUrl = gitlabUrl)
+        val gitlabManualPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = false,
+            remoteClassification = gitlabClassification,
+            diagnosis = gitlabDiagnosis,
+            localCommitSha = "aaa1111",
+        )
+        assertEquals(GitPushAuthOutcome.NON_GITHUB_AUTH_FAILED, gitlabManualPrompt.outcome)
+        assertFalse(GitPushUiStateResolver.shouldShowAuthPromptDialog(gitlabManualPrompt))
+
+        // Case 2: Effective pushurl is GitHub HTTPS (even if fetch URL was SSH/GitLab) -> manual prompts, Auto-Push does not.
+        val githubPushTarget = GitHubCliGitAuth.classifyEffectivePushUrls("https://github.com/EnJirad/Orqen-Harness.git\n")
+        val ghLog = GitPushDiagnostics.MARKER_GITHUB_AUTH_REQUIRED
+        val (ghClassification, ghUrl) = GitHubCliGitAuth.resolveFailureClassification(githubPushTarget, ghLog)
+        val ghDiagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(ghLog, remoteUrl = ghUrl)
+        val ghManualPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = false,
+            remoteClassification = ghClassification,
+            diagnosis = ghDiagnosis,
+            localCommitSha = "bbb2222",
+        )
+        val ghAutoPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = true,
+            remoteClassification = ghClassification,
+            diagnosis = ghDiagnosis,
+            localCommitSha = "bbb2222",
+        )
+        assertTrue(GitPushUiStateResolver.shouldShowAuthPromptDialog(ghManualPrompt))
+        assertFalse(GitPushUiStateResolver.shouldShowAuthPromptDialog(ghAutoPrompt))
+        assertTrue(ghAutoPrompt.localCommitPreserved)
+
+        // Case 3: Mixed GitHub + GitLab pushurls failing on GitLab -> never show GitHub connect dialog.
+        val mixedTarget = GitHubCliGitAuth.classifyEffectivePushUrls(
+            "https://github.com/EnJirad/Orqen-Harness.git\nhttps://gitlab.com/team/mirror.git\n",
+        )
+        val (mixedClassification, mixedUrl) = GitHubCliGitAuth.resolveFailureClassification(mixedTarget, gitlabLog)
+        val mixedDiagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(gitlabLog, remoteUrl = mixedUrl)
+        val mixedPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = false,
+            remoteClassification = mixedClassification,
+            diagnosis = mixedDiagnosis,
+            localCommitSha = "ccc3333",
+        )
+        assertEquals(GitPushAuthOutcome.NON_GITHUB_AUTH_FAILED, mixedPrompt.outcome)
+        assertFalse(GitPushUiStateResolver.shouldShowAuthPromptDialog(mixedPrompt))
+    }
+
+    @Test
+    fun apkDeliveryWorkspaceDetectionPrefersOriginPushUrlOverFetchUrl() {
+        val root = Files.createTempDirectory("orqen-apk-pushurl-test").toFile()
+        try {
+            // 1. Fetch is GitLab, pushurl is GitHub -> detects GitHub push target.
+            val wsGhPush = File(root, "ws-gh-push").apply { File(this, ".git").mkdirs() }
+            File(wsGhPush, ".git/config").writeText(
+                """
+                [core]
+                    repositoryformatversion = 0
+                [remote "origin"]
+                    url = https://gitlab.com/team/app.git
+                    pushurl = https://github.com/EnJirad/PushTarget.git
+                """.trimIndent() + "\n",
+            )
+            val ghCoords = ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsGhPush)
+            assertEquals("EnJirad", ghCoords?.owner)
+            assertEquals("PushTarget", ghCoords?.repo)
+
+            // 2. Fetch is GitHub, pushurl is GitLab -> returns null (does not poll fetch repo).
+            val wsNonGhPush = File(root, "ws-nongh-push").apply { File(this, ".git").mkdirs() }
+            File(wsNonGhPush, ".git/config").writeText(
+                """
+                [core]
+                    repositoryformatversion = 0
+                [remote "origin"]
+                    url = https://github.com/EnJirad/FetchOnly.git
+                    pushurl = https://gitlab.com/team/app.git
+                """.trimIndent() + "\n",
+            )
+            assertNull(ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsNonGhPush))
+
+            // 3. Standard GitHub origin with no pushurl -> detects GitHub repo.
+            val wsStandard = File(root, "ws-standard").apply { File(this, ".git").mkdirs() }
+            File(wsStandard, ".git/config").writeText(
+                """
+                [remote "origin"]
+                    url = https://github.com/EnJirad/Orqen-Harness.git
+                """.trimIndent() + "\n",
+            )
+            val stdCoords = ApkDeliveryManager.detectGitHubRepoFromWorkspace(wsStandard)
+            assertEquals("EnJirad", stdCoords?.owner)
+            assertEquals("Orqen-Harness", stdCoords?.repo)
+        } finally {
+            root.deleteRecursively()
         }
     }
 }

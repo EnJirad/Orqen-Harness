@@ -469,12 +469,41 @@ class ApkDeliveryManager(
             val configFile = File(workspaceDir, ".git/config")
             if (!configFile.isFile) return null
             val text = runCatching { configFile.readText() }.getOrDefault("")
-            val url = text.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("url =", ignoreCase = true) && it.contains("github", ignoreCase = true) }
-                ?.substringAfter("url =", "")
-                ?.trim()
-            return url?.let { parseGitHubRepoSlug(it) }
+
+            var inOriginRemote = false
+            var sawOriginRemote = false
+            val originPushUrls = mutableListOf<String>()
+            val originFetchUrls = mutableListOf<String>()
+            val fallbackPushUrls = mutableListOf<String>()
+            val fallbackFetchUrls = mutableListOf<String>()
+
+            for (rawLine in text.lineSequence()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+                if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+                    inOriginRemote = trimmed.equals("[remote \"origin\"]", ignoreCase = true)
+                    if (inOriginRemote) sawOriginRemote = true
+                    continue
+                }
+                val eqIdx = trimmed.indexOf('=')
+                if (eqIdx <= 0) continue
+                val key = trimmed.substring(0, eqIdx).trim().lowercase()
+                val value = trimmed.substring(eqIdx + 1).trim()
+                if (value.isBlank()) continue
+                when (key) {
+                    "pushurl" -> if (inOriginRemote) originPushUrls += value else fallbackPushUrls += value
+                    "url" -> if (inOriginRemote) originFetchUrls += value else fallbackFetchUrls += value
+                }
+            }
+
+            if (sawOriginRemote) {
+                if (originPushUrls.isNotEmpty()) {
+                    return originPushUrls.firstNotNullOfOrNull { parseGitHubRepoSlug(it) }
+                }
+                return originFetchUrls.firstNotNullOfOrNull { parseGitHubRepoSlug(it) }
+            }
+            return fallbackPushUrls.firstNotNullOfOrNull { parseGitHubRepoSlug(it) }
+                ?: fallbackFetchUrls.firstNotNullOfOrNull { parseGitHubRepoSlug(it) }
         }
 
         /** Accepts `owner/repo`, an HTTPS clone URL, an SSH remote, or a GitHub web URL. */
