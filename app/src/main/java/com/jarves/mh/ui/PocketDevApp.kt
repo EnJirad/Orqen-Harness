@@ -2907,8 +2907,15 @@ private fun RootScreenHost(
                                 onSaveTeamFileCopy = viewModel::saveTeamWorkspaceFileCopy,
                                 onShareTeamFile = viewModel::shareTeamWorkspaceFile,
                                 onDownloadTeamZip = viewModel::downloadTeamWorkspaceZip,
-                                initialChatDraft = viewModel.loadTeamChatDraft(activeTeamProj.id, state.activeTeamChatId),
-                                onChatDraftChanged = { draft -> viewModel.saveTeamChatDraft(activeTeamProj.id, draft, conversationId = state.activeTeamChatId) },
+                                initialChatDraft = state.activeTeamChatId?.let { cid ->
+                                    viewModel.loadTeamChatDraft(activeTeamProj.id, cid)
+                                }.orEmpty(),
+                                onChatDraftChanged = { draft ->
+                                    val cid = state.activeTeamChatId
+                                    if (!cid.isNullOrBlank()) {
+                                        viewModel.saveTeamChatDraft(activeTeamProj.id, draft, conversationId = cid)
+                                    }
+                                },
                                 onStartImplementation = {
                                     viewModel.postTeamChatMessage(
                                         text = "Start building this based on our finalized discussion.",
@@ -2984,57 +2991,78 @@ private fun RootScreenHost(
                             onClearEvents = viewModel::clearTeamCollaborationEvents,
                             onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },
                         )
-                        TeamScreenMode.GROUP_CHAT -> CentralGroupChatScreen(
-                            teamName = state.activeTeamProject?.name ?: "ORQEN AI Team",
-                            messages = state.teamGroupMessages,
-                            agents = state.teamAgents,
-                            agentLiveLogs = state.teamAgentLiveLogs,
-                            isTeamRunning = state.teamIsRunning,
-                            teamBannerHealth = state.teamBannerHealth,
-                            teamBannerMessage = state.teamBannerMessage,
-                            teamBannerDetail = state.teamBannerDetail,
-                            ownerName = state.ownerDisplayName,
-                            typingAgentName = state.teamTypingAgentName,
-                            typingAgentSlot = state.teamTypingAgentSlot,
-                            typingAgents = state.teamTypingAgents,
-                            streamingAgentName = state.teamStreamingAgentName,
-                            streamingAgentSlot = state.teamStreamingAgentSlot,
-                            streamingText = state.teamStreamingText,
-                            awaitingStartConfirmation = state.teamAwaitingStartConfirmation,
-                            pendingDirectivesCount = state.teamPriorityDirectivesCount,
-                            onClearChat = viewModel::clearTeamChat,
-                            chatSessions = state.teamChatSessions,
-                            activeChatId = state.activeTeamChatId,
-                            onNewChat = viewModel::createNewTeamChat,
-                            onSelectChat = viewModel::switchTeamChat,
-                            draftConversationKey = "team:${state.activeTeamProject?.id.orEmpty()}:${state.activeTeamChatId.orEmpty()}",
-                            initialDraftText = viewModel.loadTeamChatDraft(state.activeTeamProject?.id, state.activeTeamChatId),
-                            onDraftTextChanged = { draft -> viewModel.saveTeamChatDraft(state.activeTeamProject?.id, draft, conversationId = state.activeTeamChatId) },
-                            hasGitRemote = state.teamActiveProjectHasGitRemote,
-                            gitPushRunning = state.teamGitPushRunning,
-                            parallelSwarmEnabled = state.teamParallelSwarmEnabled,
-                            onToggleParallelSwarm = viewModel::setTeamParallelSwarmEnabled,
-                            onPushToGit = { url, apiKey -> viewModel.pushTeamProjectToGit(url, apiKey) },
-                            onInstallApk = viewModel::installTeamApk,
-                            onStartImplementation = {
-                                viewModel.postTeamChatMessage(
-                                    text = "Start building this based on our finalized discussion.",
-                                    type = com.jarves.mh.multiagent.chat.GroupMessageType.TASK_ASSIGNMENT,
-                                    targetSlot = null,
-                                    chatId = state.activeTeamChatId,
-                                )
-                            },
-                            onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
-                            onOpenLiveVoice = onOpenLiveVoice,
-                            onSendMessageWithImages = { text, type, targetSlot, uris ->
-                                viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris, chatId = state.activeTeamChatId)
-                            },
-                            onSendMessage = { text, type, targetSlot ->
-                                viewModel.postTeamChatMessage(text, type, targetSlot, chatId = state.activeTeamChatId)
-                            },
-                            onExitProject = { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) },
-                            onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },
-                        )
+                        TeamScreenMode.GROUP_CHAT -> {
+                            val standaloneProjId = state.activeTeamProject?.id
+                            val standaloneChatId = state.activeTeamChatId
+                            val standaloneListState = rememberSaveable(
+                                standaloneProjId,
+                                standaloneChatId,
+                                saver = LazyListState.Saver,
+                            ) { LazyListState() }
+                            var standaloneInitialScrollDone by rememberSaveable(standaloneProjId, standaloneChatId) {
+                                mutableStateOf(false)
+                            }
+                            CentralGroupChatScreen(
+                                teamName = state.activeTeamProject?.name ?: "ORQEN AI Team",
+                                messages = state.teamGroupMessages,
+                                agents = state.teamAgents,
+                                agentLiveLogs = state.teamAgentLiveLogs,
+                                isTeamRunning = state.teamIsRunning,
+                                teamBannerHealth = state.teamBannerHealth,
+                                teamBannerMessage = state.teamBannerMessage,
+                                teamBannerDetail = state.teamBannerDetail,
+                                ownerName = state.ownerDisplayName,
+                                typingAgentName = state.teamTypingAgentName,
+                                typingAgentSlot = state.teamTypingAgentSlot,
+                                typingAgents = state.teamTypingAgents,
+                                streamingAgentName = state.teamStreamingAgentName,
+                                streamingAgentSlot = state.teamStreamingAgentSlot,
+                                streamingText = state.teamStreamingText,
+                                awaitingStartConfirmation = state.teamAwaitingStartConfirmation,
+                                pendingDirectivesCount = state.teamPriorityDirectivesCount,
+                                listState = standaloneListState,
+                                initialScrollDone = standaloneInitialScrollDone,
+                                onInitialScrollDone = { standaloneInitialScrollDone = true },
+                                onClearChat = viewModel::clearTeamChat,
+                                chatSessions = state.teamChatSessions,
+                                activeChatId = standaloneChatId,
+                                onNewChat = viewModel::createNewTeamChat,
+                                onSelectChat = viewModel::switchTeamChat,
+                                draftConversationKey = "team:${standaloneProjId.orEmpty()}:${standaloneChatId.orEmpty()}",
+                                initialDraftText = if (!standaloneProjId.isNullOrBlank() && !standaloneChatId.isNullOrBlank()) {
+                                    viewModel.loadTeamChatDraft(standaloneProjId, standaloneChatId)
+                                } else "",
+                                onDraftTextChanged = { draft ->
+                                    if (!standaloneProjId.isNullOrBlank() && !standaloneChatId.isNullOrBlank()) {
+                                        viewModel.saveTeamChatDraft(standaloneProjId, draft, conversationId = standaloneChatId)
+                                    }
+                                },
+                                hasGitRemote = state.teamActiveProjectHasGitRemote,
+                                gitPushRunning = state.teamGitPushRunning,
+                                parallelSwarmEnabled = state.teamParallelSwarmEnabled,
+                                onToggleParallelSwarm = viewModel::setTeamParallelSwarmEnabled,
+                                onPushToGit = { url, apiKey -> viewModel.pushTeamProjectToGit(url, apiKey) },
+                                onInstallApk = viewModel::installTeamApk,
+                                onStartImplementation = {
+                                    viewModel.postTeamChatMessage(
+                                        text = "Start building this based on our finalized discussion.",
+                                        type = com.jarves.mh.multiagent.chat.GroupMessageType.TASK_ASSIGNMENT,
+                                        targetSlot = null,
+                                        chatId = standaloneChatId,
+                                    )
+                                },
+                                onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
+                                onOpenLiveVoice = onOpenLiveVoice,
+                                onSendMessageWithImages = { text, type, targetSlot, uris ->
+                                    viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris, chatId = standaloneChatId)
+                                },
+                                onSendMessage = { text, type, targetSlot ->
+                                    viewModel.postTeamChatMessage(text, type, targetSlot, chatId = standaloneChatId)
+                                },
+                                onExitProject = { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) },
+                                onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },
+                            )
+                        }
                         TeamScreenMode.PRIVATE_CHAT -> {
                             val slot = state.activePrivateSlot ?: AgentSlot.AGENT_1
                             val agentState = state.teamAgents.firstOrNull { it.config.slot == slot }
@@ -3045,7 +3073,7 @@ private fun RootScreenHost(
                                 agentState = agentState,
                                 messages = state.teamGroupMessages.filter { it.senderSlot == slot || it.text.contains("@${slot.defaultName}") || it.text.contains("@${agentState.config.name}") },
                                 onSendMessage = { text ->
-                                    viewModel.postTeamChatMessage(text, GroupMessageType.NORMAL, slot)
+                                    viewModel.postTeamChatMessage(text, GroupMessageType.NORMAL, slot, chatId = state.activeTeamChatId)
                                 },
                                 onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },
                             )

@@ -5131,9 +5131,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextActive = if (_state.value.activeTeamProject?.id == project.id) updated.firstOrNull() else _state.value.activeTeamProject
         preferences.saveTeamProjects(updated)
         preferences.activeTeamProjectId = nextActive?.id
-        _state.update { it.copy(teamProjects = updated, activeTeamProject = nextActive) }
+        _state.update {
+            it.copy(
+                teamProjects = updated,
+                activeTeamProject = nextActive,
+                teamChatSessions = if (nextActive == null) emptyList() else it.teamChatSessions,
+                activeTeamChatId = if (nextActive == null) null else it.activeTeamChatId,
+                teamGroupMessages = if (nextActive == null) emptyList() else it.teamGroupMessages,
+            )
+        }
         if (nextActive != null && nextActive.id != project.id && _state.value.activeTeamProject?.id == nextActive.id) {
             selectTeamProject(nextActive)
+        } else if (nextActive == null) {
+            syncActiveChatTypingUiState()
         }
     }
 
@@ -8123,12 +8133,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         teamCycleJob = viewModelScope.launch {
             val supName = agentNameFor(AgentSlot.AGENT_1)
             val ownerName = effectiveOwnerName()
-            _state.update {
-                it.copy(
-                    teamTypingAgentName = supName,
-                    teamTypingAgentSlot = AgentSlot.AGENT_1,
-                )
-            }
+            val targetChatId = resolveTargetTeamChatId(activeProj.id)
+            val inspectTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
+                projectId = activeProj.id,
+                chatId = targetChatId,
+                agentSlot = AgentSlot.AGENT_1,
+            )
+            projectChatTypingTracker.markTyping(inspectTarget, supName)
+            syncActiveChatTypingUiState()
             try {
                 val (pendingTasks, workspaceFiles) = withContext(Dispatchers.IO) {
                     val allTasks = runCatching { orqenTaskStore.listTasksForProject(activeProj.id) }.getOrDefault(emptyList())
@@ -8178,6 +8190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     appendProjectTeamMessage(
                         projectId = activeProj.id,
+                        chatId = targetChatId,
                         senderSlot = AgentSlot.AGENT_1,
                         senderName = supName,
                         text = emptyPrompt,
@@ -8217,6 +8230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 appendProjectTeamMessage(
                     projectId = activeProj.id,
+                    chatId = targetChatId,
                     senderSlot = AgentSlot.AGENT_1,
                     senderName = supName,
                     text = reportText,
@@ -8238,7 +8252,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                projectChatTypingTracker.clearTyping(inspectTarget)
+                syncActiveChatTypingUiState()
             }
         }
     }
@@ -8247,6 +8262,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pending = pendingStartConfirmation ?: return
         if (pending.projectId != projectId) return
         val activeProj = _state.value.teamProjects.firstOrNull { it.id == projectId } ?: _state.value.activeTeamProject ?: return
+        val targetChatId = resolveTargetTeamChatId(activeProj.id)
+        activeTeamTaskChatIds[activeProj.id] = targetChatId
         pendingStartConfirmation = null
         _state.update { it.copy(teamAwaitingStartConfirmation = false) }
 
@@ -8258,22 +8275,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var serviceStarted = false
             val supName = agentNameFor(AgentSlot.AGENT_1)
             val ownerName = effectiveOwnerName()
+            val confirmTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
+                projectId = activeProj.id,
+                chatId = targetChatId,
+                agentSlot = AgentSlot.AGENT_1,
+            )
             try {
-                _state.update {
-                    it.copy(
-                        teamTypingAgentName = supName,
-                        teamTypingAgentSlot = AgentSlot.AGENT_1,
-                    )
-                }
+                projectChatTypingTracker.markTyping(confirmTarget, supName)
+                syncActiveChatTypingUiState()
                 delay(240L)
                 appendProjectTeamMessage(
                     projectId = activeProj.id,
+                    chatId = targetChatId,
                     senderSlot = AgentSlot.AGENT_1,
                     senderName = supName,
                     text = "รับทราบครับ $ownerName! ผมจะสั่งการและกระจายงานให้ทีมดำเนินการต่อทันทีครับ",
                     messageType = GroupMessageType.TASK_ASSIGNMENT,
                 )
-                _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                projectChatTypingTracker.clearTyping(confirmTarget)
+                syncActiveChatTypingUiState()
 
                 ensureSupervisorSnapshotCollector()
                 val team = withContext(Dispatchers.IO) {
@@ -8335,6 +8355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _state.update { it.copy(activeSupervisedTaskId = result.taskId) }
                         appendProjectTeamMessage(
                             projectId = activeProj.id,
+                            chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = supName,
                             text = formatTeamTaskCompletionMessage(activeProj.name, result.title, result.taskId, result.status, result.lastError),
@@ -8360,6 +8381,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             onTaskFinished = { finished ->
                                 appendProjectTeamMessage(
                                     projectId = activeProj.id,
+                                    chatId = targetChatId,
                                     senderSlot = AgentSlot.AGENT_1,
                                     senderName = supName,
                                     text = formatTeamTaskCompletionMessage(activeProj.name, finished.title, finished.taskId, finished.status, finished.lastError),
@@ -8392,7 +8414,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null, teamTypingAgentName = null, teamTypingAgentSlot = null) }
+                projectChatTypingTracker.clearTyping(confirmTarget)
+                _state.update { it.copy(teamIsRunning = false, runningTeamProjectId = null) }
+                syncActiveChatTypingUiState()
                 updateAgentActivities(ActivityType.WAITING)
                 if (serviceStarted) {
                     stopTeamForegroundService()
@@ -9422,12 +9446,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        _state.update {
-            it.copy(
-                teamTypingAgentName = spv.config.name,
-                teamTypingAgentSlot = spv.config.slot,
-            )
-        }
+        val briefingTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
+            projectId = project.id,
+            chatId = targetChatId,
+            agentSlot = spv.config.slot,
+        )
+        projectChatTypingTracker.markTyping(briefingTarget, spv.config.name)
+        syncActiveChatTypingUiState()
         if (phase == "START_AND_PLAN") {
             updateAgentActivity(AgentSlot.AGENT_1, ActivityType.ANALYZING, project.name, "กำลังวิเคราะห์โปรเจกต์และวางแผนงาน")
         }
@@ -9470,7 +9495,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (_: Throwable) {
             null
         } finally {
-            _state.update { it.copy(teamTypingAgentName = null, teamTypingAgentSlot = null) }
+            projectChatTypingTracker.clearTyping(briefingTarget)
+            syncActiveChatTypingUiState()
         }
     }
 

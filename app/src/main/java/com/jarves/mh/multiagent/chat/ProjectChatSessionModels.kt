@@ -20,9 +20,9 @@ data class ProjectChatSessionKey(
 
     /**
      * Draft storage key segment inside [com.jarves.mh.data.ChatDraftStore] so each chat
-     * inside a project keeps its own unsent input draft.
+     * inside a project keeps its own unsent input draft without colliding with `:` delimiters.
      */
-    fun toDraftConversationId(): String = "chat:$chatId"
+    fun toDraftConversationId(): String = "chat_${sanitizeSegment(chatId)}"
 
     /**
      * Deterministic, chat-isolated AI session identifier passed to [com.jarves.mh.runtime.TeamAgentRunner]

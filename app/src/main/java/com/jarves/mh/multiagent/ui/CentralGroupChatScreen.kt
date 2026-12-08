@@ -156,29 +156,34 @@ fun CentralGroupChatScreen(
             ),
         )
     }
-    var selectedType by remember { mutableStateOf(GroupMessageType.NORMAL) }
-    var targetSlot by remember { mutableStateOf<AgentSlot?>(null) }
-    var selectedImageUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var selectedType by remember(draftConversationKey) { mutableStateOf(GroupMessageType.NORMAL) }
+    var targetSlot by remember(draftConversationKey) { mutableStateOf<AgentSlot?>(null) }
+    var selectedImageUris by remember(draftConversationKey) { mutableStateOf<List<Uri>>(emptyList()) }
 
     // Phase 9: Debounced autosave + immediate lifecycle flush (ON_PAUSE/ON_STOP + onDispose)!
-    val latestInputText by rememberUpdatedState(inputValue.text)
+    // Scoped strictly to `draftConversationKey` so switching chats or starting a New Chat flushes
+    // the outgoing conversation's own draft and never overwrites it with the incoming chat's draft.
+    val conversationDraftTextRef = remember(draftConversationKey) { mutableStateOf(initialDraftText) }
+    conversationDraftTextRef.value = inputValue.text
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(draftConversationKey, inputValue.text) {
         delay(220L)
         onDraftTextChanged(inputValue.text)
     }
     DisposableEffect(draftConversationKey, lifecycleOwner) {
+        val saveDraftForConversation = onDraftTextChanged
+        val draftRefForConversation = conversationDraftTextRef
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
                 event == androidx.lifecycle.Lifecycle.Event.ON_STOP
             ) {
-                onDraftTextChanged(latestInputText)
+                saveDraftForConversation(draftRefForConversation.value)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            onDraftTextChanged(latestInputText)
+            saveDraftForConversation(draftRefForConversation.value)
         }
     }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -188,7 +193,7 @@ fun CentralGroupChatScreen(
     var showGitPushDialog by remember { mutableStateOf(false) }
     var gitPushUrlInput by remember { mutableStateOf("") }
     var gitPushApiKeyInput by remember { mutableStateOf("") }
-    var pendingUserSendScroll by remember { mutableStateOf(false) }
+    var pendingUserSendScroll by remember(draftConversationKey) { mutableStateOf(false) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) {
             selectedImageUris = (selectedImageUris + uris).distinct().take(3)
@@ -250,7 +255,7 @@ fun CentralGroupChatScreen(
         )
     }
     val totalItems = messages.size + workingAgents.size + (if (hasStreaming) 1 else 0) + visibleThinkingAgents.size
-    var prevTotalCount by remember { mutableIntStateOf(totalItems) }
+    var prevTotalCount by remember(draftConversationKey) { mutableIntStateOf(totalItems) }
 
     val followDistancePx = with(LocalDensity.current) { 48.dp.roundToPx() }
     val isPinnedToBottom by remember(listState, followDistancePx) {
@@ -558,8 +563,22 @@ fun CentralGroupChatScreen(
             TopAppBar(
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
+                    val activeSessionTitle = remember(chatSessions, activeChatId) {
+                        chatSessions.firstOrNull { it.chatId == activeChatId }?.title?.trim().orEmpty()
+                    }
+                    val headerTitle = if (activeSessionTitle.isNotBlank()) {
+                        "$teamName · $activeSessionTitle"
+                    } else {
+                        "$teamName · ${stringResource(R.string.team_group_chat)}"
+                    }
                     Column {
-                        Text("$teamName · ${stringResource(R.string.team_group_chat)}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(participantSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },

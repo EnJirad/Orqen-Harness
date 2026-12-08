@@ -1,5 +1,8 @@
 package com.jarves.mh.multiagent.chat
 
+import com.jarves.mh.data.ChatDraftStore
+import com.jarves.mh.data.DraftChatMode
+import com.jarves.mh.multiagent.collab.SpvModePolicy
 import com.jarves.mh.multiagent.model.AgentConfig
 import com.jarves.mh.multiagent.model.AgentRole
 import com.jarves.mh.multiagent.model.AgentRoleType
@@ -418,5 +421,189 @@ class ProjectChatSessionAndNavigationTest {
             }
             assertFalse("Must not contain emojis: $text", hasEmoji)
         }
+    }
+
+    @Test
+    fun perChatDraftsStayStrictlyIsolatedAcrossChatsAndRestartsWithoutDelimiterCollision() {
+        val draftFile = File(tempFolder.newFolder("per_chat_drafts"), "orqen_chat_drafts.json")
+        val store = ChatDraftStore(storageFile = draftFile)
+        val projectId = "proj-drafts"
+
+        val chat1KeyObj = ProjectChatSessionKey(projectId, "chat-111111")
+        val chat2KeyObj = ProjectChatSessionKey(projectId, "chat-222222")
+        val conv1 = chat1KeyObj.toDraftConversationId()
+        val conv2 = chat2KeyObj.toDraftConversationId()
+        assertFalse("Draft conversation ID must not contain ':' delimiter", conv1.contains(':'))
+        assertFalse("Draft conversation ID must not contain ':' delimiter", conv2.contains(':'))
+
+        val key1 = store.teamProjectKey(projectId, conv1)
+        val key2 = store.teamProjectKey(projectId, conv2)
+        assertNotEquals(key1, key2)
+
+        assertTrue(
+            store.saveDraft(
+                conversationKey = key1,
+                text = "Unsent draft belonging strictly to chat 1",
+                projectId = projectId,
+                conversationId = conv1,
+                mode = DraftChatMode.TEAM_CHAT,
+            ),
+        )
+        assertTrue(
+            store.saveDraft(
+                conversationKey = key2,
+                text = "Unsent draft belonging strictly to chat 2",
+                projectId = projectId,
+                conversationId = conv2,
+                mode = DraftChatMode.TEAM_CHAT,
+            ),
+        )
+
+        // Simulate app restart and confirm both per-chat drafts reload with clean metadata
+        val reloaded = ChatDraftStore(storageFile = draftFile)
+        val rec1 = reloaded.getDraft(key1)
+        val rec2 = reloaded.getDraft(key2)
+        assertEquals("Unsent draft belonging strictly to chat 1", rec1?.text)
+        assertEquals(projectId, rec1?.projectId)
+        assertEquals(conv1, rec1?.conversationId)
+        assertEquals(DraftChatMode.TEAM_CHAT.name, rec1?.mode)
+
+        assertEquals("Unsent draft belonging strictly to chat 2", rec2?.text)
+        assertEquals(projectId, rec2?.projectId)
+        assertEquals(conv2, rec2?.conversationId)
+        assertEquals(DraftChatMode.TEAM_CHAT.name, rec2?.mode)
+
+        // Sending in Chat 2 clears ONLY Chat 2's draft; Chat 1's draft remains intact
+        reloaded.clearDraft(key2)
+        assertEquals("", reloaded.getDraftText(key2))
+        assertEquals("Unsent draft belonging strictly to chat 1", reloaded.getDraftText(key1))
+    }
+
+    @Test
+    fun subsequentTurnsInNewChatIncludeOnlyNewChatHistoryAndTaskSynthesisStaysScoped() {
+        val root = tempFolder.newFolder("sessions_multi_turn")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val projectId = "proj-scope"
+
+        val chat1Id = store.ensureInitialized(projectId, nowMillis = 1_000L).activeChatId
+        store.appendMessage(
+            projectId = projectId,
+            chatId = chat1Id,
+            message = GroupChatMessage(
+                id = "c1-u1",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "CHAT1_ONLY_FEATURE: payments webhook retry",
+                timestamp = 1_100L,
+            ),
+        )
+        store.appendMessage(
+            projectId = projectId,
+            chatId = chat1Id,
+            message = GroupChatMessage(
+                id = "c1-a1",
+                senderSlot = AgentSlot.AGENT_1,
+                senderName = "SPV",
+                isUser = false,
+                text = "CHAT1_ONLY_PLAN: add exponential backoff for webhooks",
+                timestamp = 1_200L,
+            ),
+        )
+
+        // Start a brand-new chat and exchange 2 turns
+        val chat2Id = store.createNewChat(projectId, nowMillis = 2_000L).activeChatId
+        store.appendMessage(
+            projectId = projectId,
+            chatId = chat2Id,
+            message = GroupChatMessage(
+                id = "c2-u1",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "CHAT2_FEATURE: add dark mode toggle",
+                timestamp = 2_100L,
+            ),
+        )
+        store.appendMessage(
+            projectId = projectId,
+            chatId = chat2Id,
+            message = GroupChatMessage(
+                id = "c2-a1",
+                senderSlot = AgentSlot.AGENT_1,
+                senderName = "SPV",
+                isUser = false,
+                text = "CHAT2_PLAN: persist theme mode in preferences",
+                timestamp = 2_200L,
+            ),
+        )
+        val secondUserMsg = GroupChatMessage(
+            id = "c2-u2",
+            senderSlot = null,
+            senderName = "En",
+            isUser = true,
+            text = "Also support system default theme",
+            timestamp = 2_300L,
+        )
+        store.appendMessage(projectId, chat2Id, secondUserMsg)
+
+        val spv = testSupervisorAgent()
+        val chat2Msgs = store.getMessages(projectId, chat2Id)
+        val turn2Prompt = ProjectChatContextAssembler.buildChatConsultationPrompt(
+            projectId = projectId,
+            chatId = chat2Id,
+            responder = spv,
+            enabledAgents = listOf(spv),
+            ownerName = "En",
+            userMessage = secondUserMsg.text,
+            chatMessages = chat2Msgs,
+            currentUserMessageId = secondUserMsg.id,
+        )
+        assertTrue(turn2Prompt.contains("CHAT2_FEATURE: add dark mode toggle"))
+        assertTrue(turn2Prompt.contains("CHAT2_PLAN: persist theme mode in preferences"))
+        assertFalse(turn2Prompt.contains("CHAT1_ONLY_FEATURE"))
+        assertFalse(turn2Prompt.contains("CHAT1_ONLY_PLAN"))
+
+        // Synthesizing an autonomous task objective from Chat 2 also contains zero Chat 1 messages
+        val objective = SpvModePolicy.buildObjectiveFromDiscussion(
+            recentMessages = chat2Msgs,
+            explicitInstruction = "Start building this based on our finalized discussion.",
+        )
+        assertTrue(objective.contains("CHAT2_FEATURE"))
+        assertFalse(objective.contains("CHAT1_ONLY_FEATURE"))
+        assertFalse(objective.contains("CHAT1_ONLY_PLAN"))
+    }
+
+    @Test
+    fun bothProjectChatEntryPointsWireConversationSelectionDraftsAndScopedSends() {
+        val repoRoot = listOf(File("."), File("..")).firstOrNull { File(it, "app/src/main/java").isDirectory }
+        if (repoRoot == null) return
+
+        val pocketDevApp = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/PocketDevApp.kt").readText()
+        val groupChatScreen = File(repoRoot, "app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt").readText()
+
+        // Both TeamScreenMode.DASHBOARD (TeamWorkspaceScreen) and TeamScreenMode.GROUP_CHAT (CentralGroupChatScreen)
+        // must wire session list, active chat ID, New Chat, Chat History switch, per-chat drafts, and chatId-scoped sends.
+        assertTrue(pocketDevApp.contains("chatSessions = state.teamChatSessions"))
+        assertTrue(pocketDevApp.contains("onNewChat = viewModel::createNewTeamChat"))
+        assertTrue(pocketDevApp.contains("onSelectChat = viewModel::switchTeamChat"))
+        assertEquals(
+            "Both TeamWorkspaceScreen and standalone CentralGroupChatScreen must wire onNewChat",
+            2,
+            Regex("onNewChat\\s*=\\s*viewModel::createNewTeamChat").findAll(pocketDevApp).count(),
+        )
+        assertEquals(
+            "Both TeamWorkspaceScreen and standalone CentralGroupChatScreen must wire onSelectChat",
+            2,
+            Regex("onSelectChat\\s*=\\s*viewModel::switchTeamChat").findAll(pocketDevApp).count(),
+        )
+        assertTrue(pocketDevApp.contains("chatId = standaloneChatId"))
+        assertTrue(pocketDevApp.contains("chatId = state.activeTeamChatId"))
+
+        // CentralGroupChatScreen exposes New Chat + Chat History UI and isolates draft flush per conversation key
+        assertTrue(groupChatScreen.contains("Icons.Default.AddComment"))
+        assertTrue(groupChatScreen.contains("Icons.Default.History"))
+        assertTrue(groupChatScreen.contains("showChatHistorySheet"))
+        assertTrue(groupChatScreen.contains("conversationDraftTextRef"))
     }
 }
