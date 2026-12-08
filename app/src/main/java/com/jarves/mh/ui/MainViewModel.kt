@@ -9631,6 +9631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 testsPassed = true,
                                 reviewApproved = true,
                                 originChatId = targetChatId,
+                                targetProject = activeProj,
                             )
                         }
                     }
@@ -10391,13 +10392,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pushTeamProjectToGit(
         gitUrl: String? = null,
-        apiKey: String? = null,
         isAuto: Boolean = false,
         testsPassed: Boolean = false,
         reviewApproved: Boolean = false,
         originChatId: String? = null,
+        targetProject: Project? = null,
     ) {
-        val project = _state.value.activeTeamProject ?: return
+        val project = targetProject ?: _state.value.activeTeamProject ?: return
         if (_state.value.teamGitPushRunning) return
         val targetChatId = resolveTargetTeamChatId(project.id, originChatId)
 
@@ -10479,10 +10480,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val exit = proc.waitFor()
                 val rawLog = runCatching { outFile.readText() }.getOrDefault("")
                 runCatching { outFile.delete() }
-                val extraSecrets = listOfNotNull(apiKey?.takeIf { it.isNotBlank() })
                 val sanitizedLog = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(
                     raw = rawLog,
-                    extraSecrets = extraSecrets,
                 )
 
                 val observedRemoteUrl = sanitizedLog.lineSequence()
@@ -10508,7 +10507,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?.takeIf { it.length >= 7 }
 
                 withContext(Dispatchers.Main) {
-                    if (!verifiedGhLogin.isNullOrBlank() && _state.value.githubLogin.isNullOrBlank()) {
+                    if (!verifiedGhLogin.isNullOrBlank() &&
+                        (_state.value.githubAuthStatus != GitHubAuthStatus.CONNECTED || _state.value.githubLogin.isNullOrBlank())
+                    ) {
                         preferences.githubLogin = verifiedGhLogin
                         _state.update {
                             it.copy(
@@ -10620,7 +10621,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (err: Throwable) {
                 val raw = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(
                     raw = err.message.orEmpty(),
-                    extraSecrets = listOfNotNull(apiKey?.takeIf { it.isNotBlank() }),
                 )
                 val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics.diagnose(raw, remoteUrl = savedUrl)
                 val message = if (raw.isNotBlank() && diagnosis.kind != com.jarves.mh.multiagent.git.GitPushFailureKind.UNKNOWN) {

@@ -77,10 +77,12 @@ import com.jarves.mh.R
 import com.jarves.mh.multiagent.chat.GroupChatMessage
 import com.jarves.mh.multiagent.chat.GroupMessageType
 import com.jarves.mh.multiagent.chat.ProjectChatSession
+import com.jarves.mh.multiagent.git.GitPushPromptState
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
 import com.jarves.mh.multiagent.model.ModelVerificationPhase
 import com.jarves.mh.multiagent.model.ModelVerificationState
+import com.jarves.mh.ui.GitHubAuthStatus
 import com.jarves.mh.ui.theme.OrqenMint
 import java.text.SimpleDateFormat
 import java.util.*
@@ -124,9 +126,17 @@ fun CentralGroupChatScreen(
     onSelectChat: ((String) -> Unit)? = null,
     hasGitRemote: Boolean = false,
     gitPushRunning: Boolean = false,
+    githubAuthStatus: GitHubAuthStatus = GitHubAuthStatus.DISCONNECTED,
+    githubLogin: String? = null,
+    githubUserCode: String? = null,
+    githubMessage: String? = null,
+    gitPushAuthPrompt: GitPushPromptState = GitPushPromptState(),
+    onConnectGitHubForPush: (() -> Unit)? = null,
+    onGenerateNewGitHubCode: (() -> Unit)? = null,
+    onDismissGitPushAuthPrompt: (() -> Unit)? = null,
     parallelSwarmEnabled: Boolean = true,
     onToggleParallelSwarm: ((Boolean) -> Unit)? = null,
-    onPushToGit: ((gitUrl: String?, apiKey: String?) -> Unit)? = null,
+    onPushToGit: ((gitUrl: String?) -> Unit)? = null,
     onInstallApk: ((String) -> Unit)? = null,
     onDownloadApk: ((String) -> Unit)? = null,
     apkDeliveryState: ApkDeliveryUiState? = null,
@@ -192,7 +202,7 @@ fun CentralGroupChatScreen(
     var uploadTabIndex by remember { mutableIntStateOf(0) }
     var showGitPushDialog by remember { mutableStateOf(false) }
     var gitPushUrlInput by remember { mutableStateOf("") }
-    var gitPushApiKeyInput by remember { mutableStateOf("") }
+    var showGitHubConnectProgressDialog by remember { mutableStateOf(false) }
     var pendingUserSendScroll by remember(draftConversationKey) { mutableStateOf(false) }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) {
@@ -497,63 +507,50 @@ fun CentralGroupChatScreen(
     }
 
     if (showGitPushDialog && onPushToGit != null) {
-        AlertDialog(
-            onDismissRequest = { if (!gitPushRunning) showGitPushDialog = false },
-            icon = { Icon(Icons.Default.CloudUpload, contentDescription = null, tint = OrqenMint) },
-            title = { Text("เชื่อมต่อและ Push ขึ้น Git", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "โปรเจกต์นี้ยังไม่ได้เชื่อมต่อกับ Git Repository กรุณากรอก URL ของ Git และ API Key / Access Token เพื่อ Push โค้ดขึ้นทันที",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = gitPushUrlInput,
-                        onValueChange = { gitPushUrlInput = it },
-                        label = { Text("Git Repository URL") },
-                        placeholder = { Text("https://github.com/user/repo.git", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = gitPushApiKeyInput,
-                        onValueChange = { gitPushApiKeyInput = it },
-                        label = { Text("API Key / Personal Access Token") },
-                        placeholder = { Text("ghp_xxxxxxxxxxxx", fontSize = 12.sp) },
-                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        GitRemotePushDialog(
+            gitUrlInput = gitPushUrlInput,
+            onGitUrlChange = { gitPushUrlInput = it },
+            gitPushRunning = gitPushRunning,
+            githubAuthStatus = githubAuthStatus,
+            githubLogin = githubLogin,
+            githubUserCode = githubUserCode,
+            githubMessage = githubMessage,
+            onConnectGitHub = onConnectGitHubForPush,
+            onGenerateNewGitHubCode = onGenerateNewGitHubCode,
+            onConfirmPush = { cleanUrl ->
+                showGitPushDialog = false
+                onPushToGit(cleanUrl)
             },
-            confirmButton = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Button(
-                        onClick = {
-                            val cleanUrl = gitPushUrlInput.trim()
-                            val cleanKey = gitPushApiKeyInput.trim().takeIf { it.isNotBlank() }
-                            if (cleanUrl.isNotBlank()) {
-                                showGitPushDialog = false
-                                onPushToGit(cleanUrl, cleanKey)
-                            }
-                        },
-                        enabled = gitPushUrlInput.isNotBlank() && !gitPushRunning,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("บันทึก & Push")
-                    }
-                    OutlinedButton(
-                        onClick = { showGitPushDialog = false },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                }
+            onDismiss = { showGitPushDialog = false },
+        )
+    }
+
+    if (onConnectGitHubForPush != null && onDismissGitPushAuthPrompt != null) {
+        GitPushAuthPromptDialog(
+            prompt = gitPushAuthPrompt,
+            onConnectGitHub = {
+                showGitHubConnectProgressDialog = true
+                onConnectGitHubForPush()
             },
+            onDismiss = onDismissGitPushAuthPrompt,
+        )
+    }
+
+    if (showGitHubConnectProgressDialog && onConnectGitHubForPush != null) {
+        GitHubPushConnectProgressDialog(
+            githubAuthStatus = githubAuthStatus,
+            githubLogin = githubLogin,
+            githubUserCode = githubUserCode,
+            githubMessage = githubMessage,
+            canRetryPush = onPushToGit != null && (hasGitRemote || gitPushUrlInput.isNotBlank()),
+            gitPushRunning = gitPushRunning,
+            onRetryLogin = onConnectGitHubForPush,
+            onGenerateNewCode = { onGenerateNewGitHubCode?.invoke() },
+            onPushNow = {
+                val urlToPush = gitPushUrlInput.trim().takeIf { !hasGitRemote && it.isNotBlank() }
+                onPushToGit?.invoke(urlToPush)
+            },
+            onDismiss = { showGitHubConnectProgressDialog = false },
         )
     }
 
@@ -638,7 +635,7 @@ fun CentralGroupChatScreen(
                         IconButton(
                             onClick = {
                                 if (hasGitRemote) {
-                                    onPushToGit(null, null)
+                                    onPushToGit(null)
                                 } else {
                                     showGitPushDialog = true
                                 }

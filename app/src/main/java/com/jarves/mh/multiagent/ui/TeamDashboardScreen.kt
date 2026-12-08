@@ -490,6 +490,13 @@ fun TeamDashboardScreen(
 
             // 1.5 Auto-Push to Git Toggle Card (Duplicate Workspace & Git Panel removed from Team Settings)
             item {
+                val autoPushUi = remember(autoPushGitEnabled, githubAuthStatus, githubLogin) {
+                    GitPushUiStateResolver.resolveAutoPushCardState(
+                        autoPushEnabled = autoPushGitEnabled,
+                        githubAuthStatus = githubAuthStatus,
+                        githubLogin = githubLogin,
+                    )
+                }
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -497,31 +504,80 @@ fun TeamDashboardScreen(
                         .fillMaxWidth()
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp)),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = null, tint = OrqenSemanticColors.Success, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = "Push ขึ้น Git อัตโนมัติเมื่องานเสร็จ",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.CloudUpload, contentDescription = null, tint = OrqenSemanticColors.Success, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "Push ขึ้น Git อัตโนมัติเมื่องานเสร็จ",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = autoPushUi.subtitle,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = autoPushGitEnabled,
+                                onCheckedChange = onToggleAutoPushGit,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (autoPushUi.isConnectedAccountReady) {
+                                OrqenSemanticColors.ConnectedGreen.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (autoPushUi.isConnectedAccountReady) Icons.Default.VerifiedUser else Icons.Default.Link,
+                                    contentDescription = null,
+                                    tint = if (autoPushUi.isConnectedAccountReady) OrqenSemanticColors.ConnectedGreen else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = if (autoPushGitEnabled) "เปิดใช้งาน — ระบบจะ commit & push ให้อัตโนมัติ" else "ปิดใช้งาน — กดปุ่ม Push ที่มุมขวาบนแชทเอง",
+                                    text = autoPushUi.accountNotice,
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                if (autoPushUi.showConnectGitHubButton) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            showGitHubRepoDialog = true
+                                            onStartGitHubLogin()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(32.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.projects_connect_github),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
                             }
                         }
-                        Switch(
-                            checked = autoPushGitEnabled,
-                            onCheckedChange = onToggleAutoPushGit,
-                        )
                     }
                 }
             }
@@ -892,7 +948,7 @@ fun AgentCard(
     }
     val activity = agent.activityState.activity
     val activityColor = if (resolvedStatus.showRecoveredGreenBanner) {
-        OrqenSemanticColors.ConnectedGreen
+        OrqenSemanticColors.OrqenSemanticColors.ConnectedGreen
     } else {
         ActivityVisuals.colorFor(activity)
     }
@@ -968,7 +1024,7 @@ fun AgentCard(
                         )
                         Spacer(Modifier.height(4.dp))
                         val (connColor, connText) = when (effectiveConnLevel) {
-                            2 -> OrqenSemanticColors.ConnectedGreen to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
+                            2 -> OrqenSemanticColors.OrqenSemanticColors.ConnectedGreen to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
                             1 -> OrqenSemanticColors.TestingAmber to if (connectionLoading || resolvedStatus.isTestingNow) stringResource(R.string.conn_status_connecting) else stringResource(R.string.conn_status_waiting_network)
                             else -> OrqenSemanticColors.AlertRed to stringResource(R.string.conn_status_disconnected)
                         }

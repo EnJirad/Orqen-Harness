@@ -67,6 +67,7 @@ import com.jarves.mh.multiagent.chat.GroupMessageType
 import com.jarves.mh.multiagent.chat.ProjectBackNavigationAction
 import com.jarves.mh.multiagent.chat.ProjectChatSession
 import com.jarves.mh.multiagent.chat.ProjectWorkspaceNavigationPolicy
+import com.jarves.mh.multiagent.git.GitPushPromptState
 import com.jarves.mh.multiagent.locks.FileLock
 import com.jarves.mh.multiagent.model.*
 import com.jarves.mh.multiagent.supervisor.ContinuousExecutionConfig
@@ -225,7 +226,10 @@ fun TeamWorkspaceScreen(
     activeChatId: String? = null,
     onNewChat: (() -> Unit)? = null,
     onSelectChat: ((String) -> Unit)? = null,
-    onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
+    onPushToGit: (gitUrl: String?) -> Unit = {},
+    gitPushAuthPrompt: GitPushPromptState = GitPushPromptState(),
+    onConnectGitHubForPush: () -> Unit = onStartGitHubLogin,
+    onDismissGitPushAuthPrompt: () -> Unit = {},
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
     onInstallApk: (String) -> Unit = {},
@@ -284,6 +288,7 @@ fun TeamWorkspaceScreen(
     var activeTab by rememberSaveable(project.id) { mutableStateOf(TeamWorkspaceTab.CHAT) }
     var showTeamMcpSettings by remember { mutableStateOf(false) }
     var showLiveLogsOverlay by rememberSaveable(project.id) { mutableStateOf(false) }
+    var showGitHubPushConnectDialog by remember { mutableStateOf(false) }
 
     fun applyNavState(next: WorkspaceNavState) {
         activeTab = next.tab
@@ -334,6 +339,30 @@ fun TeamWorkspaceScreen(
 
     BackHandler {
         navigateWorkspaceBack()
+    }
+
+    GitPushAuthPromptDialog(
+        prompt = gitPushAuthPrompt,
+        onConnectGitHub = {
+            showGitHubPushConnectDialog = true
+            onConnectGitHubForPush()
+        },
+        onDismiss = onDismissGitPushAuthPrompt,
+    )
+
+    if (showGitHubPushConnectDialog) {
+        GitHubPushConnectProgressDialog(
+            githubAuthStatus = githubAuthStatus,
+            githubLogin = githubLogin,
+            githubUserCode = githubUserCode,
+            githubMessage = githubMessage,
+            canRetryPush = hasGitRemote,
+            gitPushRunning = gitPushRunning,
+            onRetryLogin = onConnectGitHubForPush,
+            onGenerateNewCode = onGenerateNewGitHubCode,
+            onPushNow = { onPushToGit(null) },
+            onDismiss = { showGitHubPushConnectDialog = false },
+        )
     }
 
     val teamKeyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -590,6 +619,12 @@ fun TeamWorkspaceScreen(
                         onSelectChat = onSelectChat,
                         hasGitRemote = hasGitRemote,
                         gitPushRunning = gitPushRunning,
+                        githubAuthStatus = githubAuthStatus,
+                        githubLogin = githubLogin,
+                        githubUserCode = githubUserCode,
+                        githubMessage = githubMessage,
+                        onConnectGitHubForPush = onConnectGitHubForPush,
+                        onGenerateNewGitHubCode = onGenerateNewGitHubCode,
                         parallelSwarmEnabled = parallelSwarmEnabled,
                         onToggleParallelSwarm = onToggleParallelSwarm,
                         onPushToGit = onPushToGit,
@@ -628,6 +663,12 @@ fun TeamWorkspaceScreen(
                     hasGitRemote = hasGitRemote,
                     gitPushRunning = gitPushRunning,
                     autoPushGitEnabled = autoPushGitEnabled,
+                    githubAuthStatus = githubAuthStatus,
+                    githubLogin = githubLogin,
+                    onConnectGitHub = {
+                        showGitHubPushConnectDialog = true
+                        onConnectGitHubForPush()
+                    },
                     onPushToGit = onPushToGit,
                     onCommitLocalCheckpoint = onCommitLocalCheckpoint,
                     onSafePullFromGit = onSafePullFromGit,
@@ -802,7 +843,10 @@ private fun TeamFilesTab(
     hasGitRemote: Boolean = false,
     gitPushRunning: Boolean = false,
     autoPushGitEnabled: Boolean = false,
-    onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
+    githubAuthStatus: GitHubAuthStatus = GitHubAuthStatus.DISCONNECTED,
+    githubLogin: String? = null,
+    onConnectGitHub: (() -> Unit)? = null,
+    onPushToGit: (gitUrl: String?) -> Unit = {},
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
     onInstallApk: (String) -> Unit = {},
@@ -1006,6 +1050,9 @@ private fun TeamFilesTab(
             autoPushGitEnabled = autoPushGitEnabled,
             hasGitRemote = hasGitRemote,
             gitPushRunning = gitPushRunning,
+            githubAuthStatus = githubAuthStatus,
+            githubLogin = githubLogin,
+            onConnectGitHub = onConnectGitHub,
             diffLoading = diffLoading,
             selectedDiffRelPath = selectedDiffRelPath,
             selectedDiffText = selectedDiffText,
@@ -1061,7 +1108,7 @@ private fun TeamFilesTab(
             },
             onRequestCommitAndPush = {
                 showGitStatusDialog = false
-                onPushToGit(null, null)
+                onPushToGit(null)
             },
             onDismiss = { showGitStatusDialog = false },
         )

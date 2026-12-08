@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarves.mh.multiagent.ui.OrqenSemanticColors
 import com.jarves.mh.multiagent.ui.OrqenShapes
+import com.jarves.mh.ui.GitHubAuthStatus
 import com.jarves.mh.ui.theme.OrqenObsidian
 import com.jarves.mh.ui.theme.PocketOrange
 import java.text.SimpleDateFormat
@@ -433,6 +434,9 @@ fun LocalGitStatusDialog(
     autoPushGitEnabled: Boolean,
     hasGitRemote: Boolean,
     gitPushRunning: Boolean,
+    githubAuthStatus: GitHubAuthStatus = GitHubAuthStatus.DISCONNECTED,
+    githubLogin: String? = null,
+    onConnectGitHub: (() -> Unit)? = null,
     diffLoading: Boolean,
     selectedDiffRelPath: String?,
     selectedDiffText: String,
@@ -502,6 +506,47 @@ fun LocalGitStatusDialog(
                             fontSize = 10.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        val connectedGitHubLogin = githubLogin?.trim()?.takeIf {
+                            githubAuthStatus == GitHubAuthStatus.CONNECTED && it.isNotBlank()
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = if (connectedGitHubLogin != null) Icons.Default.VerifiedUser else Icons.Default.Link,
+                                    contentDescription = null,
+                                    tint = if (connectedGitHubLogin != null) OrqenSemanticColors.ConnectedGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (connectedGitHubLogin != null) {
+                                        "GitHub: @$connectedGitHubLogin (Push & Auto-Push without PAT)"
+                                    } else {
+                                        "GitHub: ยังไม่ได้เชื่อมต่อ (ไม่ต้องใช้ PAT)"
+                                    },
+                                    fontSize = 10.5.sp,
+                                    color = if (connectedGitHubLogin != null) OrqenSemanticColors.ConnectedGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (connectedGitHubLogin == null && onConnectGitHub != null) {
+                                TextButton(
+                                    onClick = onConnectGitHub,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) {
+                                    Text("เชื่อมต่อ GitHub", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                         if (status.hasMergeConflicts) {
                             Text(
                                 text = "Merge conflicts detected. Resolve conflicts locally before pushing.",
