@@ -327,4 +327,58 @@ class GitHubPushAuthUiTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun nonFastForwardRecoveryFailureOnSplitPushUrlPreservesLocalCommitWithoutFalseGitHubPrompt() {
+        // Split remote: fetch URL is GitHub, effective pushurl is GitLab; recovery fails on non-fast-forward.
+        val gitlabPushTarget = GitHubCliGitAuth.classifyEffectivePushUrls("https://gitlab.com/team/fork.git\n")
+        val nffLog = """
+            ORQEN_PUSH_URL=https://gitlab.com/team/fork.git
+            ORQEN_LOCAL_COMMIT_SHA=9a8b7c6
+            To https://gitlab.com/team/fork.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'https://gitlab.com/team/fork.git'
+            ORQEN_PUSH_FAILED=rebase-conflict
+        """.trimIndent()
+        val (classification, diagUrl) = GitHubCliGitAuth.resolveFailureClassification(gitlabPushTarget, nffLog)
+        val diagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(nffLog, remoteUrl = diagUrl)
+        val manualPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = false,
+            remoteClassification = classification,
+            diagnosis = diagnosis,
+            localCommitSha = "9a8b7c6",
+            localCommitPreserved = true,
+        )
+        assertFalse("Rebase conflict on non-GitHub pushurl must never show GitHub connect dialog", GitPushUiStateResolver.shouldShowAuthPromptDialog(manualPrompt))
+        assertTrue(manualPrompt.localCommitPreserved)
+        assertEquals("9a8b7c6", manualPrompt.localCommitSha)
+
+        // Ambiguous multi-pushurl non-fast-forward refusal preserves local commits and never prompts GitHub connect.
+        val multiTarget = GitHubCliGitAuth.classifyEffectivePushUrls(
+            "https://github.com/EnJirad/ForkA.git\nhttps://github.com/EnJirad/ForkB.git\n",
+        )
+        val ambiguousLog = """
+            To https://github.com/EnJirad/ForkA.git
+             ! [rejected]        main -> main (fetch first)
+            To https://github.com/EnJirad/ForkB.git
+             ! [rejected]        main -> main (fetch first)
+        """.trimIndent()
+        assertNull(
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(
+                rawEffectivePushUrls = "https://github.com/EnJirad/ForkA.git\nhttps://github.com/EnJirad/ForkB.git\n",
+                rawOutput = ambiguousLog,
+            ),
+        )
+        val (multiClassification, multiDiagUrl) = GitHubCliGitAuth.resolveFailureClassification(multiTarget, ambiguousLog)
+        val multiDiagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(ambiguousLog, remoteUrl = multiDiagUrl)
+        val multiPrompt = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = false,
+            remoteClassification = multiClassification,
+            diagnosis = multiDiagnosis,
+            localCommitSha = "7d6e5f4",
+            localCommitPreserved = true,
+        )
+        assertFalse(GitPushUiStateResolver.shouldShowAuthPromptDialog(multiPrompt))
+        assertTrue(multiPrompt.localCommitPreserved)
+    }
 }

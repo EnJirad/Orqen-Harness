@@ -5955,7 +5955,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requiresGitHubAuth = true,
             )
         }
-        val service = com.jarves.mh.runtime.GitHubApkBuildService(gitHubApkShell())
+        val authProfile = com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(
+            expectedLogin = _state.value.githubLogin,
+            ghExecutablePath = RuntimeInstaller.GITHUB_CLI_GUEST_PATH,
+        )
+        val service = com.jarves.mh.runtime.GitHubApkBuildService(
+            shell = gitHubApkShell(),
+            githubAuthProfile = authProfile,
+        )
         val assembleTask = runCatching { resolveDebugAssembleTask(workspace) }
             .getOrDefault(task.ifBlank { "assembleDebug" })
         val result = service.build(

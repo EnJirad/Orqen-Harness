@@ -145,6 +145,8 @@ class GitHubApkBuildService(
     private val shell: GitHubApkShell,
     private val pollIntervalMs: Long = 15_000L,
     private val maxWaitMs: Long = 25 * 60 * 1000L,
+    private val githubAuthProfile: com.jarves.mh.multiagent.git.GitHubCliAuthProfile =
+        com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(),
 ) {
     /**
      * Ensures [workspace] has a GitHub remote. If missing and the user is authenticated with `gh`,
@@ -262,43 +264,35 @@ class GitHubApkBuildService(
         ensurePinnedDebugKey(workspace)
 
         val branch = currentBranch(workspace)
-        val pushScript = buildString {
-            append("export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GH_PROMPT_DISABLED=1\n")
-            append("GH_BIN=\$(command -v gh 2>/dev/null || echo /root/.local/bin/gh)\n")
-            append("run_gh_git() {\n")
-            append("  git -c credential.helper= -c credential.https://github.com.helper= -c \"credential.https://github.com.helper=!\$GH_BIN auth git-credential\" \"\$@\"\n")
-            append("}\n")
-            append("git add -A\n")
-            append("if ! git diff --cached --quiet; then\n")
-            append("  git -c user.name=orqen -c user.email=orqen@users.noreply.github.com ")
-            append("commit -m 'ci: sync project and build/test with GitHub Actions'\n")
-            append("fi\n")
-            // Push, and on a non-fast-forward rejection integrate the remote ref once before
-            // giving up. Never force push: the remote history must stay intact. Each refusal
-            // records a marker so the caller can report the real blocker instead of git's trailer.
-            append("run_gh_git push -u origin HEAD:'$branch' || {\n")
-            append("  run_gh_git fetch origin '$branch' || { echo 'ORQEN_PUSH_FAILED=fetch'; exit 1; }\n")
-            append("  if [ -n \"\$(git status --porcelain)\" ]; then echo 'ORQEN_PUSH_FAILED=dirty-worktree'; exit 1; fi\n")
-            append("  AHEAD=\$(git rev-list --count 'origin/$branch..HEAD' 2>/dev/null || echo 0)\n")
-            append("  BEHIND=\$(git rev-list --count 'HEAD..origin/$branch' 2>/dev/null || echo 0)\n")
-            append("  if [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt 25 ]; then\n")
-            append("    echo 'ORQEN_PUSH_FAILED=diverged-too-far'; exit 1\n")
-            append("  fi\n")
-            append("  git rebase 'origin/$branch' || {\n")
-            append("    git rebase --abort >/dev/null 2>&1\n")
-            append("    echo 'ORQEN_PUSH_FAILED=rebase-conflict'; exit 1\n")
-            append("  }\n")
-            append("  run_gh_git push -u origin HEAD:'$branch'\n")
-            append("}\n")
-        }
+        val pushScript = com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildGuestPushScript(
+            remoteUrlToSet = null,
+            profile = githubAuthProfile,
+            commitMessage = "ci: sync project and build/test with GitHub Actions",
+        )
         onProgress("Pushing project & workflow to $repo@$branch")
         val push = shell.run(workspace, GUEST_WORKSPACE, pushScript)
+        val sanitizedOut = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(push.second)
+        val observedPushUrls = sanitizedOut.lineSequence()
+            .filter { it.startsWith("ORQEN_PUSH_URL=") }
+            .map { it.removePrefix("ORQEN_PUSH_URL=").trim() }
+            .filter { it.isNotBlank() }
+            .toList()
+        val observedRemoteUrl = sanitizedOut.lineSequence()
+            .firstOrNull { it.startsWith("ORQEN_REMOTE_URL=") }
+            ?.removePrefix("ORQEN_REMOTE_URL=")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://github.com/$repo.git"
+        val effectivePushTarget = com.jarves.mh.multiagent.git.GitHubCliGitAuth.classifyEffectivePushUrls(
+            if (observedPushUrls.isNotEmpty()) observedPushUrls.joinToString("\n") else observedRemoteUrl,
+        )
         if (push.first != 0) {
             // Dropping this failure used to let the run continue and report a build for a commit
             // that never reached the remote, so the delivered APK could be stale.
-            val sanitizedOut = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(push.second)
+            val (failureClassification, diagnosticRemoteUrl) = com.jarves.mh.multiagent.git.GitHubCliGitAuth
+                .resolveFailureClassification(effectivePushTarget, sanitizedOut)
             val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
-                .diagnoseWithScriptMarkers(sanitizedOut, remoteUrl = "https://github.com/$repo.git")
+                .diagnoseWithScriptMarkers(sanitizedOut, remoteUrl = diagnosticRemoteUrl)
             val detail = com.jarves.mh.multiagent.git.GitPushDiagnostics
                 .highlights(sanitizedOut, limit = 1)
                 .firstOrNull()
@@ -310,8 +304,17 @@ class GitHubApkBuildService(
                     append(" -- ")
                     append(diagnosis.remedy)
                 },
-                requiresGitHubAuth = diagnosis.requiresGitHubConnect,
+                requiresGitHubAuth = diagnosis.requiresGitHubConnect &&
+                    failureClassification is com.jarves.mh.multiagent.git.GitRemoteClassification.SupportedGitHubHttps,
             )
+        }
+        val effectiveRepo = if (observedPushUrls.isNotEmpty()) {
+            observedPushUrls.firstNotNullOfOrNull { slugFromRemote(it) }
+                ?: return GitHubApkBuildResult(
+                    error = "Effective push target is not a GitHub repository (${observedPushUrls.joinToString(", ")})",
+                )
+        } else {
+            repo
         }
 
         onProgress("Starting GitHub Actions run")
@@ -319,7 +322,7 @@ class GitHubApkBuildService(
         var dispatch = shell.run(
             workspace,
             GUEST_WORKSPACE,
-            "gh workflow run ${GitHubActionsWorkflow.WORKFLOW_NAME} --repo $repo --ref '$ref'",
+            "gh workflow run ${GitHubActionsWorkflow.WORKFLOW_NAME} --repo $effectiveRepo --ref '$ref'",
         )
         if (dispatch.first != 0) {
             // `workflow_dispatch` only shows up once the workflow exists on the default branch.
@@ -327,16 +330,16 @@ class GitHubApkBuildService(
             val defaultBranch = shell.run(
                 workspace,
                 GUEST_WORKSPACE,
-                "gh api repos/$repo --jq .default_branch",
+                "gh api repos/$effectiveRepo --jq .default_branch",
             ).second.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
             if (!defaultBranch.isNullOrBlank() && defaultBranch != ref) {
                 onProgress("Registering workflow on $defaultBranch")
-                uploadWorkflow(workspace, repo, defaultBranch, desired)
+                uploadWorkflow(workspace, effectiveRepo, defaultBranch, desired)
                 ref = defaultBranch
                 dispatch = shell.run(
                     workspace,
                     GUEST_WORKSPACE,
-                    "gh workflow run ${GitHubActionsWorkflow.WORKFLOW_NAME} --repo $repo --ref '$ref'",
+                    "gh workflow run ${GitHubActionsWorkflow.WORKFLOW_NAME} --repo $effectiveRepo --ref '$ref'",
                 )
             }
         }
@@ -355,7 +358,7 @@ class GitHubApkBuildService(
             val listed = shell.run(
                 workspace,
                 GUEST_WORKSPACE,
-                "gh run list --repo $repo --workflow ${GitHubActionsWorkflow.WORKFLOW_NAME} " +
+                "gh run list --repo $effectiveRepo --workflow ${GitHubActionsWorkflow.WORKFLOW_NAME} " +
                     "--branch '$ref' --limit 1 --json databaseId,status,conclusion,url",
             )
             val run = parseFirstRun(listed.second)
@@ -373,7 +376,7 @@ class GitHubApkBuildService(
                             runUrl = run.fourth,
                         )
                     }
-                    return downloadApk(workspace, repo, run.first, run.fourth, onProgress)
+                    return downloadApk(workspace, effectiveRepo, run.first, run.fourth, onProgress)
                         .copy(createdRepositorySlug = createdSlug)
                 }
                 else -> onProgress("GitHub Actions: $status")
@@ -446,18 +449,11 @@ class GitHubApkBuildService(
         return GitHubApkBuildResult(apkFile = published, runUrl = runUrl)
     }
 
-    /** `owner/repo` from the workspace's git remote, or null when this is not a GitHub clone. */
+    /** `owner/repo` from the workspace's effective git push remote, or null when this is not a GitHub clone. */
     fun repositorySlug(workspace: File): String? {
-        val config = File(workspace, ".git/config").takeIf { it.isFile } ?: return null
-        val text = runCatching { config.readText() }.getOrNull() ?: return null
-        for (line in text.lineSequence()) {
-            val trimmed = line.trim()
-            if (!trimmed.startsWith("url = ")) continue
-            val url = trimmed.removePrefix("url = ").trim()
-            val slug = slugFromRemote(url)
-            if (slug != null) return slug
-        }
-        return null
+        return com.jarves.mh.multiagent.engine.ApkDeliveryManager
+            .detectGitHubRepoFromWorkspace(workspace)
+            ?.fullName
     }
 
     private fun currentBranch(workspace: File): String {
