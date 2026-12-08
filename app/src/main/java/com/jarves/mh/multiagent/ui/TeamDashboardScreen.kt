@@ -948,7 +948,7 @@ fun AgentCard(
     }
     val activity = agent.activityState.activity
     val activityColor = if (resolvedStatus.showRecoveredGreenBanner) {
-        OrqenSemanticColors.OrqenSemanticColors.ConnectedGreen
+        OrqenSemanticColors.ConnectedGreen
     } else {
         ActivityVisuals.colorFor(activity)
     }
@@ -1024,7 +1024,7 @@ fun AgentCard(
                         )
                         Spacer(Modifier.height(4.dp))
                         val (connColor, connText) = when (effectiveConnLevel) {
-                            2 -> OrqenSemanticColors.OrqenSemanticColors.ConnectedGreen to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
+                            2 -> OrqenSemanticColors.ConnectedGreen to (connectionDetail?.let { "${stringResource(R.string.conn_status_connected)} · $it" } ?: stringResource(R.string.conn_status_connected))
                             1 -> OrqenSemanticColors.TestingAmber to if (connectionLoading || resolvedStatus.isTestingNow) stringResource(R.string.conn_status_connecting) else stringResource(R.string.conn_status_waiting_network)
                             else -> OrqenSemanticColors.AlertRed to stringResource(R.string.conn_status_disconnected)
                         }

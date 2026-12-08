@@ -228,7 +228,7 @@ fun TeamWorkspaceScreen(
     onSelectChat: ((String) -> Unit)? = null,
     onPushToGit: (gitUrl: String?) -> Unit = {},
     gitPushAuthPrompt: GitPushPromptState = GitPushPromptState(),
-    onConnectGitHubForPush: () -> Unit = onStartGitHubLogin,
+    onConnectGitHubForPush: (() -> Unit)? = null,
     onDismissGitPushAuthPrompt: () -> Unit = {},
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
@@ -341,11 +341,13 @@ fun TeamWorkspaceScreen(
         navigateWorkspaceBack()
     }
 
+    val effectiveConnectGitHubForPush: () -> Unit = onConnectGitHubForPush ?: onStartGitHubLogin
+
     GitPushAuthPromptDialog(
         prompt = gitPushAuthPrompt,
         onConnectGitHub = {
             showGitHubPushConnectDialog = true
-            onConnectGitHubForPush()
+            effectiveConnectGitHubForPush()
         },
         onDismiss = onDismissGitPushAuthPrompt,
     )
@@ -358,7 +360,7 @@ fun TeamWorkspaceScreen(
             githubMessage = githubMessage,
             canRetryPush = hasGitRemote,
             gitPushRunning = gitPushRunning,
-            onRetryLogin = onConnectGitHubForPush,
+            onRetryLogin = effectiveConnectGitHubForPush,
             onGenerateNewCode = onGenerateNewGitHubCode,
             onPushNow = { onPushToGit(null) },
             onDismiss = { showGitHubPushConnectDialog = false },
@@ -623,7 +625,7 @@ fun TeamWorkspaceScreen(
                         githubLogin = githubLogin,
                         githubUserCode = githubUserCode,
                         githubMessage = githubMessage,
-                        onConnectGitHubForPush = onConnectGitHubForPush,
+                        onConnectGitHubForPush = effectiveConnectGitHubForPush,
                         onGenerateNewGitHubCode = onGenerateNewGitHubCode,
                         parallelSwarmEnabled = parallelSwarmEnabled,
                         onToggleParallelSwarm = onToggleParallelSwarm,
@@ -667,7 +669,7 @@ fun TeamWorkspaceScreen(
                     githubLogin = githubLogin,
                     onConnectGitHub = {
                         showGitHubPushConnectDialog = true
-                        onConnectGitHubForPush()
+                        effectiveConnectGitHubForPush()
                     },
                     onPushToGit = onPushToGit,
                     onCommitLocalCheckpoint = onCommitLocalCheckpoint,
