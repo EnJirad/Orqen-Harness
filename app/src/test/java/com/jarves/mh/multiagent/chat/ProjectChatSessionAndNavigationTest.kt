@@ -11,6 +11,9 @@ import com.jarves.mh.multiagent.model.AgentState
 import com.jarves.mh.multiagent.ui.TeamWorkspaceTab
 import com.jarves.mh.multiagent.ui.WorkspaceNavState
 import com.jarves.mh.multiagent.ui.WorkspaceNavigationBackStack
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -718,19 +721,34 @@ class ProjectChatSessionAndNavigationTest {
         val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
         val pocketDevApp = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/PocketDevApp.kt").readText()
 
-        // startTeamWork captures capturedOriginChatId BEFORE launching teamCycleJob coroutine
+        // startTeamWork captures capturedOriginChatId BEFORE launching its chat-scoped inspection coroutine
+        // and must NOT cancel or overwrite the shared teamCycleJob so starting AI Team in chat B never
+        // cancels chat A's in-flight inspection before chat A saves its confirmation and report.
         val startFnStart = mainVm.indexOf("fun startTeamWork(originChatId: String?)")
-        val startFnLaunch = mainVm.indexOf("teamCycleJob = viewModelScope.launch", startIndex = startFnStart)
-        assertTrue("startTeamWork(originChatId) must exist", startFnStart > 0)
-        assertTrue("startTeamWork must launch teamCycleJob", startFnLaunch > startFnStart)
-        val startPreLaunch = mainVm.substring(startFnStart, startFnLaunch)
+        val startFnEnd = mainVm.indexOf("private fun confirmAndStartPendingTeamWork(", startIndex = startFnStart)
+        val startFnLaunch = mainVm.indexOf("projectTeamChatRouter.launchStartInspection(", startIndex = startFnStart)
+        assertTrue("startTeamWork(originChatId) must exist", startFnStart > 0 && startFnEnd > startFnStart)
         assertTrue(
-            "startTeamWork must capture originChatId synchronously before viewModelScope.launch",
+            "startTeamWork must launch its inspection via projectTeamChatRouter.launchStartInspection",
+            startFnLaunch in (startFnStart + 1) until startFnEnd,
+        )
+        val startPreLaunch = mainVm.substring(startFnStart, startFnLaunch)
+        val startFnBody = mainVm.substring(startFnStart, startFnEnd)
+        assertTrue(
+            "startTeamWork must capture originChatId synchronously before launchStartInspection",
             startPreLaunch.contains("val capturedOriginChatId = resolveTargetTeamChatId(activeProj.id, originChatId)"),
         )
         assertTrue(
             "startTeamWork must pass directive.chatId to submitAutonomousTeamObjective",
             startPreLaunch.contains("originChatId = nextDirective.chatId"),
+        )
+        assertFalse(
+            "startTeamWork must NOT cancel shared teamCycleJob when starting a chat-scoped inspection",
+            startFnBody.contains("teamCycleJob?.cancel()"),
+        )
+        assertFalse(
+            "startTeamWork must NOT overwrite shared teamCycleJob with an inspection coroutine",
+            startFnBody.contains("teamCycleJob ="),
         )
 
         // resumeTeamWork captures targetChatId synchronously BEFORE launching teamCycleJob coroutine
@@ -1048,5 +1066,193 @@ class ProjectChatSessionAndNavigationTest {
         assertNull(router.getPendingStartConfirmation("proj-A", "chat-A"))
         assertNull(router.getPendingStartConfirmation("proj-A", "chat-B"))
         assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B-other"))
+    }
+
+    @Test
+    fun concurrentStartAiTeamInspectionsInDifferentChatsDoNotCancelEachOther() = runBlocking {
+        val root = tempFolder.newFolder("sessions_concurrent_start_inspections")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val router = ProjectTeamChatRouter()
+        val typingTracker = ProjectChatTypingTracker()
+        val projectId = "proj-A"
+
+        val chatAId = store.ensureInitialized(projectId, nowMillis = 1_000L).activeChatId
+        val chatBId = store.createNewChat(projectId, nowMillis = 2_000L).activeChatId
+        val targetA = ProjectChatTurnTarget(projectId, chatAId, AgentSlot.AGENT_1)
+        val targetB = ProjectChatTurnTarget(projectId, chatBId, AgentSlot.AGENT_1)
+
+        val chatAStarted = CompletableDeferred<Unit>()
+        val releaseChatA = CompletableDeferred<Unit>()
+        val chatBStarted = CompletableDeferred<Unit>()
+        val releaseChatB = CompletableDeferred<Unit>()
+
+        // 1. Chat A starts AI Team inspection and suspends mid-flight (simulating workspace scan + 280ms delay)
+        val jobA = router.launchStartInspection(this, projectId, chatAId) {
+            typingTracker.markTyping(targetA, "SPV")
+            try {
+                chatAStarted.complete(Unit)
+                releaseChatA.await()
+                router.setPendingStartConfirmation(
+                    PendingStartConfirmation(
+                        projectId = projectId,
+                        chatId = chatAId,
+                        proactiveObjective = "Continue proj-A from chat A",
+                        hasRecoverableTasks = true,
+                    ),
+                )
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = chatAId,
+                    message = GroupChatMessage(
+                        id = "inspect-a",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat A inspection report",
+                        timestamp = 3_000L,
+                        suggestedTaskPrompt = "โอเค ทำต่อเลย",
+                    ),
+                )
+            } finally {
+                if (!router.hasOtherActiveStartInspection(projectId, chatAId, coroutineContext[Job])) {
+                    typingTracker.clearTyping(targetA)
+                }
+            }
+        }
+        chatAStarted.await()
+        assertTrue(router.hasActiveStartInspection(projectId, chatAId))
+
+        // 2. While Chat A is still suspended, Chat B in the SAME project starts AI Team inspection
+        val jobB = router.launchStartInspection(this, projectId, chatBId) {
+            typingTracker.markTyping(targetB, "SPV")
+            try {
+                chatBStarted.complete(Unit)
+                releaseChatB.await()
+                router.setPendingStartConfirmation(
+                    PendingStartConfirmation(
+                        projectId = projectId,
+                        chatId = chatBId,
+                        proactiveObjective = "Continue proj-A from chat B",
+                        hasRecoverableTasks = true,
+                    ),
+                )
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = chatBId,
+                    message = GroupChatMessage(
+                        id = "inspect-b",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat B inspection report",
+                        timestamp = 3_100L,
+                        suggestedTaskPrompt = "โอเค ทำต่อเลย",
+                    ),
+                )
+            } finally {
+                if (!router.hasOtherActiveStartInspection(projectId, chatBId, coroutineContext[Job])) {
+                    typingTracker.clearTyping(targetB)
+                }
+            }
+        }
+        chatBStarted.await()
+
+        // Chat A must NOT have been cancelled by starting Chat B!
+        assertFalse("Starting AI Team in chat B must NOT cancel chat A's in-flight inspection", jobA.isCancelled)
+        assertTrue(router.hasActiveStartInspection(projectId, chatAId))
+        assertTrue(router.hasActiveStartInspection(projectId, chatBId))
+
+        // 3. Chat B finishes first, then Chat A finishes — both confirmations and reports are preserved!
+        releaseChatB.complete(Unit)
+        jobB.join()
+        assertFalse(jobB.isCancelled)
+        assertFalse(jobA.isCancelled)
+        assertTrue(router.isAwaitingStartConfirmation(projectId, chatBId))
+
+        releaseChatA.complete(Unit)
+        jobA.join()
+        assertFalse(jobA.isCancelled)
+        assertTrue(router.isAwaitingStartConfirmation(projectId, chatAId))
+        assertTrue(router.isAwaitingStartConfirmation(projectId, chatBId))
+        assertEquals("Continue proj-A from chat A", router.getPendingStartConfirmation(projectId, chatAId)?.proactiveObjective)
+        assertEquals("Continue proj-A from chat B", router.getPendingStartConfirmation(projectId, chatBId)?.proactiveObjective)
+        assertEquals(listOf("Chat A inspection report"), store.getMessages(projectId, chatAId).map { it.text })
+        assertEquals(listOf("Chat B inspection report"), store.getMessages(projectId, chatBId).map { it.text })
+        assertFalse(router.hasActiveStartInspection(projectId, chatAId))
+        assertFalse(router.hasActiveStartInspection(projectId, chatBId))
+        assertFalse(typingTracker.hasAnyActiveTyping())
+
+        // 4. Starting a replacement inspection in the SAME chat A cancels ONLY chat A's prior job,
+        // preserves chat A's replacement typing indicator, and leaves chat B's in-flight inspection intact!
+        val chatAFirstStarted = CompletableDeferred<Unit>()
+        val chatAFirstHold = CompletableDeferred<Unit>()
+        val chatBHoldStarted = CompletableDeferred<Unit>()
+        val chatBHold = CompletableDeferred<Unit>()
+        val otherProjectStarted = CompletableDeferred<Unit>()
+        val otherProjectHold = CompletableDeferred<Unit>()
+
+        val jobAFirst = router.launchStartInspection(this, projectId, chatAId) {
+            typingTracker.markTyping(targetA, "SPV")
+            try {
+                chatAFirstStarted.complete(Unit)
+                chatAFirstHold.await()
+            } finally {
+                if (!router.hasOtherActiveStartInspection(projectId, chatAId, coroutineContext[Job])) {
+                    typingTracker.clearTyping(targetA)
+                }
+            }
+        }
+        val jobBHold = router.launchStartInspection(this, projectId, chatBId) {
+            chatBHoldStarted.complete(Unit)
+            chatBHold.await()
+        }
+        val jobOtherProject = router.launchStartInspection(this, "proj-B", "chat-other") {
+            otherProjectStarted.complete(Unit)
+            otherProjectHold.await()
+        }
+        chatAFirstStarted.await()
+        chatBHoldStarted.await()
+        otherProjectStarted.await()
+
+        val chatASecondStarted = CompletableDeferred<Unit>()
+        val chatASecondHold = CompletableDeferred<Unit>()
+        val jobASecond = router.launchStartInspection(this, projectId, chatAId) {
+            typingTracker.markTyping(targetA, "SPV")
+            try {
+                chatASecondStarted.complete(Unit)
+                chatASecondHold.await()
+            } finally {
+                if (!router.hasOtherActiveStartInspection(projectId, chatAId, coroutineContext[Job])) {
+                    typingTracker.clearTyping(targetA)
+                }
+            }
+        }
+        jobAFirst.join()
+        chatASecondStarted.await()
+
+        assertTrue("Re-starting in the same chat A must cancel superseded chat A job", jobAFirst.isCancelled)
+        assertFalse("Replacement chat A job must stay active", jobASecond.isCancelled)
+        assertFalse("Re-starting in chat A must NOT cancel chat B", jobBHold.isCancelled)
+        assertEquals(
+            "Superseded chat A finally block must NOT clear replacement chat A typing indicator",
+            "SPV",
+            typingTracker.snapshotFor(projectId, chatAId).typingAgentName,
+        )
+
+        // 5. Cancelling chat B leaves chat A active; cancelling proj-A leaves proj-B active!
+        router.cancelStartInspection(projectId, chatBId)
+        jobBHold.join()
+        assertTrue(jobBHold.isCancelled)
+        assertFalse(jobASecond.isCancelled)
+
+        router.cancelStartInspectionsForProject(projectId)
+        jobASecond.join()
+        assertTrue(jobASecond.isCancelled)
+        assertFalse("Cancelling proj-A inspections must NOT cancel proj-B", jobOtherProject.isCancelled)
+        assertFalse(typingTracker.hasAnyActiveTyping())
+
+        otherProjectHold.complete(Unit)
+        jobOtherProject.join()
+        assertFalse(jobOtherProject.isCancelled)
     }
 }

@@ -8185,12 +8185,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Supervisor Check-and-Confirm Flow:
         // When Owner presses Start, SPV inspects pending/unfinished tasks + workspace files,
         // reports them in Group Chat, and asks Owner to confirm ("โอเค / ทำต่อ") before delegating to the team!
+        // Scoped strictly to (activeProj.id, capturedOriginChatId) so starting AI Team in another chat
+        // never cancels this chat's in-flight inspection before its confirmation and report are saved.
         projectTeamChatRouter.bindProjectTaskChat(activeProj.id, capturedOriginChatId)
         autoResumeJob?.cancel()
         autoResumeJob = null
         consecutiveAutoResumeCount = 0
-        teamCycleJob?.cancel()
-        teamCycleJob = viewModelScope.launch {
+        projectTeamChatRouter.launchStartInspection(
+            scope = viewModelScope,
+            projectId = activeProj.id,
+            chatId = capturedOriginChatId,
+        ) {
             val supName = agentNameFor(AgentSlot.AGENT_1)
             val ownerName = effectiveOwnerName()
             val targetChatId = capturedOriginChatId
@@ -8244,13 +8249,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             targetProjectId = activeProj.id,
                             targetChatId = targetChatId,
                         )
+                        val canUpdateBanner = viewingOrigin && !st.teamIsRunning
                         st.copy(
                             teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
                                 st.activeTeamProject?.id,
                                 st.activeTeamChatId,
                             ),
-                            teamBannerHealth = if (viewingOrigin) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
-                            teamBannerMessage = if (viewingOrigin) {
+                            teamBannerHealth = if (canUpdateBanner) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
+                            teamBannerMessage = if (canUpdateBanner) {
                                 if (isThaiUiLanguage()) {
                                     "โปรเจกต์ยังว่างเปล่า — พิมพ์สั่งงานที่ต้องการให้ทีมสร้างได้เลยครับ"
                                 } else {
@@ -8269,7 +8275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         text = emptyPrompt,
                         messageType = GroupMessageType.NORMAL,
                     )
-                    return@launch
+                    return@launchStartInspection
                 }
 
                 // Case 2 & 3: Either has pending tasks OR existing project files -> report & ask Owner to confirm!
@@ -8304,13 +8310,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         targetProjectId = activeProj.id,
                         targetChatId = targetChatId,
                     )
+                    val canUpdateBanner = viewingOrigin && !st.teamIsRunning
                     st.copy(
                         teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
                             st.activeTeamProject?.id,
                             st.activeTeamChatId,
                         ),
-                        teamBannerHealth = if (viewingOrigin) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
-                        teamBannerMessage = if (viewingOrigin) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else st.teamBannerMessage,
+                        teamBannerHealth = if (canUpdateBanner) com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING else st.teamBannerHealth,
+                        teamBannerMessage = if (canUpdateBanner) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else st.teamBannerMessage,
                     )
                 }
                 appendProjectTeamMessage(
@@ -8329,19 +8336,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val detail = err.message?.take(200) ?: err.javaClass.simpleName
                 projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
                 _state.update { st ->
+                    val viewingOrigin = com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isViewingChat(
+                        activeProjectId = st.activeTeamProject?.id,
+                        activeChatId = st.activeTeamChatId,
+                        targetProjectId = activeProj.id,
+                        targetChatId = targetChatId,
+                    )
                     st.copy(
                         teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
                             st.activeTeamProject?.id,
                             st.activeTeamChatId,
                         ),
-                        teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING,
-                        teamBannerMessage = "Start AI Team failed",
-                        teamBannerDetail = detail,
-                        toastMessage = "Start AI Team failed: $detail",
+                        teamBannerHealth = if (viewingOrigin) com.jarves.mh.multiagent.ui.TeamBannerHealth.WARNING else st.teamBannerHealth,
+                        teamBannerMessage = if (viewingOrigin) "Start AI Team failed" else st.teamBannerMessage,
+                        teamBannerDetail = if (viewingOrigin) detail else st.teamBannerDetail,
+                        toastMessage = if (viewingOrigin) "Start AI Team failed: $detail" else st.toastMessage,
                     )
                 }
             } finally {
-                projectChatTypingTracker.clearTyping(inspectTarget)
+                if (!projectTeamChatRouter.hasOtherActiveStartInspection(
+                        projectId = activeProj.id,
+                        chatId = targetChatId,
+                        currentJob = coroutineContext[kotlinx.coroutines.Job],
+                    )
+                ) {
+                    projectChatTypingTracker.clearTyping(inspectTarget)
+                }
                 syncActiveChatTypingUiState()
             }
         }
@@ -8352,6 +8372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeProj = _state.value.teamProjects.firstOrNull { it.id == projectId } ?: _state.value.activeTeamProject ?: return
         val targetChatId = pending.chatId
         projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId)
+        projectTeamChatRouter.cancelStartInspection(activeProj.id, targetChatId)
         projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, targetChatId)
         _state.update { st ->
             st.copy(
@@ -8561,7 +8582,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         consecutiveAutoResumeCount = 0
         teamCycleJob?.cancel()
         teamCycleJob = null
-        _state.value.activeTeamProject?.id?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
+        _state.value.activeTeamProject?.id?.let { projId ->
+            projectTeamChatRouter.cancelStartInspectionsForProject(projId)
+            projectTeamChatRouter.clearPendingStartConfirmation(projId)
+        }
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
                 orqenTaskStore.upsertTask(
@@ -8807,7 +8831,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         teamCycleJob?.cancel()
         teamCycleJob = null
         val activeProjId = _state.value.activeTeamProject?.id
-        activeProjId?.let { projectTeamChatRouter.clearPendingStartConfirmation(it) }
+        activeProjId?.let { projId ->
+            projectTeamChatRouter.cancelStartInspectionsForProject(projId)
+            projectTeamChatRouter.clearPendingStartConfirmation(projId)
+        }
         projectTeamChatRouter.clearDirectives(activeProjId)
         activeSupervisedTaskId?.let { tid ->
             orqenTaskStore.getTask(tid)?.let { task ->
@@ -8905,6 +8932,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeProj = _state.value.activeTeamProject ?: return
         val targetChatId = resolveTargetTeamChatId(activeProj.id, originChatId)
         projectTeamChatRouter.bindProjectTaskChat(activeProj.id, targetChatId)
+        projectTeamChatRouter.cancelStartInspection(activeProj.id, targetChatId)
         val cleanObjective = objective.trim()
         if (cleanObjective.isBlank()) return
         if (_state.value.teamAgents.none { it.config.isEnabled }) {
@@ -9327,6 +9355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _state.value.activeTeamProject?.id
         if (projectId != null) {
             val chatId = resolveTargetTeamChatId(projectId)
+            projectTeamChatRouter.cancelStartInspection(projectId, chatId)
             projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)
             val snap = projectChatSessionStore.clearChat(projectId, chatId)
             val awaitingInChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snap.activeChatId)
@@ -11072,6 +11101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     explicitInstruction = text,
                     attachmentPaths = savedPaths,
                 ).ifBlank { text }
+                projectTeamChatRouter.cancelStartInspection(projectId, targetChatId)
                 projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)
                 projectTeamChatRouter.enqueueDirective(projectId, targetChatId, finalizedObjective)
                 _state.update { st ->
@@ -11647,8 +11677,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             explicitInstruction = text,
         ).ifBlank { text }
 
-        // Explicit new task cancels any pending Start confirmation prompt only for this chat
+        // Explicit new task cancels any in-flight Start inspection and pending Start confirmation prompt only for this chat
         if (projectId != null && targetChatId != null) {
+            projectTeamChatRouter.cancelStartInspection(projectId, targetChatId)
             projectTeamChatRouter.clearPendingStartConfirmation(projectId, targetChatId)
         }
         _state.update { st ->

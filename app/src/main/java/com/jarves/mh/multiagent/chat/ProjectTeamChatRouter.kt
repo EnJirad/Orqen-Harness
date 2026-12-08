@@ -1,5 +1,10 @@
 package com.jarves.mh.multiagent.chat
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
 /**
  * Pending "Start AI Team" confirmation prompt scoped strictly to `(projectId, chatId)`.
  * Ensures delayed Start AI Team inspection responses never leak confirmation prompts
@@ -34,6 +39,7 @@ class ProjectTeamChatRouter {
     private val taskOriginChatIds = LinkedHashMap<String, String>()
     private val taskProjectIds = LinkedHashMap<String, String>()
     private val pendingConfirmations = LinkedHashMap<ProjectChatSessionKey, PendingStartConfirmation>()
+    private val startInspectionJobs = LinkedHashMap<ProjectChatSessionKey, Job>()
     private val directives = ArrayDeque<PendingTeamDirective>()
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
@@ -163,6 +169,86 @@ class ProjectTeamChatRouter {
         }
     }
 
+    /**
+     * Launches a "Start AI Team" workspace inspection coroutine strictly scoped to `(projectId, chatId)`.
+     * Cancels ONLY a prior in-flight inspection for the exact same `(projectId, chatId)` so starting
+     * AI Team in chat B never cancels chat A's inspection before chat A saves its confirmation and report.
+     */
+    fun launchStartInspection(
+        scope: CoroutineScope,
+        projectId: String,
+        chatId: String,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job {
+        val cleanProject = projectId.trim()
+        val cleanChat = chatId.trim()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) {
+            return Job().apply { cancel() }
+        }
+        val key = ProjectChatSessionKey(cleanProject, cleanChat)
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            block()
+        }
+        val previous = synchronized(lock) {
+            startInspectionJobs.put(key, job)
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (startInspectionJobs[key] === job) {
+                    startInspectionJobs.remove(key)
+                }
+            }
+        }
+        previous?.cancel()
+        job.start()
+        return job
+    }
+
+    fun hasActiveStartInspection(projectId: String?, chatId: String?): Boolean {
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
+        return synchronized(lock) {
+            val active = startInspectionJobs[ProjectChatSessionKey(cleanProject, cleanChat)]
+            active != null && !active.isCompleted && !active.isCancelled
+        }
+    }
+
+    fun hasOtherActiveStartInspection(
+        projectId: String?,
+        chatId: String?,
+        currentJob: Job?,
+    ): Boolean {
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
+        return synchronized(lock) {
+            val active = startInspectionJobs[ProjectChatSessionKey(cleanProject, cleanChat)]
+            active != null && active !== currentJob && !active.isCompleted && !active.isCancelled
+        }
+    }
+
+    fun cancelStartInspection(projectId: String?, chatId: String?) {
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return
+        val job = synchronized(lock) {
+            startInspectionJobs.remove(ProjectChatSessionKey(cleanProject, cleanChat))
+        }
+        job?.cancel()
+    }
+
+    fun cancelStartInspectionsForProject(projectId: String?) {
+        val cleanProject = projectId?.trim().orEmpty()
+        if (cleanProject.isBlank()) return
+        val jobsToCancel = synchronized(lock) {
+            val keys = startInspectionJobs.keys.filter { it.projectId == cleanProject }
+            keys.mapNotNull { startInspectionJobs.remove(it) }
+        }
+        jobsToCancel.forEach { it.cancel() }
+    }
+
     fun enqueueDirective(projectId: String, chatId: String, objective: String) {
         val cleanProject = projectId.trim()
         val cleanChat = chatId.trim()
@@ -239,7 +325,7 @@ class ProjectTeamChatRouter {
     fun clearProject(projectId: String) {
         val cleanProject = projectId.trim()
         if (cleanProject.isBlank()) return
-        synchronized(lock) {
+        val inspectionJobsToCancel = synchronized(lock) {
             projectTaskChatIds.remove(cleanProject)
             val taskIdsToRemove = taskProjectIds.entries
                 .filter { it.value == cleanProject }
@@ -250,10 +336,14 @@ class ProjectTeamChatRouter {
             }
             val pendingKeysToRemove = pendingConfirmations.keys.filter { it.projectId == cleanProject }
             pendingKeysToRemove.forEach { pendingConfirmations.remove(it) }
+            val inspectionKeysToRemove = startInspectionJobs.keys.filter { it.projectId == cleanProject }
+            val removedJobs = inspectionKeysToRemove.mapNotNull { startInspectionJobs.remove(it) }
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()
             directives.addAll(kept)
+            removedJobs
         }
+        inspectionJobsToCancel.forEach { it.cancel() }
     }
 
     companion object {
