@@ -139,6 +139,7 @@ fun CentralGroupChatScreen(
     onSendMessage: (text: String, type: GroupMessageType, targetSlot: AgentSlot?) -> Unit,
     onOpenLiveVoice: (() -> Unit)? = null,
     onBack: () -> Unit,
+    onExitProject: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
@@ -402,8 +403,11 @@ fun CentralGroupChatScreen(
                 },
                 navigationIcon = {
                     if (showBackButton) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        IconButton(onClick = onExitProject ?: onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = if (onExitProject != null) "Back to projects" else "Back",
+                            )
                         }
                     }
                 },

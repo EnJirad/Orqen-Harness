@@ -364,12 +364,15 @@ fun TeamWorkspaceScreen(
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .size(34.dp)
-                            .clickable { navigateWorkspaceBack() },
+                            .clickable {
+                                if (activeTab == TeamWorkspaceTab.CHAT && !showLiveLogsOverlay) onBackToFolders()
+                                else navigateWorkspaceBack()
+                            },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back",
+                                contentDescription = if (activeTab == TeamWorkspaceTab.CHAT && !showLiveLogsOverlay) "Back to projects" else "Back",
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(16.dp),
                             )

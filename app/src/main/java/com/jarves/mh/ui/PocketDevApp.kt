@@ -3019,6 +3019,7 @@ private fun RootScreenHost(
                             onSendMessage = { text, type, targetSlot ->
                                 viewModel.postTeamChatMessage(text, type, targetSlot)
                             },
+                            onExitProject = { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) },
                             onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },
                         )
                         TeamScreenMode.PRIVATE_CHAT -> {
