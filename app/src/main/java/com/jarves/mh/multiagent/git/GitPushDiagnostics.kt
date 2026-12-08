@@ -15,21 +15,24 @@ enum class GitPushFailureKind {
     /** Remote and local histories share no ancestor; a merge/rebase cannot be automatic. */
     UNRELATED_HISTORIES,
 
-    /** Bad, expired or under-scoped credential (PAT / token / password prompt refusal). */
+    /** Missing, invalid, or disconnected authentication credential (e.g. GitHub login needed). */
     AUTHENTICATION,
+
+    /** Authenticated account does not have write/push permission on the target repository. */
+    PERMISSION_DENIED,
 
     /** Branch protection rules rejected the update. */
     PROTECTED_BRANCH,
 
     // Kotlin block comments nest, so this KDoc must not contain a "slash asterisk" pair:
     // writing the path with its wildcard would open an inner comment and swallow the file.
-    /** PAT is missing the `workflow` scope needed to update files under `.github/workflows`. */
+    /** Connected GitHub account is missing the `workflow` scope needed to update files under `.github/workflows`. */
     WORKFLOW_SCOPE,
 
     /** Push rejected because of file size / repository size limits. */
     LARGE_FILE,
 
-    /** Remote repository does not exist or is not visible to this credential. */
+    /** Remote repository does not exist or is not visible to this account. */
     REMOTE_NOT_FOUND,
 
     /** DNS, TLS, proxy or connection failure. */
@@ -47,6 +50,8 @@ data class GitPushDiagnosis(
     val remedy: String,
     /** True when [GitPushDiagnostics] knows a safe, non-destructive recovery. */
     val autoRecoverable: Boolean,
+    /** True when re-running or starting the app's GitHub CLI login flow can fix this failure. */
+    val requiresGitHubConnect: Boolean = false,
 )
 
 /**
@@ -83,18 +88,34 @@ object GitPushDiagnostics {
         "updates were rejected because the tip of your current branch is behind",
     )
 
-    private val AUTH_MARKERS = listOf(
-        "authentication failed",
+    private val MISSING_CREDENTIAL_MARKERS = listOf(
         "could not read username",
         "could not read password",
         "terminal prompts disabled",
+        "not logged into any github hosts",
+    )
+
+    private val SSH_AUTH_MARKERS = listOf(
+        "permission denied (publickey)",
+        "host key verification failed",
+    )
+
+    private val PERMISSION_DENIED_MARKERS = listOf(
+        "write access to repository not granted",
+        "requested url returned error: 403",
+        "403 forbidden",
+        "you do not have permission to push",
+        "insufficient permission",
+        "repository is archived",
+    )
+
+    private val PERMISSION_DENIED_TO_REGEX = Regex("""permission to\s+\S+\s+denied to\s+\S+""", RegexOption.IGNORE_CASE)
+
+    private val AUTH_MARKERS = listOf(
+        "authentication failed",
         "invalid username or password",
         "support for password authentication was removed",
-        "permission denied (publickey)",
-        "403 forbidden",
         "bad credentials",
-        "requested url returned error: 403",
-        "host key verification failed",
     )
 
     private val PROTECTED_MARKERS = listOf(
@@ -107,6 +128,7 @@ object GitPushDiagnostics {
 
     private val WORKFLOW_SCOPE_MARKERS = listOf(
         "refusing to allow a personal access token to create or update workflow",
+        "refusing to allow an oauth app to create or update workflow",
         "without `workflow` scope",
         "workflow scope",
     )
@@ -145,11 +167,19 @@ object GitPushDiagnostics {
 
     /**
      * @param rawOutput combined stdout+stderr of the failed push (hints included).
+     * @param remoteUrl optional remote URL; when omitted, the classifier inspects any URL present
+     *   in [rawOutput] so non-GitHub remotes never prompt for GitHub CLI login.
      */
-    fun diagnose(rawOutput: String): GitPushDiagnosis {
-        val text = rawOutput.lowercase()
+    fun diagnose(rawOutput: String, remoteUrl: String? = null): GitPushDiagnosis {
+        val sanitized = GitHubCliGitAuth.sanitizeSecrets(rawOutput)
+        val text = sanitized.lowercase()
+        val effectiveUrl = remoteUrl?.trim()?.takeIf { it.isNotBlank() }
+            ?: GitHubCliGitAuth.extractFirstRemoteUrl(sanitized)
+        val classification = GitHubCliGitAuth.classifyRemote(effectiveUrl)
+        val isExplicitNonGitHub = classification is GitRemoteClassification.NonGitHub
 
         fun any(markers: List<String>): Boolean = markers.any { text.contains(it) }
+        val isPermissionDenied = any(PERMISSION_DENIED_MARKERS) || PERMISSION_DENIED_TO_REGEX.containsMatchIn(sanitized)
 
         // Order matters: a push can report several conditions at once, and the most
         // specific / most actionable one must win over the generic tail message.
@@ -163,9 +193,10 @@ object GitPushDiagnostics {
 
             any(WORKFLOW_SCOPE_MARKERS) -> GitPushDiagnosis(
                 kind = GitPushFailureKind.WORKFLOW_SCOPE,
-                summary = "token ไม่มีสิทธิ์ workflow จึง push ไฟล์ใน .github/workflows ไม่ได้",
-                remedy = "สร้าง PAT ใหม่ให้มี scope workflow (และ repo) แล้วใส่ key อีกครั้ง",
+                summary = "บัญชี GitHub ที่เชื่อมต่อยังไม่มีสิทธิ์ workflow จึง push ไฟล์ใน .github/workflows ไม่ได้",
+                remedy = "กด เชื่อมต่อ GitHub เพื่ออัปเดตสิทธิ์ให้มี scope workflow แล้วลอง push อีกครั้ง",
                 autoRecoverable = false,
+                requiresGitHubConnect = !isExplicitNonGitHub,
             )
 
             any(NON_FAST_FORWARD_MARKERS) -> GitPushDiagnosis(
@@ -182,11 +213,60 @@ object GitPushDiagnostics {
                 autoRecoverable = false,
             )
 
+            isPermissionDenied -> GitPushDiagnosis(
+                kind = GitPushFailureKind.PERMISSION_DENIED,
+                summary = if (isExplicitNonGitHub) {
+                    "บัญชีที่ใช้ไม่มีสิทธิ์เขียน (push) ไปยัง repo ปลายทางนี้"
+                } else {
+                    "บัญชี GitHub ที่เชื่อมต่อไว้ไม่มีสิทธิ์เขียน (push) ไปยัง repo นี้"
+                },
+                remedy = if (isExplicitNonGitHub) {
+                    "ตรวจสอบสิทธิ์การเขียนของบัญชีบน remote นี้ก่อนลอง push อีกครั้ง"
+                } else {
+                    "บัญชีนี้ล็อกอินอยู่แล้ว แต่ไม่มีสิทธิ์เขียนใน repo นี้ — ขอสิทธิ์ Write/Maintainer หรือเลือก repo ที่มีสิทธิ์เขียน"
+                },
+                autoRecoverable = false,
+                requiresGitHubConnect = false,
+            )
+
+            any(SSH_AUTH_MARKERS) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = "ยืนยันตัวตนผ่าน SSH key กับ Git ไม่สำเร็จ",
+                remedy = "เปลี่ยน remote เป็น HTTPS ของ GitHub เพื่อใช้บัญชีที่เชื่อมต่อไว้ หรือตั้งค่า SSH key ให้ถูกต้อง",
+                autoRecoverable = false,
+                requiresGitHubConnect = false,
+            )
+
+            any(MISSING_CREDENTIAL_MARKERS) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = if (isExplicitNonGitHub) {
+                    "Git ไม่ได้รับข้อมูลยืนยันตัวตนสำหรับ remote ที่ไม่ใช่ GitHub นี้"
+                } else {
+                    "Git ไม่ได้รับข้อมูลยืนยันตัวตนจากบัญชี GitHub (ยังไม่ได้เชื่อมต่อหรือ session ไม่พร้อมใช้งาน)"
+                },
+                remedy = if (isExplicitNonGitHub) {
+                    "ระบบจะไม่ส่งข้อมูลล็อกอิน GitHub ไปยัง host อื่น กรุณาตั้งค่าการยืนยันตัวตนของ remote นี้โดยตรง"
+                } else {
+                    "กดปุ่ม เชื่อมต่อ GitHub เพื่อยืนยันตัวตนผ่านบัญชี GitHub ของคุณ (ไม่ต้องกรอก PAT)"
+                },
+                autoRecoverable = false,
+                requiresGitHubConnect = !isExplicitNonGitHub,
+            )
+
             any(AUTH_MARKERS) -> GitPushDiagnosis(
                 kind = GitPushFailureKind.AUTHENTICATION,
-                summary = "ยืนยันตัวตนกับ Git ไม่สำเร็จ (token ผิด/หมดอายุ/ไม่มีสิทธิ์)",
-                remedy = "ตรวจ Personal Access Token ว่ายังใช้ได้และมีสิทธิ์ repo นี้",
+                summary = if (isExplicitNonGitHub) {
+                    "ยืนยันตัวตนกับ remote ที่ไม่ใช่ GitHub ไม่สำเร็จ"
+                } else {
+                    "ยืนยันตัวตนกับ GitHub ไม่สำเร็จ (การเชื่อมต่อบัญชีอาจหมดอายุหรือถูกยกเลิก)"
+                },
+                remedy = if (isExplicitNonGitHub) {
+                    "ตรวจสอบสิทธิ์และข้อมูลยืนยันตัวตนของ remote นี้โดยตรง (ระบบไม่ใช้ล็อกอิน GitHub กับ host อื่น)"
+                } else {
+                    "กดปุ่ม เชื่อมต่อ GitHub เพื่อล็อกอินบัญชี GitHub ใหม่อีกครั้ง"
+                },
                 autoRecoverable = false,
+                requiresGitHubConnect = !isExplicitNonGitHub,
             )
 
             any(LARGE_FILE_MARKERS) -> GitPushDiagnosis(
@@ -198,14 +278,18 @@ object GitPushDiagnostics {
 
             any(REMOTE_NOT_FOUND_MARKERS) -> GitPushDiagnosis(
                 kind = GitPushFailureKind.REMOTE_NOT_FOUND,
-                summary = "ไม่พบ repo ปลายทาง หรือ token ไม่มีสิทธิ์เห็น repo นี้",
-                remedy = "ตรวจ URL ของ repo และสิทธิ์ของ token อีกครั้ง",
+                summary = if (isExplicitNonGitHub) {
+                    "ไม่พบ repo ปลายทาง หรือไม่มีสิทธิ์เข้าถึง repo นี้"
+                } else {
+                    "ไม่พบ repo ปลายทาง หรือบัญชี GitHub ที่เชื่อมต่อไม่มีสิทธิ์เข้าถึง repo นี้"
+                },
+                remedy = "ตรวจ URL ของ repo และสิทธิ์การเข้าถึงของบัญชีอีกครั้ง",
                 autoRecoverable = false,
             )
 
             any(NETWORK_MARKERS) -> GitPushDiagnosis(
                 kind = GitPushFailureKind.NETWORK,
-                summary = "เชื่อมต่อ GitHub ไม่ได้ (เครือข่าย/DNS/TLS)",
+                summary = "เชื่อมต่อ Git ไม่ได้ (เครือข่าย/DNS/TLS)",
                 remedy = "ตรวจการเชื่อมต่ออินเทอร์เน็ตแล้วลอง push ใหม่",
                 autoRecoverable = false,
             )
@@ -228,12 +312,14 @@ object GitPushDiagnostics {
      * the progress noise and the `hint:` boilerplate. Ordered as git printed them.
      */
     fun highlights(rawOutput: String, limit: Int = 3, maxChars: Int = 200): List<String> {
-        if (rawOutput.isBlank()) return emptyList()
+        val sanitized = GitHubCliGitAuth.sanitizeSecrets(rawOutput)
+        if (sanitized.isBlank()) return emptyList()
         val picked = mutableListOf<String>()
-        for (line in rawOutput.lineSequence()) {
+        for (line in sanitized.lineSequence()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             if (trimmed.startsWith("hint:")) continue
+            if (trimmed.startsWith("ORQEN_")) continue
             val lower = trimmed.lowercase()
             // git's own trailer restates only that the push was refused; it never explains why,
             // and it is the line every caller used to surface instead of the real cause.
@@ -245,7 +331,9 @@ object GitPushDiagnostics {
                 lower.contains("rejected") ||
                 lower.contains("refusing to") ||
                 lower.contains("permission denied") ||
-                lower.contains("authentication failed")
+                lower.contains("permission to ") ||
+                lower.contains("authentication failed") ||
+                lower.contains("profile mismatch")
             if (!meaningful) continue
             if (picked.any { it.equals(trimmed, ignoreCase = true) }) continue
             picked += if (trimmed.length > maxChars) trimmed.take(maxChars - 3) + "..." else trimmed
@@ -258,8 +346,8 @@ object GitPushDiagnostics {
      * One-line, user-facing failure report built from the diagnosis plus the most
      * specific git line, so a toast never shows only the generic trailer again.
      */
-    fun describeFailure(rawOutput: String): String {
-        val diagnosis = diagnose(rawOutput)
+    fun describeFailure(rawOutput: String, remoteUrl: String? = null): String {
+        val diagnosis = diagnose(rawOutput, remoteUrl)
         val detail = highlights(rawOutput, limit = 1).firstOrNull()
         return if (detail.isNullOrBlank()) {
             "${diagnosis.summary} -- ${diagnosis.remedy}"
@@ -277,30 +365,69 @@ object GitPushDiagnostics {
     const val MARKER_DIVERGED_TOO_FAR = "ORQEN_PUSH_FAILED=diverged-too-far"
     const val MARKER_DIRTY_WORKTREE = "ORQEN_PUSH_FAILED=dirty-worktree"
     const val MARKER_REBASE_CONFLICT = "ORQEN_PUSH_FAILED=rebase-conflict"
+    const val MARKER_GITHUB_CLI_MISSING = "ORQEN_PUSH_FAILED=github-cli-missing"
+    const val MARKER_GITHUB_AUTH_REQUIRED = "ORQEN_PUSH_FAILED=github-auth-required"
+    const val MARKER_GITHUB_PROFILE_MISMATCH = "ORQEN_PUSH_FAILED=github-profile-mismatch"
+    const val MARKER_GITHUB_SESSION_INVALID = "ORQEN_PUSH_FAILED=github-session-invalid"
 
     /**
      * Like [diagnose], but when a push script already decided why it stopped, report that
      * decision instead of re-deriving a vaguer cause from git's output.
      */
-    fun diagnoseWithScriptMarkers(rawOutput: String): GitPushDiagnosis {
-        val base = diagnose(rawOutput)
+    fun diagnoseWithScriptMarkers(rawOutput: String, remoteUrl: String? = null): GitPushDiagnosis {
+        val base = diagnose(rawOutput, remoteUrl)
         return when {
+            rawOutput.contains(MARKER_GITHUB_CLI_MISSING) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = "ยังไม่ได้ติดตั้ง GitHub CLI ในสภาพแวดล้อมสำหรับ Push",
+                remedy = "กดปุ่ม เชื่อมต่อ GitHub เพื่อติดตั้งและเชื่อมต่อบัญชี GitHub ก่อนลอง Push อีกครั้ง",
+                autoRecoverable = false,
+                requiresGitHubConnect = true,
+            )
+
+            rawOutput.contains(MARKER_GITHUB_PROFILE_MISMATCH) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = "บัญชี GitHub CLI ในสภาพแวดล้อม Push ไม่ตรงกับบัญชีที่ล็อกอินไว้ในแอป",
+                remedy = "กดปุ่ม เชื่อมต่อ GitHub เพื่อเชื่อมบัญชีให้ตรงกันก่อนลอง Push อีกครั้ง",
+                autoRecoverable = false,
+                requiresGitHubConnect = true,
+            )
+
+            rawOutput.contains(MARKER_GITHUB_SESSION_INVALID) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = "การเชื่อมต่อบัญชี GitHub ใช้งานไม่ได้หรือหมดอายุแล้ว",
+                remedy = "กดปุ่ม เชื่อมต่อ GitHub เพื่อล็อกอินบัญชี GitHub ใหม่อีกครั้ง (ไม่ต้องกรอก PAT)",
+                autoRecoverable = false,
+                requiresGitHubConnect = true,
+            )
+
+            rawOutput.contains(MARKER_GITHUB_AUTH_REQUIRED) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.AUTHENTICATION,
+                summary = "ยังไม่ได้เชื่อมต่อบัญชี GitHub สำหรับ Push",
+                remedy = "กดปุ่ม เชื่อมต่อ GitHub เพื่อล็อกอินบัญชี GitHub และใช้สิทธิ์นั้น Push โดยไม่ต้องกรอก PAT",
+                autoRecoverable = false,
+                requiresGitHubConnect = true,
+            )
+
             rawOutput.contains(MARKER_DIVERGED_TOO_FAR) -> base.copy(
                 summary = "repo ปลายทางมีประวัติห่างจากเครื่องนี้มากเกินกว่าจะรวมให้อัตโนมัติ",
                 remedy = "ตรวจว่า URL ของ repo ตรงกับโปรเจกต์นี้หรือไม่ (git remote -v) แล้ว push ไปยัง repo ที่ถูกต้อง",
                 autoRecoverable = false,
+                requiresGitHubConnect = false,
             )
 
             rawOutput.contains(MARKER_DIRTY_WORKTREE) -> base.copy(
                 summary = "remote มี commit ใหม่ และเครื่องนี้ยังมีการแก้ไขที่ไม่ได้ commit",
                 remedy = "commit หรือ stash การแก้ไขในเครื่องก่อน แล้วกด push อีกครั้ง",
                 autoRecoverable = false,
+                requiresGitHubConnect = false,
             )
 
             rawOutput.contains(MARKER_REBASE_CONFLICT) -> base.copy(
                 summary = "commit ในเครื่องชนกับ commit บน remote (rebase conflict)",
                 remedy = "แก้ conflict ด้วย git pull --rebase ด้วยตัวเอง แล้วกด push อีกครั้ง",
                 autoRecoverable = false,
+                requiresGitHubConnect = false,
             )
 
             else -> base

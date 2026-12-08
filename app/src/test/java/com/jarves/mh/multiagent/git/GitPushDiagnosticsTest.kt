@@ -172,6 +172,55 @@ class GitPushDiagnosticsTest {
         )
     }
 
+    @Test
+    fun couldNotReadUsernameOnGitHubPromptsConnectWithoutBlamingExpiredPat() {
+        val output = """
+            fatal: could not read Username for 'https://github.com': No such device or address
+            error: failed to push some refs to 'https://github.com/EnJirad/Orqen-Harness.git'
+        """.trimIndent()
+        val diagnosis = GitPushDiagnostics.diagnose(output)
+        assertEquals(GitPushFailureKind.AUTHENTICATION, diagnosis.kind)
+        assertTrue("GitHub HTTPS missing credential should offer Connect GitHub", diagnosis.requiresGitHubConnect)
+        assertFalse("Should not falsely blame an expired token", diagnosis.summary.contains("หมดอายุ"))
+        assertTrue("Remedy should guide user to Connect GitHub", diagnosis.remedy.contains("เชื่อมต่อ GitHub"))
+    }
+
+    @Test
+    fun writePermissionDeniedIsSeparatedFromLoginFailures() {
+        val output = """
+            remote: Permission to SomeOrg/LockedRepo.git denied to EnJirad.
+            fatal: unable to access 'https://github.com/SomeOrg/LockedRepo.git/': The requested URL returned error: 403
+        """.trimIndent()
+        val diagnosis = GitPushDiagnostics.diagnose(output)
+        assertEquals(GitPushFailureKind.PERMISSION_DENIED, diagnosis.kind)
+        assertFalse("Connected account lacking write access must NOT prompt re-login", diagnosis.requiresGitHubConnect)
+        assertFalse(diagnosis.autoRecoverable)
+        assertTrue(diagnosis.summary.contains("ไม่มีสิทธิ์เขียน"))
+    }
+
+    @Test
+    fun nonGitHubRemoteAuthFailureDoesNotPromptConnectGitHub() {
+        val output = "fatal: could not read Username for 'https://gitlab.com': terminal prompts disabled"
+        val diagnosis = GitPushDiagnostics.diagnose(output, remoteUrl = "https://gitlab.com/org/repo.git")
+        assertEquals(GitPushFailureKind.AUTHENTICATION, diagnosis.kind)
+        assertFalse("Non-GitHub remote must NEVER prompt Connect GitHub", diagnosis.requiresGitHubConnect)
+    }
+
+    @Test
+    fun githubAuthScriptMarkersRequestConnectGitHub() {
+        for (marker in listOf(
+            GitPushDiagnostics.MARKER_GITHUB_AUTH_REQUIRED,
+            GitPushDiagnostics.MARKER_GITHUB_CLI_MISSING,
+            GitPushDiagnostics.MARKER_GITHUB_PROFILE_MISMATCH,
+            GitPushDiagnostics.MARKER_GITHUB_SESSION_INVALID,
+        )) {
+            val diagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(marker)
+            assertEquals(GitPushFailureKind.AUTHENTICATION, diagnosis.kind)
+            assertTrue("Expected requiresGitHubConnect for $marker", diagnosis.requiresGitHubConnect)
+            assertFalse(diagnosis.autoRecoverable)
+        }
+    }
+
     // --- Recovery against a real remote -----------------------------------
 
     private fun git(dir: File, vararg args: String): String {

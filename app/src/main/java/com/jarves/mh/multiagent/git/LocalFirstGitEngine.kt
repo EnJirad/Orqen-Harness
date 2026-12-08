@@ -78,6 +78,11 @@ data class GitOperationResult(
     val message: String = "",
     val errorDetails: String = "",
     val recoverable: Boolean = true,
+    val failureKind: GitPushFailureKind? = null,
+    val requiresGitHubConnect: Boolean = false,
+    val shouldPromptGitHubConnect: Boolean = false,
+    val localCommitPreserved: Boolean = false,
+    val authOutcome: GitPushAuthOutcome = GitPushAuthOutcome.NONE,
 )
 
 /**
@@ -86,10 +91,16 @@ data class GitOperationResult(
  * - Local edits, status, diff, and checkpoint commits are completely decoupled from remote push.
  * - Remote pull NEVER silently discards or overwrites uncommitted local modifications.
  * - Remote push requires explicit user approval or verified Auto Push policy.
+ * - Supported GitHub HTTPS remotes authenticate via GitHub CLI (`gh auth git-credential`) in the
+ *   same profile as the app's GitHub login, never embedding secrets in URLs or logs and never
+ *   attaching GitHub CLI credentials to non-GitHub remotes.
  * - All Git errors are structured, visible, and recoverable.
  */
 class LocalFirstGitEngine(
     private val workspaceDir: File,
+    private val githubAuthProfile: GitHubCliAuthProfile = GitHubCliAuthProfile.defaultHost(),
+    private val authVerifier: GitHubCliAuthVerifier = ProcessGitHubCliAuthVerifier(),
+    private val gitCommandRunner: ((args: List<String>, env: Map<String, String>) -> Result<String>)? = null,
 ) {
     private val canonicalWorkspace: File = workspaceDir.canonicalFile
 
@@ -103,7 +114,9 @@ class LocalFirstGitEngine(
             .getOrDefault("main")
             .trim()
             .ifBlank { "main" }
-        val remoteUrl = runGit("remote", "get-url", "origin").getOrDefault("").trim()
+        val remoteUrl = GitHubCliGitAuth.stripCredentials(
+            runGit("remote", "get-url", "origin").getOrDefault("").trim(),
+        )
         val porcelain = runGit("status", "--porcelain=v1", "-uall").getOrDefault("")
         val changes = parsePorcelainStatus(porcelain)
         val hasConflicts = changes.any { it.status == GitFileChangeStatus.CONFLICTED }
@@ -274,26 +287,110 @@ class LocalFirstGitEngine(
             )
         }
         val targetBranch = branchName?.takeIf { it.isNotBlank() } ?: state.activeBranch
-        val pushRes = runGit("push", "-u", remoteName, targetBranch)
+        val headSha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
+        val isAutoPush = !policy.explicitUserApproval
+
+        val rawRemoteUrl = runGit("remote", "get-url", remoteName).getOrDefault("").trim()
+        val remoteClassification = GitHubCliGitAuth.classifyRemote(rawRemoteUrl)
+        val sanitizedRemoteUrl = when (remoteClassification) {
+            is GitRemoteClassification.SupportedGitHubHttps -> {
+                if (remoteClassification.hadEmbeddedCredentials) {
+                    runGit("remote", "set-url", remoteName, remoteClassification.sanitizedUrl)
+                }
+                remoteClassification.sanitizedUrl
+            }
+            is GitRemoteClassification.NonGitHub -> remoteClassification.sanitizedUrl
+            GitRemoteClassification.InvalidOrEmpty -> ""
+        }
+
+        if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+            val verification = authVerifier.verify(githubAuthProfile)
+            val authFailureMarker = when (verification) {
+                is GitHubCliAuthVerification.Authenticated -> null
+                is GitHubCliAuthVerification.CliNotInstalled -> GitPushDiagnostics.MARKER_GITHUB_CLI_MISSING
+                is GitHubCliAuthVerification.NotAuthenticated -> GitPushDiagnostics.MARKER_GITHUB_AUTH_REQUIRED
+                is GitHubCliAuthVerification.SessionInvalid -> GitPushDiagnostics.MARKER_GITHUB_SESSION_INVALID
+                is GitHubCliAuthVerification.ProfileMismatch -> GitPushDiagnostics.MARKER_GITHUB_PROFILE_MISMATCH
+            }
+            if (authFailureMarker != null) {
+                val detailLine = when (verification) {
+                    is GitHubCliAuthVerification.ProfileMismatch ->
+                        "GitHub CLI profile mismatch: expected ${verification.expectedLogin}, active ${verification.actualLogin}"
+                    is GitHubCliAuthVerification.CliNotInstalled ->
+                        "GitHub CLI not executable at ${verification.executablePath}"
+                    is GitHubCliAuthVerification.NotAuthenticated -> verification.details
+                    is GitHubCliAuthVerification.SessionInvalid -> verification.details
+                    is GitHubCliAuthVerification.Authenticated -> ""
+                }
+                val markerLog = listOf(detailLine, authFailureMarker).filter { it.isNotBlank() }.joinToString("\n")
+                val diagnosis = GitPushDiagnostics.diagnoseWithScriptMarkers(markerLog, sanitizedRemoteUrl)
+                val promptState = GitHubCliGitAuth.resolvePushPromptState(
+                    isAutoPush = isAutoPush,
+                    remoteClassification = remoteClassification,
+                    diagnosis = diagnosis,
+                    localCommitSha = headSha,
+                    localCommitPreserved = headSha.isNotBlank(),
+                )
+                return@withContext GitOperationResult(
+                    success = false,
+                    commitSha = headSha,
+                    message = "Git push failed: ${diagnosis.summary}",
+                    errorDetails = "${diagnosis.summary} -- ${promptState.remedy}",
+                    recoverable = true,
+                    failureKind = diagnosis.kind,
+                    requiresGitHubConnect = diagnosis.requiresGitHubConnect,
+                    shouldPromptGitHubConnect = promptState.showConnectGitHubAction,
+                    localCommitPreserved = promptState.localCommitPreserved,
+                    authOutcome = promptState.outcome,
+                )
+            }
+        }
+
+        val pushRes = runRemoteGit(remoteClassification, "push", "-u", remoteName, targetBranch)
         if (pushRes.isSuccess) {
-            val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
+            val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault(headSha).trim()
             return@withContext GitOperationResult(
                 success = true,
                 commitSha = sha,
                 message = "Pushed $targetBranch ($sha) to $remoteName.",
+                localCommitPreserved = sha.isNotBlank(),
+                authOutcome = if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+                    GitPushAuthOutcome.AUTHENTICATED
+                } else {
+                    GitPushAuthOutcome.NONE
+                },
             )
         }
-        val pushOutput = pushRes.exceptionOrNull()?.message.orEmpty()
-        val diagnosis = GitPushDiagnostics.diagnose(pushOutput)
+        val pushOutput = GitHubCliGitAuth.sanitizeSecrets(pushRes.exceptionOrNull()?.message.orEmpty())
+        val diagnosis = GitPushDiagnostics.diagnose(pushOutput, sanitizedRemoteUrl)
         if (autoRecoverNonFastForward && diagnosis.autoRecoverable) {
-            val recovered = recoverFromNonFastForward(remoteName, targetBranch)
+            val recovered = recoverFromNonFastForward(
+                remoteName = remoteName,
+                branchName = targetBranch,
+                remoteClassification = remoteClassification,
+                isAutoPush = isAutoPush,
+                headSha = headSha,
+            )
             if (recovered != null) return@withContext recovered
         }
+        val promptState = GitHubCliGitAuth.resolvePushPromptState(
+            isAutoPush = isAutoPush,
+            remoteClassification = remoteClassification,
+            diagnosis = diagnosis,
+            localCommitSha = headSha,
+            localCommitPreserved = headSha.isNotBlank(),
+        )
         GitOperationResult(
             success = false,
+            commitSha = headSha,
             message = "Git push failed: ${diagnosis.summary}",
-            errorDetails = GitPushDiagnostics.describeFailure(pushOutput),
-            recoverable = diagnosis.autoRecoverable,
+            errorDetails = GitPushDiagnostics.describeFailure(pushOutput, sanitizedRemoteUrl),
+            recoverable = diagnosis.autoRecoverable || diagnosis.requiresGitHubConnect,
+            failureKind = diagnosis.kind,
+            requiresGitHubConnect = diagnosis.requiresGitHubConnect,
+            shouldPromptGitHubConnect = promptState.showConnectGitHubAction,
+            localCommitPreserved = promptState.localCommitPreserved,
+            authOutcome = promptState.outcome,
         )
     }
 
@@ -301,8 +398,14 @@ class LocalFirstGitEngine(
      * Integrates the remote branch before retrying a non-fast-forward push.
      * Returns null when recovery was not possible so the caller reports the original failure.
      */
-    private fun recoverFromNonFastForward(remoteName: String, branchName: String): GitOperationResult? {
-        if (runGit("fetch", remoteName, branchName).isFailure) return null
+    private fun recoverFromNonFastForward(
+        remoteName: String,
+        branchName: String,
+        remoteClassification: GitRemoteClassification,
+        isAutoPush: Boolean,
+        headSha: String,
+    ): GitOperationResult? {
+        if (runRemoteGit(remoteClassification, "fetch", remoteName, branchName).isFailure) return null
         val remoteRef = "$remoteName/$branchName"
         val counts = runGit("rev-list", "--left-right", "--count", "$remoteRef...HEAD").getOrNull() ?: return null
         val parts = counts.trim().split(Regex("\\s+"))
@@ -314,12 +417,14 @@ class LocalFirstGitEngine(
             // Rewriting a long local history onto a remote lineage is a decision, not a repair.
             return GitOperationResult(
                 success = false,
+                commitSha = headSha,
                 message = "Git push blocked: histories diverged too far to integrate automatically " +
                     "(ahead $ahead, behind $behind).",
                 errorDetails = "Local and remote have $ahead and $behind unique commits. Confirm the remote " +
                     "URL points at the intended repository, then reconcile manually (git pull --rebase) " +
                     "before pushing again.",
                 recoverable = true,
+                localCommitPreserved = headSha.isNotBlank(),
             )
         }
 
@@ -327,9 +432,11 @@ class LocalFirstGitEngine(
         if (dirty) {
             return GitOperationResult(
                 success = false,
+                commitSha = headSha,
                 message = "Git push blocked: remote is ahead ($behind commit(s)) and local changes are uncommitted.",
                 errorDetails = "Commit or stash local changes first, then push again.",
                 recoverable = true,
+                localCommitPreserved = headSha.isNotBlank(),
             )
         }
 
@@ -341,9 +448,11 @@ class LocalFirstGitEngine(
                 runGit("rebase", "--abort")
                 return GitOperationResult(
                     success = false,
+                    commitSha = headSha,
                     message = "Git push blocked: local commits conflict with the remote (ahead $ahead, behind $behind).",
                     errorDetails = "Resolve the conflicts manually (git pull --rebase) and push again.",
                     recoverable = true,
+                    localCommitPreserved = headSha.isNotBlank(),
                 )
             }
             Result.success("")
@@ -351,28 +460,54 @@ class LocalFirstGitEngine(
         if (integrate.isFailure) {
             return GitOperationResult(
                 success = false,
+                commitSha = headSha,
                 message = "Git push blocked: could not fast-forward onto $remoteRef.",
                 errorDetails = integrate.exceptionOrNull()?.message.orEmpty(),
                 recoverable = true,
+                localCommitPreserved = headSha.isNotBlank(),
             )
         }
 
-        val retry = runGit("push", "-u", remoteName, branchName)
-        val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault("").trim()
+        val retry = runRemoteGit(remoteClassification, "push", "-u", remoteName, branchName)
+        val sha = runGit("rev-parse", "--short", "HEAD").getOrDefault(headSha).trim()
+        val sanitizedRemoteUrl = when (remoteClassification) {
+            is GitRemoteClassification.SupportedGitHubHttps -> remoteClassification.sanitizedUrl
+            is GitRemoteClassification.NonGitHub -> remoteClassification.sanitizedUrl
+            GitRemoteClassification.InvalidOrEmpty -> ""
+        }
         return if (retry.isSuccess) {
             GitOperationResult(
                 success = true,
                 commitSha = sha,
                 message = "Integrated $behind remote commit(s) into $branchName and pushed ($sha).",
+                localCommitPreserved = sha.isNotBlank(),
+                authOutcome = if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+                    GitPushAuthOutcome.AUTHENTICATED
+                } else {
+                    GitPushAuthOutcome.NONE
+                },
             )
         } else {
-            val retryOutput = retry.exceptionOrNull()?.message.orEmpty()
+            val retryOutput = GitHubCliGitAuth.sanitizeSecrets(retry.exceptionOrNull()?.message.orEmpty())
+            val retryDiagnosis = GitPushDiagnostics.diagnose(retryOutput, sanitizedRemoteUrl)
+            val promptState = GitHubCliGitAuth.resolvePushPromptState(
+                isAutoPush = isAutoPush,
+                remoteClassification = remoteClassification,
+                diagnosis = retryDiagnosis,
+                localCommitSha = sha,
+                localCommitPreserved = sha.isNotBlank(),
+            )
             GitOperationResult(
                 success = false,
-                message = "Git push failed after integrating remote commits: " +
-                    GitPushDiagnostics.diagnose(retryOutput).summary,
-                errorDetails = GitPushDiagnostics.describeFailure(retryOutput),
+                commitSha = sha,
+                message = "Git push failed after integrating remote commits: ${retryDiagnosis.summary}",
+                errorDetails = GitPushDiagnostics.describeFailure(retryOutput, sanitizedRemoteUrl),
                 recoverable = true,
+                failureKind = retryDiagnosis.kind,
+                requiresGitHubConnect = retryDiagnosis.requiresGitHubConnect,
+                shouldPromptGitHubConnect = promptState.showConnectGitHubAction,
+                localCommitPreserved = promptState.localCommitPreserved,
+                authOutcome = promptState.outcome,
             )
         }
     }
@@ -384,12 +519,14 @@ class LocalFirstGitEngine(
         if (!isGitRepository()) {
             return@withContext GitOperationResult(false, message = "Not a Git repository", recoverable = true)
         }
-        val res = runGit("fetch", remoteName)
+        val remoteUrl = runGit("remote", "get-url", remoteName).getOrDefault("").trim()
+        val classification = GitHubCliGitAuth.classifyRemote(remoteUrl)
+        val res = runRemoteGit(classification, "fetch", remoteName)
         if (res.isFailure) {
             GitOperationResult(
                 success = false,
                 message = "Git fetch failed.",
-                errorDetails = res.exceptionOrNull()?.message.orEmpty(),
+                errorDetails = GitHubCliGitAuth.sanitizeSecrets(res.exceptionOrNull()?.message.orEmpty()),
                 recoverable = true,
             )
         } else {
@@ -428,11 +565,12 @@ class LocalFirstGitEngine(
                 behindCount = preState.behindCount,
             )
         }
-        val fetchRes = runGit("fetch", remoteName)
+        val classification = GitHubCliGitAuth.classifyRemote(preState.remoteUrl)
+        val fetchRes = runRemoteGit(classification, "fetch", remoteName)
         if (fetchRes.isFailure) {
             return@withContext GitPullResult(
                 outcome = GitPullOutcome.ERROR,
-                message = "Fetch failed: ${fetchRes.exceptionOrNull()?.message.orEmpty()}",
+                message = "Fetch failed: ${GitHubCliGitAuth.sanitizeSecrets(fetchRes.exceptionOrNull()?.message.orEmpty())}",
             )
         }
         val postFetch = inspectLocalState()
@@ -453,11 +591,11 @@ class LocalFirstGitEngine(
             )
         }
         val targetBranch = branchName?.takeIf { it.isNotBlank() } ?: postFetch.activeBranch
-        val pullRes = runGit("pull", "--ff-only", remoteName, targetBranch)
+        val pullRes = runRemoteGit(classification, "pull", "--ff-only", remoteName, targetBranch)
         if (pullRes.isFailure) {
             return@withContext GitPullResult(
                 outcome = GitPullOutcome.CONFLICT_OR_DIVERGED,
-                message = "Fast-forward pull declined to protect local state: ${pullRes.exceptionOrNull()?.message.orEmpty()}",
+                message = "Fast-forward pull declined to protect local state: ${GitHubCliGitAuth.sanitizeSecrets(pullRes.exceptionOrNull()?.message.orEmpty())}",
                 aheadCount = postFetch.aheadCount,
                 behindCount = postFetch.behindCount,
             )
@@ -470,15 +608,47 @@ class LocalFirstGitEngine(
         )
     }
 
-    private fun runGit(vararg args: String): Result<String> = runCatching {
-        val pb = ProcessBuilder(listOf("git") + args)
-            .directory(canonicalWorkspace)
-            .redirectErrorStream(true)
-        val proc = pb.start()
-        val out = proc.inputStream.bufferedReader().readText()
-        val code = proc.waitFor()
-        if (code != 0) error("git ${args.joinToString(" ")} exited with $code: $out")
-        out
+    private fun runRemoteGit(
+        remoteClassification: GitRemoteClassification,
+        vararg args: String,
+    ): Result<String> {
+        val (fullArgs, env) = if (remoteClassification is GitRemoteClassification.SupportedGitHubHttps) {
+            val helperArgs = GitHubCliGitAuth.gitCredentialHelperArgs(
+                remoteUrl = remoteClassification.sanitizedUrl,
+                profile = githubAuthProfile,
+            )
+            (helperArgs + args.toList()) to GitHubCliGitAuth.buildProcessEnvironment(githubAuthProfile)
+        } else {
+            args.toList() to mapOf(
+                "GIT_TERMINAL_PROMPT" to "0",
+                "GCM_INTERACTIVE" to "never",
+            )
+        }
+        return runGitWithEnv(fullArgs, env)
+    }
+
+    private fun runGit(vararg args: String): Result<String> =
+        runGitWithEnv(args.toList(), mapOf("GIT_TERMINAL_PROMPT" to "0"))
+
+    private fun runGitWithEnv(args: List<String>, extraEnv: Map<String, String>): Result<String> {
+        gitCommandRunner?.let { runner ->
+            return runner(args, extraEnv)
+        }
+        return runCatching {
+            val pb = ProcessBuilder(listOf("git") + args)
+                .directory(canonicalWorkspace)
+                .redirectErrorStream(true)
+            pb.environment().putAll(extraEnv)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            if (code != 0) {
+                val safeOut = GitHubCliGitAuth.sanitizeSecrets(out)
+                val safeArgs = GitHubCliGitAuth.sanitizeSecrets(args.joinToString(" "))
+                error("git $safeArgs exited with $code: $safeOut")
+            }
+            out
+        }
     }
 
     companion object {

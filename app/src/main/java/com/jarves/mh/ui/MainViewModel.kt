@@ -343,6 +343,8 @@ data class AppUiState(
     val teamGitPushRunning: Boolean = false,
     val teamActiveProjectHasGitRemote: Boolean = false,
     val teamAutoPushGitEnabled: Boolean = false,
+    val teamGitPushAuthPrompt: com.jarves.mh.multiagent.git.GitPushPromptState =
+        com.jarves.mh.multiagent.git.GitPushPromptState(),
     val teamParallelSwarmEnabled: Boolean = true,
     val apiPingStatus: ApiPingStatus = ApiPingStatus.IDLE,
     val apiPingMessage: String? = null,
@@ -5699,6 +5701,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         githubUserCode = null,
                         githubVerificationUri = null,
                         githubMessage = str(R.string.vm_github_connected_as, login),
+                        teamGitPushAuthPrompt = com.jarves.mh.multiagent.git.GitPushPromptState(),
                     )
                 }
                 refreshGitHubRepositories()
@@ -5894,12 +5897,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         com.jarves.mh.runtime.GitHubApkShell { workspace, guestPath, script ->
             val runtime = installer.installedRuntime()
             val outputFile = File(getApplication<Application>().cacheDir, "gh-apk-${System.nanoTime()}.log")
+            val authProfile = com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(
+                expectedLogin = _state.value.githubLogin,
+                ghExecutablePath = RuntimeInstaller.GITHUB_CLI_GUEST_PATH,
+            )
             try {
                 val process = installer.process(
                     runtime.proot,
                     runtime.rootfs,
                     workspace,
-                    githubCliEnvironment(),
+                    com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildProcessEnvironment(
+                        profile = authProfile,
+                        base = githubCliEnvironment(),
+                    ),
                     listOf("/usr/bin/bash", "-lc", script),
                     guestWorkspacePath = guestPath,
                     outputFile = outputFile,
@@ -10207,7 +10217,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         GitCoordinator(resolveTeamCanonicalWorkspace(project).hostDir)
 
     fun teamGitHubSyncCoordinatorFor(project: Project): com.jarves.mh.multiagent.git.GitHubSyncCoordinator =
-        com.jarves.mh.multiagent.git.GitHubSyncCoordinator(resolveTeamCanonicalWorkspace(project).hostDir)
+        com.jarves.mh.multiagent.git.GitHubSyncCoordinator(
+            workspaceDir = resolveTeamCanonicalWorkspace(project).hostDir,
+            githubAuthProfile = com.jarves.mh.multiagent.git.GitHubCliAuthProfile.defaultHost(
+                expectedLogin = _state.value.githubLogin,
+            ),
+        )
 
     private fun isHostGitAvailable(): Boolean = runCatching {
         val proc = ProcessBuilder("git", "--version").redirectErrorStream(true).start()
@@ -10358,6 +10373,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun dismissTeamGitPushAuthPrompt() {
+        _state.update {
+            it.copy(teamGitPushAuthPrompt = com.jarves.mh.multiagent.git.GitPushPromptState())
+        }
+    }
+
+    /**
+     * Triggered when the user clicks "เชื่อมต่อ GitHub" after a manual push reported missing or
+     * unusable GitHub authentication. Reuses the app's existing GitHub CLI OAuth login flow
+     * instead of requesting a Personal Access Token (PAT).
+     */
+    fun connectGitHubForTeamPush() {
+        dismissTeamGitPushAuthPrompt()
+        startGitHubLogin()
+    }
+
     fun pushTeamProjectToGit(
         gitUrl: String? = null,
         apiKey: String? = null,
@@ -10383,16 +10414,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val savedUrl = gitUrl?.trim()?.takeIf { it.isNotBlank() }
-            ?: teamGitPrefs.getString("git_url_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
-        val savedKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
-            ?: teamGitPrefs.getString("git_key_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
+        // Never persist or embed PAT/secrets in git URLs or SharedPreferences for GitHub pushes.
+        val sanitizedInputUrl = gitUrl?.trim()?.takeIf { it.isNotBlank() }
+            ?.let { com.jarves.mh.multiagent.git.GitHubCliGitAuth.stripCredentials(it) }
+        val storedUrl = teamGitPrefs.getString("git_url_${project.id}", "")?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { com.jarves.mh.multiagent.git.GitHubCliGitAuth.stripCredentials(it) }
+        val savedUrl = sanitizedInputUrl ?: storedUrl
 
-        if (!gitUrl.isNullOrBlank()) {
-            teamGitPrefs.edit().putString("git_url_${project.id}", gitUrl.trim()).apply()
-        }
-        if (!apiKey.isNullOrBlank()) {
-            teamGitPrefs.edit().putString("git_key_${project.id}", apiKey.trim()).apply()
+        if (!sanitizedInputUrl.isNullOrBlank()) {
+            teamGitPrefs.edit().putString("git_url_${project.id}", sanitizedInputUrl).apply()
         }
 
         val hasLocalRemote = detectTeamProjectGitRemote(project.id)
@@ -10407,6 +10438,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 teamGitPushRunning = true,
                 teamActiveProjectHasGitRemote = true,
+                teamGitPushAuthPrompt = if (!isAuto) {
+                    com.jarves.mh.multiagent.git.GitPushPromptState()
+                } else {
+                    it.teamGitPushAuthPrompt
+                },
                 toastMessage = if (isAuto) "กำลัง Auto-Push โปรเจกต์ ${project.name} ขึ้น Git…" else "กำลัง Push โค้ดขึ้น Git…",
             )
         }
@@ -10416,77 +10452,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val installed = installer.installedRuntime()
                 val canonical = resolveTeamCanonicalWorkspace(project)
                 val workspace = canonical.hostDir
-
-                // Inject API key / PAT safely into https URL only inside the push command (never logged)
-                val authRemoteUrl = if (!savedUrl.isNullOrBlank() && !savedKey.isNullOrBlank() && savedUrl.startsWith("https://") && !savedUrl.contains("@")) {
-                    val encodedKey = java.net.URLEncoder.encode(savedKey, "UTF-8")
-                    savedUrl.replaceFirst("https://", "https://x-access-token:$encodedKey@")
-                } else {
-                    savedUrl
-                }
-
-                val script = buildString {
-                    appendLine("set -e")
-                    appendLine("if [ ! -d .git ]; then git init -b main || git init; fi")
-                    appendLine("git config user.name \"ORQEN AI Team\" || true")
-                    appendLine("git config user.email \"orqen@local\" || true")
-                    appendLine("if [ -n \"\$(git ls-files -u 2>/dev/null)\" ]; then echo 'Push blocked: unresolved merge conflicts exist.' >&2; exit 2; fi")
-                    if (!authRemoteUrl.isNullOrBlank()) {
-                        val esc = authRemoteUrl.replace("'", "'\"'\"'")
-                        appendLine("if git remote get-url origin >/dev/null 2>&1; then git remote set-url origin '$esc'; else git remote add origin '$esc'; fi")
-                    }
-                    appendLine("git add -A")
-                    appendLine("git diff --cached --quiet || git commit -m 'chore: sync from ORQEN AI Team'")
-                    appendLine("BRANCH=\$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)")
-                    appendLine("PUSH_LOG=\"\$(git rev-parse --git-dir 2>/dev/null || echo .git)/orqen-push.log\"")
-                    appendLine(": > \"\$PUSH_LOG\"")
-                    appendLine("PUSHED=0")
-                    appendLine("if git push -u origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-                    appendLine("  PUSHED=1")
-                    appendLine("elif grep -qiE 'fetch first|non-fast-forward|remote contains work' \"\$PUSH_LOG\" 2>/dev/null; then")
-                    appendLine("  echo 'ORQEN_PUSH_RECOVERY=non-fast-forward' >>\"\$PUSH_LOG\"")
-                    appendLine("  if git fetch origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-                    appendLine("    if [ -n \"\$(git status --porcelain 2>/dev/null)\" ]; then")
-                    appendLine("      echo 'ORQEN_PUSH_FAILED=dirty-worktree' >>\"\$PUSH_LOG\"")
-                    appendLine("    else")
-                    appendLine("      AHEAD=\$(git rev-list --count \"origin/\$BRANCH..HEAD\" 2>/dev/null || echo 0)")
-                    appendLine("      BEHIND=\$(git rev-list --count \"HEAD..origin/\$BRANCH\" 2>/dev/null || echo 0)")
-                    // Same bound as LocalFirstGitEngine: a fast-forward is always safe, but rewriting a
-                    // long local history onto a remote lineage is a decision for the user, not a repair.
-                    appendLine("      if [ \"\$AHEAD\" -gt 0 ] && [ \$((AHEAD + BEHIND)) -gt 25 ]; then")
-                    appendLine("        echo 'ORQEN_PUSH_FAILED=diverged-too-far' >>\"\$PUSH_LOG\"")
-                    appendLine("      elif [ \"\$AHEAD\" = \"0\" ]; then")
-                    appendLine("        git merge --ff-only \"origin/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1 || echo 'ORQEN_PUSH_FAILED=ff-merge' >>\"\$PUSH_LOG\"")
-                    appendLine("      elif ! git rebase \"origin/\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-                    appendLine("        git rebase --abort >/dev/null 2>&1 || true")
-                    appendLine("        echo 'ORQEN_PUSH_FAILED=rebase-conflict' >>\"\$PUSH_LOG\"")
-                    appendLine("      fi")
-                    appendLine("      if ! grep -q 'ORQEN_PUSH_FAILED=' \"\$PUSH_LOG\" 2>/dev/null; then")
-                    appendLine("        if git push -u origin \"\$BRANCH\" >>\"\$PUSH_LOG\" 2>&1; then")
-                    appendLine("          PUSHED=1")
-                    appendLine("          echo 'ORQEN_PUSH_RECOVERED=1' >>\"\$PUSH_LOG\"")
-                    appendLine("        else")
-                    appendLine("          echo 'ORQEN_PUSH_FAILED=retry-rejected' >>\"\$PUSH_LOG\"")
-                    appendLine("        fi")
-                    appendLine("      fi")
-                    appendLine("    fi")
-                    appendLine("  else")
-                    appendLine("    echo 'ORQEN_PUSH_FAILED=fetch' >>\"\$PUSH_LOG\"")
-                    appendLine("  fi")
-                    appendLine("fi")
-                    appendLine("cat \"\$PUSH_LOG\"")
-                    appendLine("if [ \"\$PUSHED\" = \"1\" ]; then")
-                    appendLine("  echo \"ORQEN_PUSHED_SHA=\$(git rev-parse HEAD 2>/dev/null || true)\"")
-                    appendLine("else")
-                    appendLine("  exit 1")
-                    appendLine("fi")
-                }
+                val expectedLogin = _state.value.githubLogin?.takeIf { it.isNotBlank() }
+                val authProfile = com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(
+                    expectedLogin = expectedLogin,
+                    ghExecutablePath = RuntimeInstaller.GITHUB_CLI_GUEST_PATH,
+                )
+                val script = com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildGuestPushScript(
+                    remoteUrlToSet = savedUrl,
+                    profile = authProfile,
+                )
+                val pushEnv = com.jarves.mh.multiagent.git.GitHubCliGitAuth.buildProcessEnvironment(
+                    profile = authProfile,
+                    base = githubCliEnvironment(),
+                )
                 val outFile = File(getApplication<Application>().cacheDir, "team-git-push-${System.nanoTime()}.log")
                 val proc = installer.process(
                     proot = installed.proot,
                     rootfs = installed.rootfs,
                     workspace = workspace,
-                    environment = emptyMap(),
+                    environment = pushEnv,
                     guestCommand = listOf("/bin/sh", "-lc", script),
                     guestWorkspacePath = canonical.guestMountPath,
                     emulateHardLinks = false,
@@ -10495,8 +10479,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val exit = proc.waitFor()
                 val rawLog = runCatching { outFile.readText() }.getOrDefault("")
                 runCatching { outFile.delete() }
-                val sanitizedLog = if (!savedKey.isNullOrBlank()) rawLog.replace(savedKey, "***") else rawLog
+                val extraSecrets = listOfNotNull(apiKey?.takeIf { it.isNotBlank() })
+                val sanitizedLog = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(
+                    raw = rawLog,
+                    extraSecrets = extraSecrets,
+                )
 
+                val observedRemoteUrl = sanitizedLog.lineSequence()
+                    .firstOrNull { it.startsWith("ORQEN_REMOTE_URL=") }
+                    ?.removePrefix("ORQEN_REMOTE_URL=")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: savedUrl.orEmpty()
+                val localCommitSha = sanitizedLog.lineSequence()
+                    .firstOrNull { it.startsWith("ORQEN_LOCAL_COMMIT_SHA=") }
+                    ?.removePrefix("ORQEN_LOCAL_COMMIT_SHA=")
+                    ?.trim()
+                    .orEmpty()
+                val verifiedGhLogin = sanitizedLog.lineSequence()
+                    .firstOrNull { it.startsWith("ORQEN_GH_LOGIN=") }
+                    ?.removePrefix("ORQEN_GH_LOGIN=")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
                 val pushedSha = sanitizedLog.lineSequence()
                     .firstOrNull { it.startsWith("ORQEN_PUSHED_SHA=") }
                     ?.removePrefix("ORQEN_PUSHED_SHA=")
@@ -10504,6 +10508,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?.takeIf { it.length >= 7 }
 
                 withContext(Dispatchers.Main) {
+                    if (!verifiedGhLogin.isNullOrBlank() && _state.value.githubLogin.isNullOrBlank()) {
+                        preferences.githubLogin = verifiedGhLogin
+                        _state.update {
+                            it.copy(
+                                githubAuthStatus = GitHubAuthStatus.CONNECTED,
+                                githubLogin = verifiedGhLogin,
+                            )
+                        }
+                    }
+
                     if (exit == 0) {
                         val recovered = sanitizedLog.contains("ORQEN_PUSH_RECOVERED=1")
                         val recoveredSuffix = if (recovered) {
@@ -10515,6 +10529,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 teamGitPushRunning = false,
                                 teamActiveProjectHasGitRemote = true,
+                                teamGitPushAuthPrompt = com.jarves.mh.multiagent.git.GitPushPromptState(),
                                 toastMessage = "Push โปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้ว$recoveredSuffix — กำลังรอบิ้ว APK บน GitHub Actions…",
                             )
                         }
@@ -10528,18 +10543,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         startPostPushApkDelivery(project = project, commitSha = pushedSha, originChatId = targetChatId)
                     } else {
-                        // The last log line is git's generic trailer ("error: failed to push some refs
-                        // to '<url>'"), which hides the actual cause printed above it. Diagnose the
-                        // whole log instead and tell the user what to do about it.
-                        // The script performs the recovery itself, so when it refuses to continue it
-                        // knows more than git's output does; that reason wins when present.
+                        val remoteClassification = com.jarves.mh.multiagent.git.GitHubCliGitAuth
+                            .classifyRemote(observedRemoteUrl)
                         val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
-                            .diagnoseWithScriptMarkers(sanitizedLog)
+                            .diagnoseWithScriptMarkers(sanitizedLog, remoteUrl = observedRemoteUrl)
+                        val promptState = com.jarves.mh.multiagent.git.GitHubCliGitAuth.resolvePushPromptState(
+                            isAutoPush = isAuto,
+                            remoteClassification = remoteClassification,
+                            diagnosis = diagnosis,
+                            localCommitSha = localCommitSha,
+                            localCommitPreserved = localCommitSha.isNotBlank(),
+                        )
                         val detail = com.jarves.mh.multiagent.git.GitPushDiagnostics
                             .highlights(sanitizedLog, limit = 1)
                             .firstOrNull()
+                        val sessionLost = sanitizedLog.contains(com.jarves.mh.multiagent.git.GitPushDiagnostics.MARKER_GITHUB_AUTH_REQUIRED) ||
+                            sanitizedLog.contains(com.jarves.mh.multiagent.git.GitPushDiagnostics.MARKER_GITHUB_SESSION_INVALID)
+                        if (sessionLost && remoteClassification is com.jarves.mh.multiagent.git.GitRemoteClassification.SupportedGitHubHttps) {
+                            preferences.githubLogin = ""
+                        }
                         val failureToast = buildString {
-                            append("Push ขึ้น Git ไม่สำเร็จ: ")
+                            append(if (isAuto) "Auto-Push ยังไม่สำเร็จ (เก็บ commit ไว้ในเครื่องแล้ว): " else "Push ขึ้น Git ไม่สำเร็จ: ")
                             append(diagnosis.summary)
                             if (!detail.isNullOrBlank()) {
                                 append(" [")
@@ -10547,9 +10571,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 append(']')
                             }
                         }
-                        _state.update {
-                            it.copy(
+                        _state.update { current ->
+                            current.copy(
                                 teamGitPushRunning = false,
+                                teamGitPushAuthPrompt = if (!isAuto) promptState else current.teamGitPushAuthPrompt,
+                                githubAuthStatus = if (sessionLost && remoteClassification is com.jarves.mh.multiagent.git.GitRemoteClassification.SupportedGitHubHttps) {
+                                    GitHubAuthStatus.DISCONNECTED
+                                } else {
+                                    current.githubAuthStatus
+                                },
+                                githubLogin = if (sessionLost && remoteClassification is com.jarves.mh.multiagent.git.GitRemoteClassification.SupportedGitHubHttps) {
+                                    null
+                                } else {
+                                    current.githubLogin
+                                },
                                 toastMessage = failureToast,
                             )
                         }
@@ -10559,11 +10594,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
                             text = buildString {
-                                append("Push โปรเจกต์ '${project.name}' ขึ้น Git ไม่สำเร็จครับ\n")
-                                append("สาเหตุ: ")
+                                append(
+                                    if (isAuto) {
+                                        "Auto-Push โปรเจกต์ '${project.name}' ยังไม่สำเร็จ แต่บันทึก commit ไว้ในเครื่องให้แล้วครับ"
+                                    } else {
+                                        "Push โปรเจกต์ '${project.name}' ขึ้น Git ไม่สำเร็จครับ"
+                                    },
+                                )
+                                if (localCommitSha.isNotBlank()) {
+                                    append(" (local commit: $localCommitSha)")
+                                }
+                                append("\nสาเหตุ: ")
                                 append(diagnosis.summary)
                                 append("\nวิธีแก้: ")
-                                append(diagnosis.remedy)
+                                append(promptState.remedy.ifBlank { diagnosis.remedy })
                                 if (!detail.isNullOrBlank()) {
                                     append("\nรายละเอียดจาก git: ")
                                     append(detail)
@@ -10574,8 +10618,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (err: Throwable) {
-                val raw = err.message.orEmpty()
-                val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics.diagnose(raw)
+                val raw = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(
+                    raw = err.message.orEmpty(),
+                    extraSecrets = listOfNotNull(apiKey?.takeIf { it.isNotBlank() }),
+                )
+                val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics.diagnose(raw, remoteUrl = savedUrl)
                 val message = if (raw.isNotBlank() && diagnosis.kind != com.jarves.mh.multiagent.git.GitPushFailureKind.UNKNOWN) {
                     diagnosis.summary
                 } else {
@@ -10619,14 +10666,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(savedUrl)
                 ?: return@launch
 
-            val savedPat = teamGitPrefs.getString("git_key_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
-            val ghCliToken = if (savedPat == null && installer.isGitHubCliInstalled()) {
+            val ghCliToken = if (installer.isGitHubCliInstalled()) {
                 runCatching {
-                    val out = gitHubApkShell().run(wsDir, canonical.guestMountPath, "gh auth token 2>/dev/null || true")
+                    val out = gitHubApkShell().run(
+                        wsDir,
+                        canonical.guestMountPath,
+                        "${RuntimeInstaller.GITHUB_CLI_GUEST_PATH} auth token 2>/dev/null || true",
+                    )
                     out.second.trim().lines().lastOrNull { it.isNotBlank() && !it.startsWith("!") }?.trim()
                 }.getOrNull()
             } else null
-            val token = savedPat ?: ghCliToken
+            val token = ghCliToken ?: teamGitPrefs.getString("git_key_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
             val downloadsDir = File(getApplication<Application>().filesDir, "downloads").apply { mkdirs() }
 
             val finalState = apkDeliveryManager.waitForBuildAndDownloadApk(

@@ -15,9 +15,17 @@ import kotlinx.coroutines.withContext
  */
 class GitHubSyncCoordinator(
     private val workspaceDir: File,
+    githubAuthProfile: GitHubCliAuthProfile = GitHubCliAuthProfile.defaultHost(),
+    authVerifier: GitHubCliAuthVerifier = ProcessGitHubCliAuthVerifier(),
+    gitCommandRunner: ((args: List<String>, env: Map<String, String>) -> Result<String>)? = null,
 ) : IGitHubSyncCoordinator {
 
-    val localGitEngine: LocalFirstGitEngine = LocalFirstGitEngine(workspaceDir)
+    val localGitEngine: LocalFirstGitEngine = LocalFirstGitEngine(
+        workspaceDir = workspaceDir,
+        githubAuthProfile = githubAuthProfile,
+        authVerifier = authVerifier,
+        gitCommandRunner = gitCommandRunner,
+    )
 
     override suspend fun getSyncStatus(): GitSyncStatus = withContext(Dispatchers.IO) {
         val state = localGitEngine.inspectLocalState()

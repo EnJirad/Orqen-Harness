@@ -263,7 +263,11 @@ class GitHubApkBuildService(
 
         val branch = currentBranch(workspace)
         val pushScript = buildString {
-            append("gh auth setup-git >/dev/null 2>&1 || true\n")
+            append("export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GH_PROMPT_DISABLED=1\n")
+            append("GH_BIN=\$(command -v gh 2>/dev/null || echo /root/.local/bin/gh)\n")
+            append("run_gh_git() {\n")
+            append("  git -c credential.helper= -c credential.https://github.com.helper= -c \"credential.https://github.com.helper=!\$GH_BIN auth git-credential\" \"\$@\"\n")
+            append("}\n")
             append("git add -A\n")
             append("if ! git diff --cached --quiet; then\n")
             append("  git -c user.name=orqen -c user.email=orqen@users.noreply.github.com ")
@@ -272,8 +276,8 @@ class GitHubApkBuildService(
             // Push, and on a non-fast-forward rejection integrate the remote ref once before
             // giving up. Never force push: the remote history must stay intact. Each refusal
             // records a marker so the caller can report the real blocker instead of git's trailer.
-            append("git push -u origin HEAD:'$branch' || {\n")
-            append("  git fetch origin '$branch' || { echo 'ORQEN_PUSH_FAILED=fetch'; exit 1; }\n")
+            append("run_gh_git push -u origin HEAD:'$branch' || {\n")
+            append("  run_gh_git fetch origin '$branch' || { echo 'ORQEN_PUSH_FAILED=fetch'; exit 1; }\n")
             append("  if [ -n \"\$(git status --porcelain)\" ]; then echo 'ORQEN_PUSH_FAILED=dirty-worktree'; exit 1; fi\n")
             append("  AHEAD=\$(git rev-list --count 'origin/$branch..HEAD' 2>/dev/null || echo 0)\n")
             append("  BEHIND=\$(git rev-list --count 'HEAD..origin/$branch' 2>/dev/null || echo 0)\n")
@@ -284,7 +288,7 @@ class GitHubApkBuildService(
             append("    git rebase --abort >/dev/null 2>&1\n")
             append("    echo 'ORQEN_PUSH_FAILED=rebase-conflict'; exit 1\n")
             append("  }\n")
-            append("  git push -u origin HEAD:'$branch'\n")
+            append("  run_gh_git push -u origin HEAD:'$branch'\n")
             append("}\n")
         }
         onProgress("Pushing project & workflow to $repo@$branch")
@@ -292,10 +296,11 @@ class GitHubApkBuildService(
         if (push.first != 0) {
             // Dropping this failure used to let the run continue and report a build for a commit
             // that never reached the remote, so the delivered APK could be stale.
+            val sanitizedOut = com.jarves.mh.multiagent.git.GitHubCliGitAuth.sanitizeSecrets(push.second)
             val diagnosis = com.jarves.mh.multiagent.git.GitPushDiagnostics
-                .diagnoseWithScriptMarkers(push.second)
+                .diagnoseWithScriptMarkers(sanitizedOut, remoteUrl = "https://github.com/$repo.git")
             val detail = com.jarves.mh.multiagent.git.GitPushDiagnostics
-                .highlights(push.second, limit = 1)
+                .highlights(sanitizedOut, limit = 1)
                 .firstOrNull()
             return GitHubApkBuildResult(
                 error = buildString {
@@ -305,6 +310,7 @@ class GitHubApkBuildService(
                     append(" -- ")
                     append(diagnosis.remedy)
                 },
+                requiresGitHubAuth = diagnosis.requiresGitHubConnect,
             )
         }
 
