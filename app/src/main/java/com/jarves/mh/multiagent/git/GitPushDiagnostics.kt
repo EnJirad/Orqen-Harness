@@ -173,9 +173,7 @@ object GitPushDiagnostics {
     fun diagnose(rawOutput: String, remoteUrl: String? = null): GitPushDiagnosis {
         val sanitized = GitHubCliGitAuth.sanitizeSecrets(rawOutput)
         val text = sanitized.lowercase()
-        val effectiveUrl = remoteUrl?.trim()?.takeIf { it.isNotBlank() }
-            ?: GitHubCliGitAuth.extractFirstRemoteUrl(sanitized)
-        val classification = GitHubCliGitAuth.classifyRemote(effectiveUrl)
+        val classification = GitHubCliGitAuth.classifyDiagnosticTarget(remoteUrl, sanitized)
         val isExplicitNonGitHub = classification is GitRemoteClassification.NonGitHub
 
         fun any(markers: List<String>): Boolean = markers.any { text.contains(it) }

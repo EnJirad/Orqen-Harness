@@ -292,6 +292,49 @@ object GitHubCliGitAuth {
     }
 
     /**
+     * Classifies the remote target for diagnostics. When [remoteUrl] is omitted, inspects all URLs
+     * present in [rawOutput], recognizing both full repo URLs (`https://github.com/owner/repo.git`)
+     * and Git's host-only credential prompts (`could not read Username for 'https://github.com'`).
+     */
+    fun classifyDiagnosticTarget(remoteUrl: String?, rawOutput: String): GitRemoteClassification {
+        val explicit = remoteUrl?.trim()?.takeIf { it.isNotBlank() }
+        if (explicit != null) {
+            return classifyRemoteOrHost(explicit)
+        }
+        val urls = URL_IN_LOG_REGEX.findAll(rawOutput)
+            .map { stripCredentials(it.value.trimEnd('.', ',', ';', ')', ']', '\'', '"')) }
+            .toList()
+        if (urls.isEmpty()) return GitRemoteClassification.InvalidOrEmpty
+
+        val fullGitHub = urls.firstNotNullOfOrNull { classifyRemote(it) as? GitRemoteClassification.SupportedGitHubHttps }
+        if (fullGitHub != null) return fullGitHub
+
+        val hostOnlyGitHub = urls.firstNotNullOfOrNull { classifyRemoteOrHost(it) as? GitRemoteClassification.SupportedGitHubHttps }
+        if (hostOnlyGitHub != null) return hostOnlyGitHub
+
+        return classifyRemote(urls.first())
+    }
+
+    private fun classifyRemoteOrHost(url: String): GitRemoteClassification {
+        val strict = classifyRemote(url)
+        if (strict is GitRemoteClassification.SupportedGitHubHttps) return strict
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return strict
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() }
+        val validPort = uri.port == -1 || uri.port == 443
+        val emptyPath = uri.path.orEmpty().trim('/').isEmpty()
+        if (scheme == "https" && host != null && host in SUPPORTED_GITHUB_HOSTS && validPort && emptyPath) {
+            return GitRemoteClassification.SupportedGitHubHttps(
+                host = host,
+                ownerRepo = null,
+                sanitizedUrl = stripCredentials(url),
+                hadEmbeddedCredentials = !uri.rawUserInfo.isNullOrBlank(),
+            )
+        }
+        return strict
+    }
+
+    /**
      * Builds scoped Git `-c` arguments that wire GitHub CLI (`gh auth git-credential`) EXCLUSIVELY
      * for [GitRemoteClassification.SupportedGitHubHttps] remotes.
      *

@@ -183,6 +183,13 @@ class GitPushDiagnosticsTest {
         assertTrue("GitHub HTTPS missing credential should offer Connect GitHub", diagnosis.requiresGitHubConnect)
         assertFalse("Should not falsely blame an expired token", diagnosis.summary.contains("หมดอายุ"))
         assertTrue("Remedy should guide user to Connect GitHub", diagnosis.remedy.contains("เชื่อมต่อ GitHub"))
+
+        // Even when git only prints the host-only prompt line, GitHub HTTPS must still be recognized.
+        val hostOnly = GitPushDiagnostics.diagnose(
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        )
+        assertEquals(GitPushFailureKind.AUTHENTICATION, hostOnly.kind)
+        assertTrue(hostOnly.requiresGitHubConnect)
     }
 
     @Test
