@@ -1183,6 +1183,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingFollowUps = java.util.ArrayDeque<QueuedFollowUp>()
     @Volatile private var steeringToFollowUp: Boolean = false
     private val failedApiKeyIds = mutableSetOf<String>()
+
+    /**
+     * Transient retries already spent on the current task.
+     *
+     * Kept apart from [failedApiKeyIds] so a throttle retries the same credential instead of
+     * marking a perfectly good key as broken and replaying the whole prompt under another one.
+     */
+    private var transientRetryAttempts: Int = 0
     private val folderMetadataCache = java.util.concurrent.ConcurrentHashMap<String, FolderMetadata>()
     private val folderCountsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     // Writes are drained into a per-chat batch below so rapid activity frames do not
@@ -6982,6 +6990,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("</attached_files>")
         }
         failedApiKeyIds.clear()
+        transientRetryAttempts = 0
         activeRuntimeRequest = RuntimeRetryRequest(
             runtime = activeRuntime(),
             project = project,
@@ -7428,8 +7437,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         if (current.agentKind == AgentKind.ANTIGRAVITY) return false
         if (!current.isRunning || current.activeSessionId != event.sessionId) return false
-        if (!isApiKeyFailure(event.reason)) return false
         val request = activeRuntimeRequest ?: return false
+        val failureKind = com.jarves.mh.runtime.RuntimeFailureClassifier.classify(event.reason)
+        when (failureKind) {
+            com.jarves.mh.runtime.RuntimeFailureKind.FATAL -> return false
+            // The credential is fine; the provider asked us to slow down or the network wobbled.
+            // Retrying the same key avoids re-billing a full prompt under a rotated credential.
+            com.jarves.mh.runtime.RuntimeFailureKind.RATE_LIMIT,
+            com.jarves.mh.runtime.RuntimeFailureKind.TRANSIENT,
+            -> {
+                val budget = com.jarves.mh.runtime.RuntimeFailureClassifier.maxAttempts(failureKind)
+                if (transientRetryAttempts >= budget) return false
+                val attempt = transientRetryAttempts
+                transientRetryAttempts += 1
+                val waitMillis = com.jarves.mh.runtime.RuntimeFailureClassifier.backoffMillis(attempt)
+                _state.update {
+                    it.copy(
+                        activeSessionId = null,
+                        liveProcess = it.liveProcess + ActivityItem(
+                            "Retry",
+                            "Provider unavailable, retrying in ${(waitMillis / 1000).coerceAtLeast(1)}s",
+                            false,
+                        ),
+                    )
+                }
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(waitMillis)
+                    request.runtime.startSession(
+                        request.project.id,
+                        request.project.slug,
+                        request.project.kind,
+                        request.prompt,
+                        request.history,
+                        request.provider,
+                        request.selectedSkill,
+                    )
+                }
+                return true
+            }
+            com.jarves.mh.runtime.RuntimeFailureKind.AUTH -> Unit
+        }
+        transientRetryAttempts = 0
         val credentials = vault.credentials(request.provider.kind.name)
         val active = credentials.firstOrNull { it.isActive } ?: return false
         failedApiKeyIds += active.id
@@ -7503,12 +7551,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun isApiKeyFailure(reason: String): Boolean {
-        val value = reason.lowercase()
-        return "api key" in value || "authentication" in value || "user not found" in value ||
-            "http 401" in value || "http 403" in value || "http 429" in value ||
-            "expired" in value || "quota" in value || "rate limit" in value
-    }
+    /**
+     * True only for failures another saved key can fix.
+     *
+     * Throttling and quota errors used to be bundled in here, which rotated the credential and
+     * re-sent the whole prompt 300 ms after a 429 — turning one cheap retry into a second billed
+     * request. Those kinds are now handled as transient retries on the same key.
+     */
+    private fun isApiKeyFailure(reason: String): Boolean =
+        com.jarves.mh.runtime.RuntimeFailureClassifier.classify(reason) ==
+            com.jarves.mh.runtime.RuntimeFailureKind.AUTH
 
     private fun touchProject(projectId: String) {
         val now = System.currentTimeMillis()

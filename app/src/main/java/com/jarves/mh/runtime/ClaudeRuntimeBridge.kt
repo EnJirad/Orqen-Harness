@@ -94,6 +94,23 @@ class ClaudeRuntimeBridge(
     private var lastThinkingUpdateAt = 0L
     private var currentThinkingBlockId = 0L
 
+    /**
+     * Native session identity per conversation.
+     *
+     * Claude Code keeps its own transcript and the provider keeps the matching prompt cache. A new
+     * session id per turn throws both away and forces a full history re-prefill, so the id is
+     * persisted per project and reused with `--resume` for every follow-up turn.
+     */
+    private val nativeSessions by lazy { NativeSessionStore(java.io.File(context.filesDir, "native-sessions")) }
+
+    /** Cached `--resume` capability of the installed CLI; null means "not probed yet". */
+    @Volatile private var resumeCapability: Boolean? = null
+    @Volatile private var resumeSessionKey: String? = null
+    @Volatile private var resumeSessionId: String? = null
+    @Volatile private var usageProjectId: String = ""
+    @Volatile private var usageProviderName: String = ""
+    @Volatile private var usageModelId: String = ""
+
     override suspend fun startSession(projectId: String, projectSlug: String, projectKind: ProjectKind, prompt: String, conversationHistory: List<ChatMessage>, provider: ProviderProfile, selectedSkill: String?): String = withContext(Dispatchers.IO + NonCancellable) {
         val sessionId = UUID.randomUUID().toString()
         finishedSessions.remove(sessionId)
@@ -164,13 +181,31 @@ class ClaudeRuntimeBridge(
 
             // Build a context-aware prompt that includes conversation history
             val guestWorkspacePath = "/workspace/$projectSlug"
+            // Reuse the conversation's native session so follow-up turns send only the new message.
+            // When the CLI cannot resume (or the transcript is gone) the turn falls back to a fresh
+            // session with the history replayed, which is exactly the previous behaviour.
+            val sessionKey = "claude:$projectId"
+            val canResume = supportsNativeResume(installed, launch)
+            val sessionResolution = if (canResume) {
+                nativeSessions.resolve(sessionKey) { candidate -> claudeTranscriptExists(installed.rootfs, candidate) }
+            } else {
+                NativeSessionStore.Resolution(UUID.randomUUID().toString(), resume = false)
+            }
+            resumeSessionKey = if (canResume) sessionKey else null
+            resumeSessionId = if (canResume) sessionResolution.sessionId else null
+            usageProjectId = projectId
+            usageProviderName = provider.kind.name
+            usageModelId = launch.environment["ANTHROPIC_MODEL"] ?: provider.model
             // Skills and MCP servers are delivered as mounts and native config, not as prompt text:
             // the request only gains a pointer to the selected skill's SKILL.md.
             skillSession = AgentSkillSession.prepare(
                 context, installed, AgentKind.CLAUDE_CODE, projectId, workspace, guestWorkspacePath, selectedSkill,
             )
             val request = skillSession?.prompt(prompt, selectedSkill) ?: prompt
-            val contextPrompt = buildContextPrompt(request, conversationHistory, guestWorkspacePath, projectKind)
+            // A resumed session already holds the prior turns; replaying them would bill the same
+            // history twice and would also break the provider's cached prefix.
+            val historyForPrompt = if (sessionResolution.resume) emptyList() else conversationHistory
+            val contextPrompt = buildContextPrompt(request, historyForPrompt, guestWorkspacePath, projectKind)
 
             val command = buildList {
                 add(launch.executable)
@@ -188,6 +223,17 @@ class ClaudeRuntimeBridge(
                 // Same budget as the API lane: capability must not depend on the transport.
                 add(CoreAgentPolicy.MAX_TURNS.toString())
                 addAll(skillSession?.arguments.orEmpty())
+                if (canResume) {
+                    if (sessionResolution.resume) {
+                        // Only the new turn goes over the wire; the CLI replays its own transcript.
+                        add("--resume")
+                        add(sessionResolution.sessionId)
+                    } else {
+                        // Pin the id of a fresh session so the next turn can find it.
+                        add("--session-id")
+                        add(sessionResolution.sessionId)
+                    }
+                }
             }
             Log.d("ClaudeBridge", "Launching command: $command")
             val process = installer.process(
@@ -278,6 +324,13 @@ class ClaudeRuntimeBridge(
         }.onFailure { error ->
             Log.e("ClaudeBridge", "Session failed", error)
             val message = friendlyError(error)
+            // A vanished or unreadable transcript must not wedge the conversation: drop the id so
+            // the next turn starts a fresh native session and replays history instead.
+            if (message.contains("resume", true) || message.contains("conversation", true) ||
+                message.contains("session", true)
+            ) {
+                resumeSessionKey?.let(nativeSessions::invalidate)
+            }
             emitFailureOnce(sessionId, message)
             if (userStopRequested) {
                 cancelForegroundRuntime()
@@ -477,6 +530,86 @@ class ClaudeRuntimeBridge(
         }
     }
 
+    /**
+     * Whether the installed Claude Code accepts `--resume` / `--session-id`.
+     *
+     * Probing costs one short-lived process, so the answer is cached in a marker file. A blank or
+     * unreadable help output is never cached: a transient probe failure must not permanently give
+     * up on session reuse.
+     */
+    private suspend fun supportsNativeResume(
+        installed: InstalledRuntime,
+        launch: RuntimeLaunchConfig,
+    ): Boolean {
+        resumeCapability?.let { return it }
+        val marker = File(context.filesDir, "claude-cli-resume-capable")
+        if (marker.isFile) {
+            return (marker.readText().trim() == "yes").also { resumeCapability = it }
+        }
+        val capable = runCatching {
+            val outputFile = File(context.cacheDir, "claude-help-${System.nanoTime()}.log")
+            val probeDir = File(context.cacheDir, "claude-help").apply { mkdirs() }
+            val process = installer.process(
+                installed.proot,
+                installed.rootfs,
+                probeDir,
+                launch.environment,
+                listOf(launch.executable, "--help"),
+                guestWorkspacePath = "/workspace/claude-help",
+                emulateHardLinks = false,
+                outputFile = outputFile,
+            )
+            try {
+                runCatching { process.outputStream.close() }
+                withTimeout(20_000L) { while (process.isAlive) delay(100) }
+            } finally {
+                runCatching { process.destroy() }
+            }
+            outputFile.takeIf(File::isFile)?.readText().orEmpty()
+        }.getOrDefault("")
+        if (capable.isBlank()) return false
+        val supported = capable.contains("--resume") && capable.contains("--session-id")
+        runCatching {
+            marker.writeText(if (supported) "yes" else "no")
+        }
+        resumeCapability = supported
+        return supported
+    }
+
+    /** True when Claude Code actually persisted this session, so `--resume` cannot fail. */
+    private fun claudeTranscriptExists(rootfs: File, sessionId: String): Boolean {
+        val projects = File(rootfs, "root/.claude/projects")
+        val dirs = runCatching { projects.listFiles() }.getOrNull() ?: return false
+        return dirs.any { dir ->
+            val transcript = File(dir, "$sessionId.jsonl")
+            runCatching { transcript.isFile && transcript.length() > 0L }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * Records the provider's own accounting from the terminal `result` event.
+     *
+     * The CLI already parses the billed amount and the cache counters; dropping them is why spend
+     * used to be estimated from character counts instead of measured.
+     */
+    private fun recordNativeUsage(json: JSONObject) {
+        val record = runCatching {
+            NativeUsageLedger.parseClaudeResult(
+                json = json,
+                projectId = usageProjectId,
+                providerName = usageProviderName,
+                modelId = usageModelId,
+            )
+        }.getOrNull() ?: return
+        NativeUsageLedger.record(record)
+        Log.d(
+            "ClaudeBridge",
+            "Usage: in=${record.inputTokens} out=${record.outputTokens} " +
+                "cacheRead=${record.cacheReadTokens} cacheWrite=${record.cacheWriteTokens} " +
+                "cost=${record.costUsd}",
+        )
+    }
+
     private suspend fun consumeClaudeEvent(sessionId: String, line: String): Boolean {
         val json = runCatching { JSONObject(line) }.getOrNull() ?: return false
         consumeClaudeJsonEvent(sessionId, json)
@@ -581,9 +714,16 @@ class ClaudeRuntimeBridge(
                 }
             }
             "result" -> {
+                // Measured usage is emitted even for an errored turn: the provider still billed it.
+                recordNativeUsage(json)
                 if (json.optBoolean("is_error")) {
                     val message = json.optString("result").ifBlank { "Claude Code reported an error" }
                     throw IllegalStateException(message)
+                }
+                // Mark the conversation resumable only after a turn completed, so a failed first
+                // turn never points `--resume` at a transcript Claude Code did not write.
+                resumeSessionKey?.let { key ->
+                    resumeSessionId?.let { id -> nativeSessions.recordTurn(key, id) }
                 }
                 // The structured result is Claude Code's authoritative terminal event.
                 // Update the UI immediately instead of waiting for a PRoot/Node wrapper

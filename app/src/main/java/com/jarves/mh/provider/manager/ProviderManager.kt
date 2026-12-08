@@ -239,10 +239,28 @@ class ProviderManager(
         fresh
     }
 
-    fun recordUsage(configId: String, modelId: String, promptTokens: Int, completionTokens: Int, isError: Boolean = false) {
+    fun recordUsage(
+        configId: String,
+        modelId: String,
+        promptTokens: Int,
+        completionTokens: Int,
+        isError: Boolean = false,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        providerReportedCostUsd: Double? = null,
+        cacheTokensIncludedInInput: Boolean = false,
+    ) {
         val total = (promptTokens + completionTokens).toLong()
-        // Rate estimates: ~$3/M tokens average across standard models
-        val costUsd = (total.toDouble() / 1_000_000.0) * 3.0
+        // Price by the model family and the cache-aware rate table instead of a flat $3/M average:
+        // a cached prompt costs a tenth of fresh input, and Opus is five times Sonnet.
+        val costUsd = providerReportedCostUsd ?: com.jarves.mh.runtime.NativeUsageLedger.estimateCostUsd(
+            modelId = modelId,
+            inputTokens = promptTokens,
+            outputTokens = completionTokens,
+            cacheReadTokens = cacheReadTokens,
+            cacheWriteTokens = cacheWriteTokens,
+            cacheTokensIncludedInInput = cacheTokensIncludedInInput,
+        )
         val costThb = costUsd * 35.0 // THB estimate
 
         val prevEst = estimatedUsageCache[configId] ?: EstimatedUsage(modelId = modelId)

@@ -35,7 +35,7 @@ class MemoryBoundsTest {
     }
 
     @Test
-    fun conversationHistoryKeepsNewestTextWithinBudget() {
+    fun conversationHistoryKeepsWholeNewestMessagesWithinBudget() {
         val history = listOf(
             ChatMessage(fromUser = true, text = "old-message"),
             ChatMessage(fromUser = false, text = "middle-message"),
@@ -44,10 +44,13 @@ class MemoryBoundsTest {
 
         val bounded = history.recentWithinCharacterBudget(15)
 
-        assertEquals(2, bounded.size)
-        assertEquals("sage", bounded.first().text)
-        assertEquals("new-message", bounded.last().text)
-        assertEquals(15, bounded.sumOf { it.text.length })
+        // Whole messages only: the 14-character middle message does not fit beside the 11-character
+        // newest one, so it is dropped rather than truncated. A head-chopped message would still be
+        // billed in full while the model reads a broken excerpt.
+        assertEquals(1, bounded.size)
+        assertEquals("new-message", bounded.single().text)
+        assertTrue(bounded.sumOf { it.text.length } <= 15)
+        assertEquals(history.last().id, bounded.single().id)
     }
 
     @Test
