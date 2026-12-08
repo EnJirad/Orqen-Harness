@@ -638,16 +638,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ).activeChatId
     }
 
+    private fun resolveKnownTaskLinkedChatIds(projectId: String, taskId: String): List<String> {
+        val result = linkedSetOf<String>()
+        projectChatSessionStore.getTaskOwnerChatId(projectId, taskId)?.let { result.add(it) }
+        runCatching {
+            orqenTaskStore.listConversationsForTask(taskId).forEach { conv ->
+                conv.conversationId.trim().takeIf { it.isNotBlank() }?.let { result.add(it) }
+            }
+        }
+        return result.toList()
+    }
+
+    private fun persistAndBindTaskOwner(
+        projectId: String,
+        taskId: String,
+        chatId: String,
+        overwrite: Boolean = false,
+    ): String {
+        val existingOwner = if (overwrite) {
+            null
+        } else {
+            projectTeamChatRouter.getTaskOwnerChatId(taskId)
+                ?: projectChatSessionStore.getTaskOwnerChatId(projectId, taskId)
+                ?: runCatching {
+                    orqenTaskStore.listConversationsForTask(taskId)
+                        .firstOrNull()
+                        ?.conversationId
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+        }
+        val effectiveChatId = existingOwner ?: chatId
+        projectTeamChatRouter.bindTaskChat(projectId, taskId, effectiveChatId)
+        projectChatSessionStore.bindTaskOwner(
+            projectId = projectId,
+            taskId = taskId,
+            chatId = effectiveChatId,
+            overwrite = overwrite,
+        )
+        return effectiveChatId
+    }
+
     private fun resolveTaskChatIdOrActive(
         projectId: String,
         taskId: String? = null,
         explicitChatId: String? = null,
         fallbackChatId: String? = null,
     ): String {
+        val cleanExplicit = explicitChatId?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanExplicit != null) return cleanExplicit
+        if (!taskId.isNullOrBlank() && projectTeamChatRouter.getTaskOwnerChatId(taskId) == null) {
+            val persistedOwner = projectChatSessionStore.getTaskOwnerChatId(projectId, taskId)
+            if (persistedOwner != null) {
+                projectTeamChatRouter.bindTaskChat(projectId, taskId, persistedOwner)
+                return persistedOwner
+            }
+        }
         val routed = projectTeamChatRouter.resolveTaskChatId(
             projectId = projectId,
             taskId = taskId,
-            explicitChatId = explicitChatId,
+            explicitChatId = null,
             fallbackChatId = fallbackChatId,
         )
         return routed ?: resolveTargetTeamChatId(projectId)
@@ -1012,7 +1062,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     val slot = AgentSlot.fromId(upd.agentId) ?: AgentSlot.AGENT_1
                     val displayName = agentNameFor(slot).ifBlank { upd.agentDisplayName }
-                    val stepChatId = projectTeamChatRouter.resolveTaskChatId(
+                    val persistedStepOwner = if (projectTeamChatRouter.getTaskOwnerChatId(upd.taskId) == null) {
+                        projectChatSessionStore.getTaskOwnerChatId(upd.projectId, upd.taskId)?.also { ownerChat ->
+                            projectTeamChatRouter.bindTaskChat(upd.projectId, upd.taskId, ownerChat)
+                        }
+                    } else null
+                    val stepChatId = persistedStepOwner ?: projectTeamChatRouter.resolveTaskChatId(
                         projectId = upd.projectId,
                         taskId = upd.taskId,
                     )
@@ -8206,8 +8261,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // When Owner presses Start, SPV inspects pending/unfinished tasks + workspace files,
         // reports them in Group Chat, and asks Owner to confirm ("โอเค / ทำต่อ") before delegating to the team!
         // Scoped strictly to (activeProj.id, capturedOriginChatId) so starting AI Team in another chat
-        // never cancels this chat's in-flight inspection before its confirmation and report are saved.
-        projectTeamChatRouter.bindProjectTaskChat(activeProj.id, capturedOriginChatId)
+        // never cancels this chat's in-flight inspection and never overwrites projectTaskChatIds before confirmation.
         autoResumeJob?.cancel()
         autoResumeJob = null
         consecutiveAutoResumeCount = 0
@@ -8471,14 +8525,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     android.util.Log.w("OrqenMainViewModel", "Failed to schedule TaskRecoveryJobService", err)
                 }
                 val reconciled = withContext(Dispatchers.IO) {
-                    val resumedIds = autonomousSupervisorEngine.reconcileActiveTasksOnce(team)
-                    resumedIds.forEach { tid ->
-                        val reconciledTask = orqenTaskStore.getTask(tid)
-                        if (reconciledTask?.projectId == activeProj.id && projectTeamChatRouter.getTaskOwnerChatId(tid) == null) {
-                            projectTeamChatRouter.bindTaskChat(activeProj.id, tid, targetChatId)
-                        }
-                    }
-                    resumedIds
+                    autonomousSupervisorEngine.reconcileActiveTasksOnce(
+                        team = team,
+                        projectIdFilter = activeProj.id,
+                        onTaskResuming = { resumedTask ->
+                            activeSupervisedTaskId = resumedTask.taskId
+                            persistAndBindTaskOwner(
+                                projectId = activeProj.id,
+                                taskId = resumedTask.taskId,
+                                chatId = targetChatId,
+                                overwrite = false,
+                            )
+                            _state.update { it.copy(activeSupervisedTaskId = resumedTask.taskId) }
+                        },
+                    )
                 }
                 if (reconciled.isEmpty()) {
                     val result = withContext(Dispatchers.IO) {
@@ -8489,7 +8549,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
-                                projectTeamChatRouter.bindTaskChat(activeProj.id, created.taskId, targetChatId)
+                                persistAndBindTaskOwner(
+                                    projectId = activeProj.id,
+                                    taskId = created.taskId,
+                                    chatId = targetChatId,
+                                    overwrite = false,
+                                )
                                 managerTaskQueueTracker.enqueueCommand(
                                     taskId = created.taskId,
                                     projectId = activeProj.id,
@@ -8534,14 +8599,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             team = team,
                             onTaskStarted = { queued ->
                                 activeSupervisedTaskId = queued.taskId
-                                projectTeamChatRouter.bindTaskChat(activeProj.id, queued.taskId, targetChatId)
+                                persistAndBindTaskOwner(
+                                    projectId = activeProj.id,
+                                    taskId = queued.taskId,
+                                    chatId = targetChatId,
+                                    overwrite = false,
+                                )
                                 _state.update { it.copy(activeSupervisedTaskId = queued.taskId) }
                                 updateTeamForegroundNotification(activeProj.name, "Continuing queued task: ${queued.title.take(50)}")
                             },
                             onTaskFinished = { finished ->
+                                val finishedChatId = resolveTaskChatIdOrActive(
+                                    projectId = activeProj.id,
+                                    taskId = finished.taskId,
+                                    fallbackChatId = targetChatId,
+                                )
                                 appendProjectTeamMessage(
                                     projectId = activeProj.id,
-                                    chatId = targetChatId,
+                                    chatId = finishedChatId,
                                     senderSlot = AgentSlot.AGENT_1,
                                     senderName = supName,
                                     text = formatTeamTaskCompletionMessage(activeProj.name, finished.title, finished.taskId, finished.status, finished.lastError),
@@ -8987,7 +9062,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             taskId = taskId,
             explicitChatId = originChatId,
         )
-        projectTeamChatRouter.bindProjectTaskChat(project.id, targetChatId, taskId = taskId)
+        persistAndBindTaskOwner(project.id, taskId, targetChatId, overwrite = false)
         val maxAutoResumes = 8
         autoResumeJob?.cancel()
         autoResumeJob = viewModelScope.launch {
@@ -9290,7 +9365,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         activeSupervisedTaskId = resumableTask.taskId
-                        projectTeamChatRouter.bindTaskChat(activeProj.id, resumableTask.taskId, targetChatId)
+                        persistAndBindTaskOwner(
+                            projectId = activeProj.id,
+                            taskId = resumableTask.taskId,
+                            chatId = targetChatId,
+                            overwrite = false,
+                        )
                         _state.update { it.copy(activeSupervisedTaskId = resumableTask.taskId) }
                         if (spvBriefingText.isNullOrBlank()) {
                             appendProjectTeamMessage(
@@ -9324,7 +9404,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
                             onTaskCreated = { created ->
                                 activeSupervisedTaskId = created.taskId
-                                projectTeamChatRouter.bindTaskChat(activeProj.id, created.taskId, targetChatId)
+                                persistAndBindTaskOwner(
+                                    projectId = activeProj.id,
+                                    taskId = created.taskId,
+                                    chatId = targetChatId,
+                                    overwrite = false,
+                                )
                                 managerTaskQueueTracker.enqueueCommand(
                                     taskId = created.taskId,
                                     projectId = activeProj.id,
@@ -9547,14 +9632,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         team = team,
                         onTaskStarted = { queued ->
                             activeSupervisedTaskId = queued.taskId
-                            projectTeamChatRouter.bindTaskChat(activeProj.id, queued.taskId, targetChatId)
+                            persistAndBindTaskOwner(
+                                projectId = activeProj.id,
+                                taskId = queued.taskId,
+                                chatId = targetChatId,
+                                overwrite = false,
+                            )
                             _state.update { it.copy(activeSupervisedTaskId = queued.taskId) }
                             updateTeamForegroundNotification(activeProj.name, "Continuing queued task: ${queued.title.take(50)}")
                         },
                         onTaskFinished = { finished ->
+                            val finishedChatId = resolveTaskChatIdOrActive(
+                                projectId = activeProj.id,
+                                taskId = finished.taskId,
+                                fallbackChatId = targetChatId,
+                            )
                             appendProjectTeamMessage(
                                 projectId = activeProj.id,
-                                chatId = targetChatId,
+                                chatId = finishedChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = agentNameFor(AgentSlot.AGENT_1),
                                 text = formatTeamTaskCompletionMessage(activeProj.name, finished.title, finished.taskId, finished.status, finished.lastError),
@@ -11447,9 +11542,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 return false
             }
-            val linkedConversationIds = runCatching {
-                orqenTaskStore.listConversationsForTask(t.taskId).map { it.conversationId }
-            }.getOrDefault(emptyList())
+            val linkedConversationIds = resolveKnownTaskLinkedChatIds(projectId, t.taskId)
             return canChatMutateProjectTask(
                 projectId = projectId,
                 chatId = chatId,
@@ -11536,9 +11629,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     com.jarves.mh.multiagent.persistence.PersistentTaskStatus.BLOCKED,
                 )
                 val taskOwnershipFilter: (com.jarves.mh.multiagent.persistence.TaskEntity) -> Boolean = { task ->
-                    val linkedConversationIds = runCatching {
-                        orqenTaskStore.listConversationsForTask(task.taskId).map { it.conversationId }
-                    }.getOrDefault(emptyList())
+                    val linkedConversationIds = resolveKnownTaskLinkedChatIds(projectId, task.taskId)
                     canChatMutateProjectTask(
                         projectId = projectId,
                         chatId = chatId,

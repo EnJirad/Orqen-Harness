@@ -29,6 +29,7 @@ class ProjectChatSessionStore(
     private data class ProjectIndexState(
         var activeChatId: String,
         val sessions: MutableList<ProjectChatSession>,
+        val taskOwners: MutableMap<String, String> = LinkedHashMap(),
     )
 
     private val lock = Any()
@@ -113,6 +114,65 @@ class ProjectChatSessionStore(
             return emptyList()
         }
         loadMessagesLocked(projectId, chatId).toList()
+    }
+
+    /**
+     * Persists the originating `(taskId -> chatId)` ownership mapping for [projectId] in `index.json`
+     * so task-chat routing and live-handover ownership checks survive app restarts.
+     *
+     * When [overwrite] is `false` (default), an already-persisted owner chat for [taskId] is preserved
+     * so reconciliation, resume, or another chat can never hijack an existing task's owner.
+     */
+    fun bindTaskOwner(
+        projectId: String,
+        taskId: String,
+        chatId: String,
+        overwrite: Boolean = false,
+    ): String? = synchronized(lock) {
+        val cleanProject = projectId.trim()
+        val cleanTask = taskId.trim()
+        val cleanChat = chatId.trim()
+        if (cleanProject.isBlank() || cleanTask.isBlank() || cleanChat.isBlank()) return@synchronized null
+        val state = loadOrCreateProjectIndexLocked(
+            cleanProject,
+            ProjectChatSession.DEFAULT_CHAT_TITLE,
+            ProjectChatSession.LEGACY_CHAT_TITLE,
+            System.currentTimeMillis(),
+        )
+        val existing = state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
+        if (existing != null && !overwrite) {
+            return@synchronized existing
+        }
+        if (existing != cleanChat) {
+            state.taskOwners[cleanTask] = cleanChat
+            persistIndexLocked(cleanProject, state)
+        }
+        cleanChat
+    }
+
+    fun getTaskOwnerChatId(projectId: String, taskId: String?): String? = synchronized(lock) {
+        val cleanProject = projectId.trim()
+        val cleanTask = taskId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanTask.isBlank()) return@synchronized null
+        val state = loadOrCreateProjectIndexLocked(
+            cleanProject,
+            ProjectChatSession.DEFAULT_CHAT_TITLE,
+            ProjectChatSession.LEGACY_CHAT_TITLE,
+            System.currentTimeMillis(),
+        )
+        state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    fun getTaskOwners(projectId: String): Map<String, String> = synchronized(lock) {
+        val cleanProject = projectId.trim()
+        if (cleanProject.isBlank()) return@synchronized emptyMap()
+        val state = loadOrCreateProjectIndexLocked(
+            cleanProject,
+            ProjectChatSession.DEFAULT_CHAT_TITLE,
+            ProjectChatSession.LEGACY_CHAT_TITLE,
+            System.currentTimeMillis(),
+        )
+        LinkedHashMap(state.taskOwners)
     }
 
     fun appendMessage(
@@ -347,11 +407,18 @@ class ProjectChatSessionStore(
                         .put("lastMessagePreview", s.lastMessagePreview),
                 )
             }
+            val taskOwnersObj = JSONObject()
+            state.taskOwners.forEach { (tid, cid) ->
+                if (tid.isNotBlank() && cid.isNotBlank()) {
+                    taskOwnersObj.put(tid, cid)
+                }
+            }
             val root = JSONObject()
                 .put("version", 1)
                 .put("projectId", projectId)
                 .put("activeChatId", state.activeChatId)
                 .put("sessions", arr)
+                .put("taskOwners", taskOwnersObj)
             atomicWriteText(file, root.toString())
         }
     }
@@ -409,7 +476,18 @@ class ProjectChatSessionStore(
         if (sessions.isEmpty()) return null
         val resolvedActive = activeChatId.takeIf { id -> sessions.any { it.chatId == id } }
             ?: sessions.first().chatId
-        ProjectIndexState(activeChatId = resolvedActive, sessions = sessions)
+        val taskOwners = LinkedHashMap<String, String>()
+        root.optJSONObject("taskOwners")?.let { ownersObj ->
+            val keys = ownersObj.keys()
+            while (keys.hasNext()) {
+                val tid = keys.next().trim()
+                val cid = ownersObj.optString(tid).trim()
+                if (tid.isNotBlank() && cid.isNotBlank()) {
+                    taskOwners[tid] = cid
+                }
+            }
+        }
+        ProjectIndexState(activeChatId = resolvedActive, sessions = sessions, taskOwners = taskOwners)
     }.getOrNull()
 
     private fun parseMessagesJson(file: File): List<GroupChatMessage> = runCatching {

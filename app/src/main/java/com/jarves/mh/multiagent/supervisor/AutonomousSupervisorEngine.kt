@@ -3576,6 +3576,9 @@ class AutonomousSupervisorEngine(
     suspend fun reconcileActiveTasksOnce(
         team: AgentTeamEntity,
         requiredDeliverableFilesByTask: Map<String, List<String>> = emptyMap(),
+        projectIdFilter: String? = null,
+        taskFilter: ((TaskEntity) -> Boolean)? = null,
+        onTaskResuming: ((TaskEntity) -> Unit)? = null,
     ): List<String> {
         val now = nowProvider()
         val expiredLeaseTasks = livenessMonitor.restoreAndIdentifyExpiredLeases(
@@ -3592,7 +3595,10 @@ class AutonomousSupervisorEngine(
             }
         }
         val resumed = mutableListOf<String>()
+        val cleanProjectFilter = projectIdFilter?.trim()?.takeIf { it.isNotBlank() }
         for (task in taskStore.listAllTasks()) {
+            if (cleanProjectFilter != null && task.projectId != cleanProjectFilter) continue
+            if (taskFilter != null && !taskFilter(task)) continue
             if (task.ownerStopRequested || task.pauseRequested) continue
             val isRecoverableBlock = task.status == PersistentTaskStatus.BLOCKED &&
                 limits.autoRecoverFromBlocks &&
@@ -3640,6 +3646,7 @@ class AutonomousSupervisorEngine(
                         result = "RESUMED",
                     ),
                 )
+                onTaskResuming?.invoke(task)
                 superviseTask(
                     taskId = task.taskId,
                     team = team,

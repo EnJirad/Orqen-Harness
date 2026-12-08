@@ -1891,7 +1891,7 @@ class ProjectChatSessionAndNavigationTest {
     @Test
     fun liveRoleHandoverCannotCancelAcceptedStartAiTeamRunOrRerouteTaskToAnotherChat() = runBlocking {
         val projectId = "proj-handover-race"
-        val store = ProjectChatSessionStore()
+        val store = ProjectChatSessionStore(sessionsRootDir = tempFolder.newFolder("handover_race_sessions"))
         val chatAId = store.ensureInitialized(projectId).activeChatId
         val chatBId = store.createNewChat(projectId, title = "Chat B").activeChatId
         val router = ProjectTeamChatRouter()
@@ -2229,7 +2229,7 @@ class ProjectChatSessionAndNavigationTest {
     fun liveRoleHandoverCannotMutateExecutionOrTasksOwnedByAnotherChat() = runBlocking {
         val projectId = "proj-handover-ownership"
         val otherProjectId = "proj-other-ownership"
-        val chatStore = ProjectChatSessionStore()
+        val chatStore = ProjectChatSessionStore(sessionsRootDir = tempFolder.newFolder("handover_ownership_sessions"))
         val chatAId = chatStore.ensureInitialized(projectId).activeChatId
         val chatBId = chatStore.createNewChat(projectId, title = "Chat B").activeChatId
         val otherProjChatId = chatStore.ensureInitialized(otherProjectId).activeChatId
@@ -2451,5 +2451,87 @@ class ProjectChatSessionAndNavigationTest {
         releaseRec.complete(Unit)
         recJob!!.join()
         assertNull(router.activeExecutionOwner())
+    }
+
+    @Test
+    fun persistedTaskOwnershipSurvivesRestartAndBlocksCrossChatHandoverOrReconciliationHijack() {
+        val root = tempFolder.newFolder("persisted_task_owner_sessions")
+        val projectId = "proj-durable-owner"
+        val storeBeforeRestart = ProjectChatSessionStore(sessionsRootDir = root)
+        val chatAId = storeBeforeRestart.ensureInitialized(projectId).activeChatId
+        val chatBId = storeBeforeRestart.createNewChat(projectId, title = "Chat B").activeChatId
+
+        // Bind T-DURABLE-A to Chat A; subsequent non-overwriting bind from Chat B must preserve Chat A.
+        assertEquals(chatAId, storeBeforeRestart.bindTaskOwner(projectId, "T-DURABLE-A", chatAId))
+        assertEquals(
+            "Non-overwriting bindTaskOwner must preserve existing owner Chat A",
+            chatAId,
+            storeBeforeRestart.bindTaskOwner(projectId, "T-DURABLE-A", chatBId, overwrite = false),
+        )
+
+        // Simulate full app restart: brand new ProjectChatSessionStore and empty in-memory ProjectTeamChatRouter
+        val storeAfterRestart = ProjectChatSessionStore(sessionsRootDir = root)
+        val routerAfterRestart = ProjectTeamChatRouter()
+        assertEquals(chatAId, storeAfterRestart.getTaskOwnerChatId(projectId, "T-DURABLE-A"))
+        assertNull(routerAfterRestart.getTaskOwnerChatId("T-DURABLE-A"))
+
+        val linkedChats = listOfNotNull(storeAfterRestart.getTaskOwnerChatId(projectId, "T-DURABLE-A"))
+        assertTrue(
+            "Owning Chat A must still be allowed to mutate T-DURABLE-A after restart",
+            routerAfterRestart.canChatMutateTask(
+                projectId = projectId,
+                chatId = chatAId,
+                taskId = "T-DURABLE-A",
+                linkedConversationIds = linkedChats,
+            ),
+        )
+        assertFalse(
+            "Other Chat B must be blocked from mutating T-DURABLE-A after restart even with empty in-memory router",
+            routerAfterRestart.canChatMutateTask(
+                projectId = projectId,
+                chatId = chatBId,
+                taskId = "T-DURABLE-A",
+                linkedConversationIds = linkedChats,
+            ),
+        )
+
+        // Source-level verification of MainViewModel + AutonomousSupervisorEngine wiring
+        val repoRoot = listOf(File("."), File("..")).firstOrNull { File(it, "app/src/main/java").isDirectory }
+        if (repoRoot != null) {
+            val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
+            val startFnStart = mainVm.indexOf("fun startTeamWork(originChatId: String?)")
+            val startFnLaunch = mainVm.indexOf("projectTeamChatRouter.launchStartInspection(", startIndex = startFnStart)
+            assertTrue(startFnStart > 0 && startFnLaunch > startFnStart)
+            val startPreLaunch = mainVm.substring(startFnStart, startFnLaunch)
+            assertFalse(
+                "Unconfirmed startTeamWork inspection must NOT overwrite projectTaskChatIds before confirmation",
+                startPreLaunch.contains("bindProjectTaskChat("),
+            )
+
+            val confirmFnStart = mainVm.indexOf("private fun confirmAndStartPendingTeamWork(")
+            val confirmFnEnd = mainVm.indexOf("private fun isThaiUiLanguage(): Boolean", startIndex = confirmFnStart)
+            assertTrue(confirmFnStart > 0 && confirmFnEnd > confirmFnStart)
+            val confirmBody = mainVm.substring(confirmFnStart, confirmFnEnd)
+            assertTrue(
+                "confirmAndStartPendingTeamWork must scope reconcileActiveTasksOnce by projectIdFilter = activeProj.id",
+                confirmBody.contains("projectIdFilter = activeProj.id"),
+            )
+            assertTrue(
+                "confirmAndStartPendingTeamWork must bind task ownership inside onTaskResuming before superviseTask runs",
+                confirmBody.contains("onTaskResuming =") && confirmBody.contains("persistAndBindTaskOwner("),
+            )
+
+            val supervisorSrc = File(repoRoot, "app/src/main/java/com/jarves/mh/multiagent/supervisor/AutonomousSupervisorEngine.kt").readText()
+            val recStart = supervisorSrc.indexOf("suspend fun reconcileActiveTasksOnce(")
+            val recEnd = supervisorSrc.indexOf("fun handleWatchdogEvaluation(", startIndex = recStart)
+            assertTrue(recStart > 0 && recEnd > recStart)
+            val recBody = supervisorSrc.substring(recStart, recEnd)
+            val onResumingIdx = recBody.indexOf("onTaskResuming?.invoke(task)")
+            val superviseIdx = recBody.lastIndexOf("superviseTask(")
+            assertTrue(
+                "reconcileActiveTasksOnce must invoke onTaskResuming BEFORE superviseTask",
+                onResumingIdx in 1 until superviseIdx,
+            )
+        }
     }
 }
