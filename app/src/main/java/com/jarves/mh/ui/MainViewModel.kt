@@ -681,6 +681,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeTeamChatId = snapshot.activeChatId,
                 teamGroupMessages = snapshot.activeMessages,
                 teamAwaitingStartConfirmation = awaitingInNewChat,
+                teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                    null
+                } else {
+                    it.teamBannerMessage
+                },
                 teamTypingAgents = typingSnap.typingAgents,
                 teamTypingAgentName = typingSnap.typingAgentName,
                 teamTypingAgentSlot = typingSnap.typingAgentSlot,
@@ -703,6 +708,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeTeamChatId = snapshot.activeChatId,
                 teamGroupMessages = snapshot.activeMessages,
                 teamAwaitingStartConfirmation = awaitingInTargetChat,
+                teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                    if (awaitingInTargetChat) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else null
+                } else {
+                    it.teamBannerMessage
+                },
                 teamTypingAgents = typingSnap.typingAgents,
                 teamTypingAgentName = typingSnap.typingAgentName,
                 teamTypingAgentSlot = typingSnap.typingAgentSlot,
@@ -5170,6 +5180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 teamChatSessions = if (nextActive == null) emptyList() else it.teamChatSessions,
                 activeTeamChatId = if (nextActive == null) null else it.activeTeamChatId,
                 teamGroupMessages = if (nextActive == null) emptyList() else it.teamGroupMessages,
+                teamAwaitingStartConfirmation = if (nextActive == null) false else it.teamAwaitingStartConfirmation,
             )
         }
         if (nextActive != null && nextActive.id != project.id && _state.value.activeTeamProject?.id == nextActive.id) {
@@ -9313,16 +9324,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val projectId = _state.value.activeTeamProject?.id
         if (projectId != null) {
             val chatId = resolveTargetTeamChatId(projectId)
+            projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)
             val snap = projectChatSessionStore.clearChat(projectId, chatId)
+            val awaitingInChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snap.activeChatId)
             _state.update {
                 it.copy(
                     teamChatSessions = snap.sessions,
                     activeTeamChatId = snap.activeChatId,
                     teamGroupMessages = snap.activeMessages,
+                    teamAwaitingStartConfirmation = awaitingInChat,
+                    teamBannerMessage = if (!awaitingInChat && it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                        null
+                    } else {
+                        it.teamBannerMessage
+                    },
                 )
             }
         } else {
-            _state.update { it.copy(teamGroupMessages = emptyList()) }
+            _state.update {
+                it.copy(
+                    teamGroupMessages = emptyList(),
+                    teamAwaitingStartConfirmation = false,
+                )
+            }
         }
         teamChatManager.clearHistory()
     }
@@ -11045,8 +11069,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     explicitInstruction = text,
                     attachmentPaths = savedPaths,
                 ).ifBlank { text }
+                projectTeamChatRouter.clearPendingStartConfirmation(projectId)
                 projectTeamChatRouter.enqueueDirective(projectId, targetChatId, finalizedObjective)
-                _state.update { it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(projectId)) }
+                _state.update { st ->
+                    st.copy(
+                        teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(
+                            st.activeTeamProject?.id,
+                            st.activeTeamChatId,
+                        ),
+                        teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(projectId),
+                    )
+                }
                 recordCollaborationEvent(
                     type = TeamEventType.TASK_CREATED,
                     senderSlot = targetSlot,
@@ -11572,6 +11605,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recentMessages = scopedDiscussionMessages,
             explicitInstruction = text,
         ).ifBlank { text }
+
+        // If the user is confirming a pending Start AI Team prompt from the exact originating
+        // (projectId, targetChatId) chat (e.g., tapping "โอเค ทำต่อเลย" or sending "ทำต่อ"/"ok"),
+        // execute that chat's pending confirmation directly instead of dropping proactiveObjective.
+        val matchingPendingStart = if (projectId != null && targetChatId != null) {
+            projectTeamChatRouter.getPendingStartConfirmation(projectId, targetChatId)
+        } else null
+        val runningIdBeforeConfirm = _state.value.runningTeamProjectId
+        val canConfirmPendingStart = matchingPendingStart != null &&
+            com.jarves.mh.multiagent.chat.ProjectTeamChatRouter.isStartConfirmationReply(text) &&
+            !_state.value.teamIsRunning &&
+            (runningIdBeforeConfirm == null || runningIdBeforeConfirm == projectId)
+        if (canConfirmPendingStart && projectId != null && targetChatId != null) {
+            appendProjectTeamMessage(
+                projectId = projectId,
+                chatId = targetChatId,
+                senderSlot = null,
+                senderName = ownerName,
+                text = text,
+                messageType = type,
+            )
+            clearTeamChatDraft(projectId, targetChatId)
+            confirmAndStartPendingTeamWork(projectId, originChatId = targetChatId)
+            return
+        }
 
         // Explicit new task cancels any pending Start confirmation prompt for this project
         projectTeamChatRouter.clearPendingStartConfirmation(projectId)

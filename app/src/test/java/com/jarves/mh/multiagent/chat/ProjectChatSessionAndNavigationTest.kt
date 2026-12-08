@@ -747,5 +747,60 @@ class ProjectChatSessionAndNavigationTest {
         // PocketDevApp wires explicit activeTeamChatId into Start and Resume callbacks
         assertTrue(pocketDevApp.contains("onStartTeam = { viewModel.startTeamWork(originChatId = state.activeTeamChatId) }"))
         assertTrue(pocketDevApp.contains("onResumeTeam = { viewModel.resumeTeamWork(originChatId = state.activeTeamChatId) }"))
+
+        // Chat-scoped confirmation wiring: clearTeamChat, postTeamChatMessage, and postTeamChatMessageWithImages
+        assertTrue(mainVm.contains("projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)"))
+        assertTrue(mainVm.contains("projectTeamChatRouter.getPendingStartConfirmation(projectId, targetChatId)"))
+        assertTrue(mainVm.contains("confirmAndStartPendingTeamWork(projectId, originChatId = targetChatId)"))
+    }
+
+    @Test
+    fun pendingStartConfirmationIsIsolatedPerProjectAndPerChat() {
+        val router = ProjectTeamChatRouter()
+
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-A",
+                chatId = "chat-A1",
+                proactiveObjective = "Continue proj-A work",
+                hasRecoverableTasks = true,
+            ),
+        )
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-B",
+                chatId = "chat-B1",
+                proactiveObjective = "Continue proj-B work",
+                hasRecoverableTasks = false,
+            ),
+        )
+
+        // Confirmations are strictly isolated by (projectId, chatId)
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A2"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
+        assertFalse(router.isAwaitingStartConfirmation("proj-B", "chat-A1"))
+
+        // Querying with a mismatched chatId returns null so chat-A2 cannot confirm chat-A1's prompt
+        assertNull(router.getPendingStartConfirmation("proj-A", "chat-A2"))
+        assertEquals("Continue proj-A work", router.getPendingStartConfirmation("proj-A", "chat-A1")?.proactiveObjective)
+
+        // Clearing chat-A2 leaves chat-A1 and proj-B untouched
+        router.clearPendingStartConfirmation("proj-A", "chat-A2")
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
+
+        // Clearing chat-A1 removes only proj-A's confirmation
+        router.clearPendingStartConfirmation("proj-A", "chat-A1")
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A1"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B1"))
+
+        // Confirmation reply matching recognizes short confirmations and rejects brand-new specifications
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("โอเค ทำต่อเลย"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ทำต่อ"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("ok"))
+        assertTrue(ProjectTeamChatRouter.isStartConfirmationReply("continue"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Implement OAuth2 login screen with biometric fallback and full unit tests"))
+        assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Build a calculator screen"))
     }
 }

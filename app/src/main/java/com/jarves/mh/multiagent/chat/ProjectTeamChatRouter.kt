@@ -33,7 +33,7 @@ class ProjectTeamChatRouter {
     private val projectTaskChatIds = LinkedHashMap<String, String>()
     private val taskOriginChatIds = LinkedHashMap<String, String>()
     private val taskProjectIds = LinkedHashMap<String, String>()
-    private var pendingConfirmation: PendingStartConfirmation? = null
+    private val pendingConfirmations = LinkedHashMap<String, PendingStartConfirmation>()
     private val directives = ArrayDeque<PendingTeamDirective>()
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
@@ -80,35 +80,54 @@ class ProjectTeamChatRouter {
     }
 
     fun setPendingStartConfirmation(confirmation: PendingStartConfirmation) {
+        val cleanProject = confirmation.projectId.trim()
+        val cleanChat = confirmation.chatId.trim()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return
         synchronized(lock) {
-            pendingConfirmation = confirmation
+            pendingConfirmations[cleanProject] = confirmation.copy(
+                projectId = cleanProject,
+                chatId = cleanChat,
+            )
         }
     }
 
     fun getPendingStartConfirmation(projectId: String, chatId: String? = null): PendingStartConfirmation? =
         synchronized(lock) {
-            val current = pendingConfirmation ?: return null
-            if (current.projectId != projectId) return null
+            val cleanProject = projectId.trim()
+            val current = pendingConfirmations[cleanProject] ?: return null
             val requestedChat = chatId?.trim()?.takeIf { it.isNotBlank() }
             if (requestedChat != null && current.chatId != requestedChat) return null
             current
         }
 
     fun isAwaitingStartConfirmation(projectId: String?, chatId: String?): Boolean {
-        if (projectId.isNullOrBlank() || chatId.isNullOrBlank()) return false
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
+        if (cleanProject.isBlank() || cleanChat.isBlank()) return false
         return synchronized(lock) {
-            val current = pendingConfirmation
-            current != null && current.projectId == projectId && current.chatId == chatId
+            val current = pendingConfirmations[cleanProject]
+            current != null && current.chatId == cleanChat
         }
     }
 
     fun clearPendingStartConfirmation(projectId: String? = null, chatId: String? = null) {
+        val cleanProject = projectId?.trim().orEmpty()
+        val cleanChat = chatId?.trim().orEmpty()
         synchronized(lock) {
-            val current = pendingConfirmation ?: return
-            val matchesProject = projectId.isNullOrBlank() || current.projectId == projectId
-            val matchesChat = chatId.isNullOrBlank() || current.chatId == chatId
-            if (matchesProject && matchesChat) {
-                pendingConfirmation = null
+            if (cleanProject.isBlank() && cleanChat.isBlank()) {
+                pendingConfirmations.clear()
+                return
+            }
+            if (cleanProject.isNotBlank()) {
+                val current = pendingConfirmations[cleanProject] ?: return
+                if (cleanChat.isBlank() || current.chatId == cleanChat) {
+                    pendingConfirmations.remove(cleanProject)
+                }
+            } else {
+                val toRemove = pendingConfirmations.entries
+                    .filter { it.value.chatId == cleanChat }
+                    .map { it.key }
+                toRemove.forEach { pendingConfirmations.remove(it) }
             }
         }
     }
@@ -198,9 +217,7 @@ class ProjectTeamChatRouter {
                 taskProjectIds.remove(tid)
                 taskOriginChatIds.remove(tid)
             }
-            if (pendingConfirmation?.projectId == cleanProject) {
-                pendingConfirmation = null
-            }
+            pendingConfirmations.remove(cleanProject)
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()
             directives.addAll(kept)
@@ -218,5 +235,39 @@ class ProjectTeamChatRouter {
             targetProjectId: String,
             targetChatId: String,
         ): Boolean = activeProjectId == targetProjectId && activeChatId == targetChatId
+
+        /**
+         * Returns true when a short Task Mode reply confirms a pending Start AI Team prompt
+         * (e.g., tapping the "โอเค ทำต่อเลย" chip or sending "ok" / "continue" / "ทำต่อ").
+         * Longer new task instructions return false so they start a fresh objective instead.
+         */
+        fun isStartConfirmationReply(text: String): Boolean {
+            val normalized = text.trim().lowercase().replace(Regex("\\s+"), " ")
+            if (normalized.isBlank() || normalized.length > 64) return false
+            val confirmationPhrases = listOf(
+                "โอเค",
+                "ทำต่อ",
+                "ต่อเลย",
+                "ตกลง",
+                "ยืนยัน",
+                "เริ่มเลย",
+                "ลุยเลย",
+                "ดำเนินการต่อ",
+                "ok",
+                "okay",
+                "yes",
+                "continue",
+                "proceed",
+                "confirm",
+                "go ahead",
+                "start",
+            )
+            return confirmationPhrases.any { phrase ->
+                normalized == phrase ||
+                    normalized.startsWith("$phrase ") ||
+                    normalized.endsWith(" $phrase") ||
+                    (phrase.length >= 4 && normalized.contains(phrase))
+            }
+        }
     }
 }
