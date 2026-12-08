@@ -287,7 +287,8 @@ object GitHubCliGitAuth {
         RegexOption.IGNORE_CASE,
     )
     private val GIT_EXIT_PREFIX_REGEX = Regex("""^git\s+.*?\s+exited with\s+\d+:\s*""")
-    private val SCHEME_USERINFO_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@""")
+    private val SCHEME_PREFIX_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$""")
+    private val SCHEME_USERINFO_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://)[^/]+@""")
     private val SCP_USERINFO_REGEX = Regex("""^[^/:@]+@([^/:]+:)""")
 
     /**
@@ -469,26 +470,34 @@ object GitHubCliGitAuth {
         return primary to url
     }
 
+    private data class ConfiguredPushCandidate(
+        val endpoint: GitRejectingPushEndpoint,
+        val normalizedWithUser: String,
+        val normalizedWithoutUser: String,
+    )
+
     /**
      * Resolves the concrete push endpoint that rejected a `git push` with a non-fast-forward error
      * so recovery `git fetch` targets the actual rejecting push URL instead of the remote's fetch
      * endpoint.
      *
      * Returns `null` when recovery cannot unambiguously target a single push endpoint (e.g. no
-     * effective push URLs, multiple distinct push URLs rejected with non-fast-forward, or another
-     * push URL in a multi-pushurl remote already accepted a ref update during the same push).
+     * effective push URLs, multiple distinct push URLs rejected with non-fast-forward, another
+     * push URL in a multi-pushurl remote already accepted a ref update during the same push, or
+     * an anonymized rejecting URL matches multiple distinct configured push URLs such as ones
+     * differing only by SSH username).
      */
     fun resolveRejectingPushEndpoint(
         rawEffectivePushUrls: String?,
         rawOutput: String,
     ): GitRejectingPushEndpoint? {
-        val configuredEndpoints = rawEffectivePushUrls.orEmpty()
+        val configuredCandidates = rawEffectivePushUrls.orEmpty()
             .lineSequence()
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .mapNotNull { rawUrl ->
                 val classification = classifyRemote(rawUrl)
-                when (classification) {
+                val endpoint = when (classification) {
                     is GitRemoteClassification.SupportedGitHubHttps -> GitRejectingPushEndpoint(
                         fetchUrl = classification.sanitizedUrl,
                         sanitizedUrl = classification.sanitizedUrl,
@@ -500,25 +509,40 @@ object GitHubCliGitAuth {
                         classification = classification,
                     )
                     GitRemoteClassification.InvalidOrEmpty -> null
-                }
+                } ?: return@mapNotNull null
+                ConfiguredPushCandidate(
+                    endpoint = endpoint,
+                    normalizedWithUser = normalizeUrlPreservingUsername(rawUrl),
+                    normalizedWithoutUser = normalizeUrlForMatching(rawUrl),
+                )
             }
             .toList()
-        if (configuredEndpoints.isEmpty()) return null
+        if (configuredCandidates.isEmpty()) return null
+        val distinctConfiguredEndpoints = configuredCandidates
+            .map { it.endpoint }
+            .distinctBy { it.fetchUrl }
 
-        val rejectingNormalizedUrls = mutableListOf<String>()
+        val rejectingTargets = mutableListOf<String>()
         var otherTargetUpdatedRef = false
 
         var currentTo: String? = null
+        var currentFailedTo: String? = null
         var currentHasNff = false
         var currentUpdatedRef = false
 
         fun flushSection() {
             val target = currentTo?.takeIf { it.isNotBlank() } ?: return
             if (currentHasNff) {
-                val norm = normalizeUrlForMatching(target)
-                if (norm.isNotBlank() && norm !in rejectingNormalizedUrls) {
-                    rejectingNormalizedUrls += norm
-                }
+                val refinedTarget = currentFailedTo?.takeIf { failed ->
+                    val failedWithUser = normalizeUrlPreservingUsername(failed)
+                    val failedWithoutUser = normalizeUrlForMatching(failed)
+                    val targetWithUser = normalizeUrlPreservingUsername(target)
+                    val targetWithoutUser = normalizeUrlForMatching(target)
+                    failedWithUser != failedWithoutUser &&
+                        targetWithUser == targetWithoutUser &&
+                        failedWithoutUser == targetWithoutUser
+                } ?: target
+                rejectingTargets += refinedTarget
             } else if (currentUpdatedRef) {
                 otherTargetUpdatedRef = true
             }
@@ -529,6 +553,7 @@ object GitHubCliGitAuth {
             if (line.startsWith("To ")) {
                 flushSection()
                 currentTo = line.removePrefix("To ").trim()
+                currentFailedTo = null
                 currentHasNff = false
                 currentUpdatedRef = false
             } else {
@@ -537,36 +562,83 @@ object GitHubCliGitAuth {
                 } else if (PUSH_REF_UPDATED_LINE_REGEX.containsMatchIn(line)) {
                     currentUpdatedRef = true
                 }
+                if (currentFailedTo == null) {
+                    currentFailedTo = FAILED_TO_PUSH_URL_REGEX.find(line)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                }
             }
         }
         flushSection()
 
-        if (rejectingNormalizedUrls.isEmpty() && NON_FAST_FORWARD_LINE_REGEX.containsMatchIn(rawOutput)) {
+        if (rejectingTargets.isEmpty() && NON_FAST_FORWARD_LINE_REGEX.containsMatchIn(rawOutput)) {
             for (match in FAILED_TO_PUSH_URL_REGEX.findAll(rawOutput)) {
                 val url = match.groupValues.getOrNull(1)?.trim().orEmpty()
-                val norm = normalizeUrlForMatching(url)
-                if (norm.isNotBlank() && norm !in rejectingNormalizedUrls) {
-                    rejectingNormalizedUrls += norm
+                if (url.isNotBlank()) {
+                    rejectingTargets += url
                 }
             }
         }
 
-        if (otherTargetUpdatedRef || rejectingNormalizedUrls.size > 1) {
+        if (otherTargetUpdatedRef || rejectingTargets.size > 1) {
             return null
         }
 
-        val rejectingNorm = rejectingNormalizedUrls.singleOrNull()
-        if (rejectingNorm != null) {
-            val matched = configuredEndpoints.firstOrNull {
-                normalizeUrlForMatching(it.sanitizedUrl) == rejectingNorm ||
-                    normalizeUrlForMatching(it.fetchUrl) == rejectingNorm
+        val rejectingTarget = rejectingTargets.singleOrNull()
+        if (rejectingTarget != null) {
+            val rejectingWithUser = normalizeUrlPreservingUsername(rejectingTarget)
+            val rejectingWithoutUser = normalizeUrlForMatching(rejectingTarget)
+            if (rejectingWithoutUser.isBlank()) {
+                return if (distinctConfiguredEndpoints.size == 1) distinctConfiguredEndpoints.single() else null
             }
-            if (matched != null) return matched
-            if (configuredEndpoints.size == 1) return configuredEndpoints.single()
-            return null
+            val rejectingHasUser = rejectingWithUser != rejectingWithoutUser
+            val matchedEndpoints = configuredCandidates
+                .filter { candidate ->
+                    if (rejectingHasUser) {
+                        candidate.normalizedWithUser == rejectingWithUser
+                    } else {
+                        candidate.normalizedWithoutUser == rejectingWithoutUser
+                    }
+                }
+                .map { it.endpoint }
+                .distinctBy { it.fetchUrl }
+            return when {
+                matchedEndpoints.size == 1 -> matchedEndpoints.single()
+                matchedEndpoints.size > 1 -> null
+                !rejectingHasUser && distinctConfiguredEndpoints.size == 1 -> distinctConfiguredEndpoints.single()
+                else -> null
+            }
         }
 
-        return if (configuredEndpoints.size == 1) configuredEndpoints.single() else null
+        return if (distinctConfiguredEndpoints.size == 1) distinctConfiguredEndpoints.single() else null
+    }
+
+    internal fun normalizeUrlPreservingUsername(url: String): String {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isBlank()) return ""
+        val schemeMatch = SCHEME_PREFIX_REGEX.matchEntire(trimmed)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase()
+            val rest = schemeMatch.groupValues[2]
+            val slashIdx = rest.indexOf('/')
+            val authority = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+            val path = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+            val atIdx = authority.lastIndexOf('@')
+            if (atIdx >= 0) {
+                val rawUserInfo = authority.substring(0, atIdx)
+                val hostPort = authority.substring(atIdx + 1).lowercase()
+                val username = rawUserInfo.substringBefore(':')
+                return if (username.isNotEmpty()) {
+                    "$scheme://$username@$hostPort$path"
+                } else {
+                    "$scheme://$hostPort$path"
+                }
+            }
+            return "$scheme://${authority.lowercase()}$path"
+        }
+        return trimmed
     }
 
     internal fun normalizeUrlForMatching(url: String): String {
@@ -574,10 +646,10 @@ object GitHubCliGitAuth {
         if (trimmed.isBlank()) return ""
         val withoutSchemeUser = SCHEME_USERINFO_REGEX.replace(trimmed, "$1")
         val withoutScpUser = SCP_USERINFO_REGEX.replace(withoutSchemeUser, "$1")
-        val schemeIdx = withoutScpUser.indexOf("://")
-        if (schemeIdx > 0) {
-            val scheme = withoutScpUser.substring(0, schemeIdx).lowercase()
-            val rest = withoutScpUser.substring(schemeIdx + 3)
+        val schemeMatch = SCHEME_PREFIX_REGEX.matchEntire(withoutScpUser)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase()
+            val rest = schemeMatch.groupValues[2]
             val slashIdx = rest.indexOf('/')
             return if (slashIdx >= 0) {
                 val hostPort = rest.substring(0, slashIdx).lowercase()
@@ -1027,19 +1099,69 @@ object GitHubCliGitAuth {
             appendLine("    git \"\$@\"")
             appendLine("  }")
             appendLine("fi")
-            appendLine("normalize_push_url() {")
-            appendLine("  _nu=\$(printf '%s' \"\$1\" | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+\$//' -e 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@#\\1#' -e 's#^[^/:@]+@([^/:]+:)#\\1#' -e 's#/+\$##')")
+            appendLine("normalize_push_url_with_user() {")
+            appendLine("  _nu=\$(printf '%s' \"\$1\" | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+\$//' -e 's#/+\$##')")
             appendLine("  case \"\$_nu\" in")
-            appendLine("    *://*)")
-            appendLine("      _scheme=\$(printf '%s' \"\${_nu%%://*}\" | tr 'A-Z' 'a-z')")
-            appendLine("      _rest=\${_nu#*://}")
-            appendLine("      _host=\${_rest%%/*}")
-            appendLine("      _host_lc=\$(printf '%s' \"\$_host\" | tr 'A-Z' 'a-z')")
-            appendLine("      case \"\$_rest\" in")
-            appendLine("        */*) _path=\"/\${_rest#*/}\" ;;")
-            appendLine("        *) _path=\"\" ;;")
+            appendLine("    [A-Za-z]*://*)")
+            appendLine("      _raw_scheme=\${_nu%%://*}")
+            appendLine("      case \"\$_raw_scheme\" in")
+            appendLine("        *[!A-Za-z0-9+.-]*)")
+            appendLine("          printf '%s' \"\$_nu\"")
+            appendLine("          ;;")
+            appendLine("        *)")
+            appendLine("          _scheme=\$(printf '%s' \"\$_raw_scheme\" | tr 'A-Z' 'a-z')")
+            appendLine("          _rest=\${_nu#*://}")
+            appendLine("          _auth=\${_rest%%/*}")
+            appendLine("          case \"\$_rest\" in")
+            appendLine("            */*) _path=\"/\${_rest#*/}\" ;;")
+            appendLine("            *) _path=\"\" ;;")
+            appendLine("          esac")
+            appendLine("          case \"\$_auth\" in")
+            appendLine("            *@*)")
+            appendLine("              _uinfo=\${_auth%@*}")
+            appendLine("              _host=\${_auth##*@}")
+            appendLine("              _user=\${_uinfo%%:*}")
+            appendLine("              _host_lc=\$(printf '%s' \"\$_host\" | tr 'A-Z' 'a-z')")
+            appendLine("              if [ -n \"\$_user\" ]; then")
+            appendLine("                printf '%s://%s@%s%s' \"\$_scheme\" \"\$_user\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("              else")
+            appendLine("                printf '%s://%s%s' \"\$_scheme\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("              fi")
+            appendLine("              ;;")
+            appendLine("            *)")
+            appendLine("              _host_lc=\$(printf '%s' \"\$_auth\" | tr 'A-Z' 'a-z')")
+            appendLine("              printf '%s://%s%s' \"\$_scheme\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("              ;;")
+            appendLine("          esac")
+            appendLine("          ;;")
             appendLine("      esac")
-            appendLine("      printf '%s://%s%s' \"\$_scheme\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("      ;;")
+            appendLine("    *)")
+            appendLine("      printf '%s' \"\$_nu\"")
+            appendLine("      ;;")
+            appendLine("  esac")
+            appendLine("}")
+            appendLine("normalize_push_url_no_user() {")
+            appendLine("  _nu=\$(printf '%s' \"\$1\" | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+\$//' -e 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/]+@#\\1#' -e 's#^[^/:@]+@([^/:]+:)#\\1#' -e 's#/+\$##')")
+            appendLine("  case \"\$_nu\" in")
+            appendLine("    [A-Za-z]*://*)")
+            appendLine("      _raw_scheme=\${_nu%%://*}")
+            appendLine("      case \"\$_raw_scheme\" in")
+            appendLine("        *[!A-Za-z0-9+.-]*)")
+            appendLine("          printf '%s' \"\$_nu\"")
+            appendLine("          ;;")
+            appendLine("        *)")
+            appendLine("          _scheme=\$(printf '%s' \"\$_raw_scheme\" | tr 'A-Z' 'a-z')")
+            appendLine("          _rest=\${_nu#*://}")
+            appendLine("          _host=\${_rest%%/*}")
+            appendLine("          _host_lc=\$(printf '%s' \"\$_host\" | tr 'A-Z' 'a-z')")
+            appendLine("          case \"\$_rest\" in")
+            appendLine("            */*) _path=\"/\${_rest#*/}\" ;;")
+            appendLine("            *) _path=\"\" ;;")
+            appendLine("          esac")
+            appendLine("          printf '%s://%s%s' \"\$_scheme\" \"\$_host_lc\" \"\$_path\"")
+            appendLine("          ;;")
+            appendLine("      esac")
             appendLine("      ;;")
             appendLine("    *)")
             appendLine("      printf '%s' \"\$_nu\"")
@@ -1056,20 +1178,35 @@ object GitHubCliGitAuth {
             appendLine("  REJECT_URLS_TMP=\"\$GIT_DIR_PATH/orqen-reject-urls.tmp\"")
             appendLine("  : > \"\$REJECT_URLS_TMP\"")
             appendLine("  CUR_TO=\"\"")
+            appendLine("  CUR_FAILED_TO=\"\"")
             appendLine("  CUR_NFF=0")
             appendLine("  CUR_UPDATED=0")
+            appendLine("  flush_reject_section() {")
+            appendLine("    if [ -n \"\$CUR_TO\" ]; then")
+            appendLine("      if [ \"\$CUR_NFF\" = \"1\" ]; then")
+            appendLine("        _sec_target=\"\$CUR_TO\"")
+            appendLine("        if [ -n \"\$CUR_FAILED_TO\" ]; then")
+            appendLine("          _ft_wu=\$(normalize_push_url_with_user \"\$CUR_FAILED_TO\")")
+            appendLine("          _ft_nu=\$(normalize_push_url_no_user \"\$CUR_FAILED_TO\")")
+            appendLine("          _to_wu=\$(normalize_push_url_with_user \"\$CUR_TO\")")
+            appendLine("          _to_nu=\$(normalize_push_url_no_user \"\$CUR_TO\")")
+            appendLine("          if [ \"\$_ft_wu\" != \"\$_ft_nu\" ] && [ \"\$_to_wu\" = \"\$_to_nu\" ] && [ \"\$_ft_nu\" = \"\$_to_nu\" ]; then")
+            appendLine("            _sec_target=\"\$CUR_FAILED_TO\"")
+            appendLine("          fi")
+            appendLine("        fi")
+            appendLine("        printf '%s\\n' \"\$_sec_target\" >> \"\$REJECT_URLS_TMP\"")
+            appendLine("      elif [ \"\$CUR_UPDATED\" = \"1\" ]; then")
+            appendLine("        OTHER_PUSH_UPDATED=1")
+            appendLine("      fi")
+            appendLine("    fi")
+            appendLine("  }")
             appendLine("  while IFS= read -r _line || [ -n \"\$_line\" ]; do")
             appendLine("    _line_clean=\$(printf '%s' \"\$_line\" | tr -d '\\r')")
             appendLine("    case \"\$_line_clean\" in")
             appendLine("      \"To \"*)")
-            appendLine("        if [ -n \"\$CUR_TO\" ]; then")
-            appendLine("          if [ \"\$CUR_NFF\" = \"1\" ]; then")
-            appendLine("            printf '%s\\n' \"\$CUR_TO\" >> \"\$REJECT_URLS_TMP\"")
-            appendLine("          elif [ \"\$CUR_UPDATED\" = \"1\" ]; then")
-            appendLine("            OTHER_PUSH_UPDATED=1")
-            appendLine("          fi")
-            appendLine("        fi")
+            appendLine("        flush_reject_section")
             appendLine("        CUR_TO=\${_line_clean#To }")
+            appendLine("        CUR_FAILED_TO=\"\"")
             appendLine("        CUR_NFF=0")
             appendLine("        CUR_UPDATED=0")
             appendLine("        ;;")
@@ -1079,55 +1216,76 @@ object GitHubCliGitAuth {
             appendLine("        elif printf '%s' \"\$_line_clean\" | grep -qE '^[[:space:]]*([0-9a-fA-F]{4,}\\.\\.[0-9a-fA-F]{4,}|\\+[[:space:]]+[0-9a-fA-F]{4,}\\.\\.\\.[0-9a-fA-F]{4,}|\\*[[:space:]]+\\[new (branch|tag|reference)\\]|-[[:space:]]+\\[deleted\\])[[:space:]]+'; then")
             appendLine("          CUR_UPDATED=1")
             appendLine("        fi")
+            appendLine("        if [ -z \"\$CUR_FAILED_TO\" ]; then")
+            appendLine("          _failed_url=\$(printf '%s\\n' \"\$_line_clean\" | sed -nE \"s/.*[Ee]rror:[[:space:]]*failed to push some refs to ['\\\"]([^'\\\"]+)['\\\"].*/\\1/p\")")
+            appendLine("          if [ -n \"\$_failed_url\" ]; then")
+            appendLine("            CUR_FAILED_TO=\"\$_failed_url\"")
+            appendLine("          fi")
+            appendLine("        fi")
             appendLine("        ;;")
             appendLine("    esac")
             appendLine("  done < \"\$PUSH_LOG\"")
-            appendLine("  if [ -n \"\$CUR_TO\" ]; then")
-            appendLine("    if [ \"\$CUR_NFF\" = \"1\" ]; then")
-            appendLine("      printf '%s\\n' \"\$CUR_TO\" >> \"\$REJECT_URLS_TMP\"")
-            appendLine("    elif [ \"\$CUR_UPDATED\" = \"1\" ]; then")
-            appendLine("      OTHER_PUSH_UPDATED=1")
-            appendLine("    fi")
-            appendLine("  fi")
+            appendLine("  flush_reject_section")
             appendLine("  if [ ! -s \"\$REJECT_URLS_TMP\" ]; then")
             appendLine("    sed -nE \"s/.*[Ee]rror:[[:space:]]*failed to push some refs to ['\\\"]([^'\\\"]+)['\\\"].*/\\1/p\" \"\$PUSH_LOG\" >> \"\$REJECT_URLS_TMP\" 2>/dev/null || true")
             appendLine("  fi")
-            appendLine("  REJECT_MATCH_COUNT=0")
-            appendLine("  LAST_NORM_REJECT=\"\"")
+            appendLine("  REJECT_SECTION_COUNT=0")
             appendLine("  RAW_PUSHURL_MATCH_TMP=\"\$GIT_DIR_PATH/orqen-match-pushurls.tmp\"")
             appendLine("  printf '%s\\n' \"\$RAW_PUSH_URLS\" > \"\$RAW_PUSHURL_MATCH_TMP\"")
             appendLine("  while IFS= read -r _rej || [ -n \"\$_rej\" ]; do")
             appendLine("    [ -z \"\$_rej\" ] && continue")
-            appendLine("    _norm_rej=\$(normalize_push_url \"\$_rej\")")
-            appendLine("    [ -z \"\$_norm_rej\" ] && continue")
-            appendLine("    if [ \"\$_norm_rej\" = \"\$LAST_NORM_REJECT\" ]; then")
-            appendLine("      continue")
-            appendLine("    fi")
-            appendLine("    LAST_NORM_REJECT=\"\$_norm_rej\"")
-            appendLine("    REJECT_MATCH_COUNT=\$((REJECT_MATCH_COUNT + 1))")
-            appendLine("    if [ \"\$REJECT_MATCH_COUNT\" -gt 1 ]; then")
+            appendLine("    _rej_wu=\$(normalize_push_url_with_user \"\$_rej\")")
+            appendLine("    _rej_nu=\$(normalize_push_url_no_user \"\$_rej\")")
+            appendLine("    [ -z \"\$_rej_nu\" ] && continue")
+            appendLine("    REJECT_SECTION_COUNT=\$((REJECT_SECTION_COUNT + 1))")
+            appendLine("    if [ \"\$REJECT_SECTION_COUNT\" -gt 1 ]; then")
             appendLine("      REJECT_AMBIGUOUS=1")
+            appendLine("      REJECT_PUSH_URL=\"\"")
             appendLine("      break")
             appendLine("    fi")
+            appendLine("    _rej_has_user=0")
+            appendLine("    if [ \"\$_rej_wu\" != \"\$_rej_nu\" ]; then")
+            appendLine("      _rej_has_user=1")
+            appendLine("    fi")
             appendLine("    _matched=\"\"")
+            appendLine("    _match_count=0")
             appendLine("    while IFS= read -r _cfg || [ -n \"\$_cfg\" ]; do")
             appendLine("      [ -z \"\$_cfg\" ] && continue")
-            appendLine("      _norm_cfg=\$(normalize_push_url \"\$_cfg\")")
-            appendLine("      if [ \"\$_norm_cfg\" = \"\$_norm_rej\" ]; then")
-            appendLine("        _matched=\"\$_cfg\"")
-            appendLine("        break")
+            appendLine("      _cfg_is_match=0")
+            appendLine("      if [ \"\$_rej_has_user\" = \"1\" ]; then")
+            appendLine("        _cfg_wu=\$(normalize_push_url_with_user \"\$_cfg\")")
+            appendLine("        if [ \"\$_cfg_wu\" = \"\$_rej_wu\" ]; then")
+            appendLine("          _cfg_is_match=1")
+            appendLine("        fi")
+            appendLine("      else")
+            appendLine("        _cfg_nu=\$(normalize_push_url_no_user \"\$_cfg\")")
+            appendLine("        if [ \"\$_cfg_nu\" = \"\$_rej_nu\" ]; then")
+            appendLine("          _cfg_is_match=1")
+            appendLine("        fi")
+            appendLine("      fi")
+            appendLine("      if [ \"\$_cfg_is_match\" = \"1\" ]; then")
+            appendLine("        if [ -z \"\$_matched\" ]; then")
+            appendLine("          _matched=\"\$_cfg\"")
+            appendLine("          _match_count=1")
+            appendLine("        elif [ \"\$_cfg\" != \"\$_matched\" ]; then")
+            appendLine("          _match_count=\$((_match_count + 1))")
+            appendLine("        fi")
             appendLine("      fi")
             appendLine("    done < \"\$RAW_PUSHURL_MATCH_TMP\"")
-            appendLine("    if [ -n \"\$_matched\" ]; then")
+            appendLine("    if [ \"\$_match_count\" -gt 1 ]; then")
+            appendLine("      REJECT_AMBIGUOUS=1")
+            appendLine("      REJECT_PUSH_URL=\"\"")
+            appendLine("      break")
+            appendLine("    elif [ \"\$_match_count\" -eq 1 ]; then")
             appendLine("      REJECT_PUSH_URL=\"\$_matched\"")
-            appendLine("    elif [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
+            appendLine("    elif [ \"\$_rej_has_user\" = \"0\" ] && [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
             appendLine("      REJECT_PUSH_URL=\"\$FIRST_RAW_PUSH_URL\"")
             appendLine("    fi")
             appendLine("  done < \"\$REJECT_URLS_TMP\"")
             appendLine("  rm -f \"\$REJECT_URLS_TMP\" \"\$RAW_PUSHURL_MATCH_TMP\"")
             appendLine("  if [ \"\$REJECT_AMBIGUOUS\" = \"1\" ] || [ \"\$OTHER_PUSH_UPDATED\" = \"1\" ]; then")
             appendLine("    REJECT_PUSH_URL=\"\"")
-            appendLine("  elif [ -z \"\$REJECT_PUSH_URL\" ] && [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
+            appendLine("  elif [ -z \"\$REJECT_PUSH_URL\" ] && [ \"\$REJECT_SECTION_COUNT\" -eq 0 ] && [ \"\$PUSH_URL_COUNT\" = \"1\" ]; then")
             appendLine("    REJECT_PUSH_URL=\"\$FIRST_RAW_PUSH_URL\"")
             appendLine("  fi")
             appendLine("  if [ -n \"\$REJECT_PUSH_URL\" ]; then")

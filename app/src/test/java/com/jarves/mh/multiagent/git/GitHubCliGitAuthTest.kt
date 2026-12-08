@@ -1681,6 +1681,481 @@ class GitHubCliGitAuthTest {
         }
     }
 
+    @Test
+    fun resolveRejectingPushEndpoint_distinguishesOrRefusesPushUrlsDifferingOnlyBySshUsername() {
+        val scpMulti = "alice@git.example.test:repo.git\nbob@git.example.test:repo.git\n"
+
+        // 1. Anonymized SCP output matching two distinct SSH usernames -> MUST refuse (null), never pick alice@.
+        val anonymizedScpOut = """
+            To git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'git.example.test:repo.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(scpMulti, anonymizedScpOut),
+        )
+
+        // 2. Anonymized `To` line + user-preserving `failed to push some refs to 'bob@...'` -> MUST pick bob@.
+        val bobFailedToScpOut = """
+            Permission denied (publickey).
+            fatal: Could not read from remote repository.
+            To git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'bob@git.example.test:repo.git'
+        """.trimIndent()
+        val bobScpEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(scpMulti, bobFailedToScpOut)
+        assertTrue("Expected bob@ SCP endpoint to resolve uniquely", bobScpEndpoint != null)
+        assertEquals("bob@git.example.test:repo.git", bobScpEndpoint!!.fetchUrl)
+
+        // 3. Explicit username in `To` line -> MUST pick bob@.
+        val bobDirectToOut = """
+            To bob@git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'bob@git.example.test:repo.git'
+        """.trimIndent()
+        val bobDirectEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(scpMulti, bobDirectToOut)
+        assertTrue(bobDirectEndpoint != null)
+        assertEquals("bob@git.example.test:repo.git", bobDirectEndpoint!!.fetchUrl)
+
+        // 4. Both SSH users rejected with identical anonymized `To` sections -> MUST refuse (null).
+        val bothAnonScpOut = """
+            To git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'git.example.test:repo.git'
+            To git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'git.example.test:repo.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(scpMulti, bothAnonScpOut),
+        )
+
+        // 5. Distinct ssh:// usernames: anonymized -> null; user-preserving -> exact user.
+        val sshSchemeMulti = "ssh://alice@git.example.test:2222/repo.git\nssh://bob@git.example.test:2222/repo.git\n"
+        val anonymizedSshSchemeOut = """
+            To ssh://git.example.test:2222/repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'ssh://git.example.test:2222/repo.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(sshSchemeMulti, anonymizedSshSchemeOut),
+        )
+        val bobSshSchemeOut = """
+            To ssh://git.example.test:2222/repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'ssh://bob@GIT.EXAMPLE.TEST:2222/repo.git'
+        """.trimIndent()
+        val bobSshEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(sshSchemeMulti, bobSshSchemeOut)
+        assertTrue(bobSshEndpoint != null)
+        assertEquals("ssh://bob@git.example.test:2222/repo.git", bobSshEndpoint!!.fetchUrl)
+
+        // 6. Explicit SSH user vs implicit/default SSH user (no username): anonymized output is ambiguous -> null.
+        val userVsDefaultMulti = "alice@git.example.test:repo.git\ngit.example.test:repo.git\n"
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(userVsDefaultMulti, anonymizedScpOut),
+        )
+        val aliceExplicitOut = """
+            To git.example.test:repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'alice@git.example.test:repo.git'
+        """.trimIndent()
+        val aliceExplicitEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(userVsDefaultMulti, aliceExplicitOut)
+        assertTrue(aliceExplicitEndpoint != null)
+        assertEquals("alice@git.example.test:repo.git", aliceExplicitEndpoint!!.fetchUrl)
+
+        // 7. Distinct non-GitHub HTTPS users: anonymized -> null; user-preserving -> exact user.
+        val httpsUserMulti = "https://alice:pw1@git.example.test/team/repo.git\nhttps://bob:pw2@git.example.test/team/repo.git\n"
+        val anonHttpsOut = """
+            To https://git.example.test/team/repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'https://git.example.test/team/repo.git'
+        """.trimIndent()
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint(httpsUserMulti, anonHttpsOut),
+        )
+        val bobHttpsOut = """
+            To https://git.example.test/team/repo.git
+             ! [rejected]        main -> main (fetch first)
+            error: failed to push some refs to 'https://bob@git.example.test/team/repo.git'
+        """.trimIndent()
+        val bobHttpsEndpoint = GitHubCliGitAuth.resolveRejectingPushEndpoint(httpsUserMulti, bobHttpsOut)
+        assertTrue(bobHttpsEndpoint != null)
+        assertEquals("https://bob:pw2@git.example.test/team/repo.git", bobHttpsEndpoint!!.fetchUrl)
+
+        // 8. Conflicting explicit SSH username against a single configured push URL -> null.
+        assertEquals(
+            null,
+            GitHubCliGitAuth.resolveRejectingPushEndpoint("alice@git.example.test:repo.git\n", bobDirectToOut),
+        )
+    }
+
+    @Test
+    fun localFirstGitEngine_nonFastForwardRecovery_distinctSshUsers_refusesAmbiguousAndTargetsExactUser() = runBlocking {
+        // Case A: Anonymized output with distinct SSH users -> MUST refuse recovery (never fetch alice@).
+        val repoA = createTempRepoWithCommit("https://github.com/EnJirad/Upstream.git")
+        try {
+            runRealGit(repoA, "remote", "set-url", "--push", "origin", "alice@git.example.test:repo.git")
+            runRealGit(repoA, "remote", "set-url", "--add", "--push", "origin", "bob@git.example.test:repo.git")
+            val capturedFetchArgs = mutableListOf<List<String>>()
+            val headBefore = runRealGit(repoA, "rev-parse", "HEAD").trim()
+            val engineA = LocalFirstGitEngine(
+                workspaceDir = repoA,
+                gitCommandRunner = hybridGitRunner(repoA) { args, _ ->
+                    when {
+                        "push" in args -> Result.failure(
+                            IllegalStateException(
+                                "To git.example.test:repo.git\n" +
+                                    " ! [rejected]        main -> main (fetch first)\n" +
+                                    "error: failed to push some refs to 'git.example.test:repo.git'",
+                            ),
+                        )
+                        "fetch" in args -> {
+                            capturedFetchArgs += args
+                            Result.failure(IllegalStateException("fetch-must-not-run"))
+                        }
+                        else -> null
+                    }
+                },
+            )
+            val resultA = engineA.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertFalse("Ambiguous anonymized SSH pushurls must not recover", resultA.success)
+            assertEquals(GitPushFailureKind.NON_FAST_FORWARD, resultA.failureKind)
+            assertTrue("Fetch must NEVER run when distinct SSH usernames collide after anonymization: $capturedFetchArgs", capturedFetchArgs.isEmpty())
+            assertEquals(headBefore, runRealGit(repoA, "rev-parse", "HEAD").trim())
+        } finally {
+            repoA.deleteRecursively()
+        }
+
+        // Case B: User-preserving `failed to push some refs to 'bob@...'` -> MUST fetch ONLY bob@ (never alice@).
+        val repoB = createTempRepoWithCommit("https://github.com/EnJirad/Upstream.git")
+        try {
+            runRealGit(repoB, "remote", "set-url", "--push", "origin", "alice@git.example.test:repo.git")
+            runRealGit(repoB, "remote", "set-url", "--add", "--push", "origin", "bob@git.example.test:repo.git")
+            val capturedConfigs = mutableListOf<String>()
+            val engineB = LocalFirstGitEngine(
+                workspaceDir = repoB,
+                gitCommandRunner = hybridGitRunner(repoB) { args, _ ->
+                    when {
+                        "push" in args -> Result.failure(
+                            IllegalStateException(
+                                "Permission denied (publickey).\n" +
+                                    "fatal: Could not read from remote repository.\n" +
+                                    "To git.example.test:repo.git\n" +
+                                    " ! [rejected]        main -> main (fetch first)\n" +
+                                    "error: failed to push some refs to 'bob@git.example.test:repo.git'",
+                            ),
+                        )
+                        "fetch" in args -> {
+                            args.firstOrNull { it.startsWith("include.path=") }
+                                ?.removePrefix("include.path=")
+                                ?.let(::File)
+                                ?.let { cfg -> capturedConfigs += cfg.readText() }
+                            Result.failure(IllegalStateException("stop-after-capturing-fetch"))
+                        }
+                        else -> null
+                    }
+                },
+            )
+            engineB.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+            assertEquals("Expected exactly one recovery fetch attempt", 1, capturedConfigs.size)
+            assertTrue("Exact-fetch config must target bob@:\n${capturedConfigs.single()}", capturedConfigs.single().contains("[url \"bob@git.example.test:repo.git\"]"))
+            assertFalse("Exact-fetch config must NEVER target alice@:\n${capturedConfigs.single()}", capturedConfigs.single().contains("alice@"))
+        } finally {
+            repoB.deleteRecursively()
+        }
+
+        // Case C: Real Git + core.sshCommand routing alice@ (diverged) and bob@ (diverged) to distinct repos ->
+        // MUST NEVER integrate alice@'s commits into workspace or bob@.
+        val rootC = Files.createTempDirectory("orqen-engine-nff-real-ssh-users").toFile()
+        try {
+            val bareAlice = createBareRepo(File(rootC, "alice.git"))
+            val bareBob = createBareRepo(File(rootC, "bob.git"))
+            val workspace = File(rootC, "workspace").apply { mkdirs() }
+            val fakeSsh = File(rootC, "fake-ssh.sh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    _target=""
+                    _cmd=""
+                    for _a in "${'$'}@"; do
+                      case "${'$'}_a" in
+                        *@*) _target="${'$'}_a" ;;
+                      esac
+                      _cmd="${'$'}_a"
+                    done
+                    case "${'$'}_target" in
+                      alice@*)
+                        case "${'$'}_cmd" in
+                          *git-receive-pack*) echo "Permission denied (publickey)." >&2; exit 1 ;;
+                          *git-upload-pack*) exec git-upload-pack '${bareAlice.absolutePath}' ;;
+                        esac
+                        ;;
+                      bob@*)
+                        case "${'$'}_cmd" in
+                          *git-receive-pack*) exec git-receive-pack '${bareBob.absolutePath}' ;;
+                          *git-upload-pack*) exec git-upload-pack '${bareBob.absolutePath}' ;;
+                        esac
+                        ;;
+                    esac
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            initEmptyRepo(workspace)
+            File(workspace, "base.txt").writeText("base\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "base: shared")
+            runRealGit(workspace, "push", bareAlice.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "push", bareBob.absolutePath, "main:refs/heads/main")
+            runRealGit(workspace, "remote", "add", "origin", bareAlice.absolutePath)
+            runRealGit(workspace, "remote", "set-url", "--push", "origin", "alice@example.test:repo.git")
+            runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", "bob@example.test:repo.git")
+            runRealGit(workspace, "config", "core.sshCommand", fakeSsh.absolutePath)
+
+            commitAndPushFromClone(rootC, bareAlice, "clone-alice", "alice.txt", "a\n", "alice-repo: wrong ssh user commit")
+            commitAndPushFromClone(rootC, bareBob, "clone-bob", "bob.txt", "b\n", "bob-repo: rejecting ssh user commit")
+
+            File(workspace, "ours.txt").writeText("ours\n")
+            runRealGit(workspace, "add", "-A")
+            runRealGit(workspace, "commit", "-m", "ours: local ssh commit")
+
+            val engineC = LocalFirstGitEngine(workspace)
+            engineC.pushLocalCommits(GitPushAuthorizationPolicy(explicitUserApproval = true))
+
+            val wsLog = runRealGit(workspace, "log", "--format=%s")
+            val bobLog = runRealGit(bareBob, "log", "--format=%s", "refs/heads/main")
+            assertTrue("Workspace must keep local commit:\n$wsLog", wsLog.contains("ours: local ssh commit"))
+            assertFalse("Workspace MUST NOT integrate alice@ repo commit:\n$wsLog", wsLog.contains("alice-repo: wrong ssh user commit"))
+            assertFalse("bob@ repo MUST NOT receive alice@ repo commit:\n$bobLog", bobLog.contains("alice-repo: wrong ssh user commit"))
+        } finally {
+            rootC.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guestPushScript_nonFastForwardRecovery_distinctSshUsers_refusesAmbiguousAndTargetsExactUser() {
+        val root = Files.createTempDirectory("orqen-guest-nff-ssh-users").toFile()
+        try {
+            val realGitPath = ProcessBuilder("/bin/sh", "-c", "command -v git")
+                .redirectErrorStream(true)
+                .start()
+                .let { proc ->
+                    val p = proc.inputStream.bufferedReader().readText().trim()
+                    proc.waitFor()
+                    p.ifBlank { "/usr/bin/git" }
+                }
+
+            // Case A: Anonymized output across alice@ and bob@ -> MUST refuse recovery and NEVER invoke git fetch.
+            run {
+                val caseRoot = File(root, "case-anon").apply { mkdirs() }
+                val binDir = File(caseRoot, "bin").apply { mkdirs() }
+                val fakeHome = File(caseRoot, "home").apply { mkdirs() }
+                val workspace = File(caseRoot, "workspace").apply { mkdirs() }
+                val fetchLog = File(caseRoot, "fetch.log")
+
+                val fakeGh = File(binDir, "gh").apply {
+                    writeText("#!/bin/sh\nexit 1\n")
+                    setExecutable(true)
+                }
+                File(binDir, "git").apply {
+                    writeText(
+                        """
+                        #!/bin/sh
+                        for _arg in "${'$'}@"; do
+                          if [ "${'$'}_arg" = "push" ]; then
+                            printf '%s\n' "To git.example.test:repo.git"
+                            printf '%s\n' " ! [rejected]        main -> main (fetch first)"
+                            printf '%s\n' "error: failed to push some refs to 'git.example.test:repo.git'"
+                            exit 1
+                          fi
+                          if [ "${'$'}_arg" = "fetch" ]; then
+                            printf '%s\n' "${'$'}*" >> '${fetchLog.absolutePath}'
+                            exit 1
+                          fi
+                        done
+                        exec '$realGitPath' "${'$'}@"
+                        """.trimIndent() + "\n",
+                    )
+                    setExecutable(true)
+                }
+
+                initEmptyRepo(workspace)
+                File(workspace, "base.txt").writeText("base\n")
+                runRealGit(workspace, "add", "-A")
+                runRealGit(workspace, "commit", "-m", "base: shared")
+                runRealGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/Upstream.git")
+                runRealGit(workspace, "remote", "set-url", "--push", "origin", "alice@git.example.test:repo.git")
+                runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", "bob@git.example.test:repo.git")
+                File(workspace, "ours.txt").writeText("ours\n")
+
+                val script = GitHubCliGitAuth.buildGuestPushScript(
+                    profile = GitHubCliAuthProfile(
+                        ghExecutablePath = fakeGh.absolutePath,
+                        homeDir = fakeHome.absolutePath,
+                        expectedLogin = "EnJirad",
+                    ),
+                    commitMessage = "ours: preserved anon ssh",
+                )
+                val (exitCode, output) = runShellScript(workspace, script)
+                assertEquals("Ambiguous anonymized SSH pushurls must fail without recovering:\n$output", 1, exitCode)
+                assertFalse("Must NOT attempt fetch when distinct SSH users collide after anonymization", fetchLog.exists())
+                assertFalse("Must NOT emit recovery marker:\n$output", output.contains("ORQEN_PUSH_RECOVERY=non-fast-forward"))
+                val wsLog = runRealGit(workspace, "log", "--format=%s")
+                assertTrue("Local commit must be preserved:\n$wsLog", wsLog.contains("ours: preserved anon ssh"))
+            }
+
+            // Case B: User-preserving `failed to push some refs to 'bob@...'` -> MUST fetch bob@ (never alice@).
+            run {
+                val caseRoot = File(root, "case-bob").apply { mkdirs() }
+                val binDir = File(caseRoot, "bin").apply { mkdirs() }
+                val fakeHome = File(caseRoot, "home").apply { mkdirs() }
+                val workspace = File(caseRoot, "workspace").apply { mkdirs() }
+                val capturedCfg = File(caseRoot, "captured-exact-fetch.cfg")
+
+                val fakeGh = File(binDir, "gh").apply {
+                    writeText("#!/bin/sh\nexit 1\n")
+                    setExecutable(true)
+                }
+                File(binDir, "git").apply {
+                    writeText(
+                        """
+                        #!/bin/sh
+                        _is_push=0
+                        _is_fetch=0
+                        _inc=""
+                        for _arg in "${'$'}@"; do
+                          case "${'$'}_arg" in
+                            push) _is_push=1 ;;
+                            fetch) _is_fetch=1 ;;
+                            include.path=*) _inc=${'$'}{_arg#include.path=} ;;
+                          esac
+                        done
+                        if [ "${'$'}_is_push" = "1" ]; then
+                          printf '%s\n' "Permission denied (publickey)."
+                          printf '%s\n' "To git.example.test:repo.git"
+                          printf '%s\n' " ! [rejected]        main -> main (fetch first)"
+                          printf '%s\n' "error: failed to push some refs to 'bob@git.example.test:repo.git'"
+                          exit 1
+                        fi
+                        if [ "${'$'}_is_fetch" = "1" ]; then
+                          if [ -n "${'$'}_inc" ] && [ -f "${'$'}_inc" ]; then
+                            cat "${'$'}_inc" > '${capturedCfg.absolutePath}'
+                          fi
+                          exit 1
+                        fi
+                        exec '$realGitPath' "${'$'}@"
+                        """.trimIndent() + "\n",
+                    )
+                    setExecutable(true)
+                }
+
+                initEmptyRepo(workspace)
+                File(workspace, "base.txt").writeText("base\n")
+                runRealGit(workspace, "add", "-A")
+                runRealGit(workspace, "commit", "-m", "base: shared")
+                runRealGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/Upstream.git")
+                runRealGit(workspace, "remote", "set-url", "--push", "origin", "alice@git.example.test:repo.git")
+                runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", "bob@git.example.test:repo.git")
+                File(workspace, "ours.txt").writeText("ours\n")
+
+                val script = GitHubCliGitAuth.buildGuestPushScript(
+                    profile = GitHubCliAuthProfile(
+                        ghExecutablePath = fakeGh.absolutePath,
+                        homeDir = fakeHome.absolutePath,
+                        expectedLogin = "EnJirad",
+                    ),
+                    commitMessage = "ours: target bob",
+                )
+                val (exitCode, output) = runShellScript(workspace, script)
+                assertEquals("Expected script to exit 1 after stubbed fetch:\n$output", 1, exitCode)
+                assertTrue("Expected exact-fetch config to be captured:\n$output", capturedCfg.exists())
+                val cfgText = capturedCfg.readText()
+                assertTrue("Guest recovery fetch must target bob@:\n$cfgText", cfgText.contains("[url \"bob@git.example.test:repo.git\"]"))
+                assertFalse("Guest recovery fetch must NEVER target alice@:\n$cfgText", cfgText.contains("alice@"))
+            }
+
+            // Case C: Real Git + core.sshCommand routing alice@ and bob@ to distinct bare repos (both diverged) ->
+            // guest script MUST refuse ambiguous dual rejection and integrate neither repository.
+            run {
+                val caseRoot = File(root, "case-real-ssh").apply { mkdirs() }
+                val bareAlice = createBareRepo(File(caseRoot, "alice.git"))
+                val bareBob = createBareRepo(File(caseRoot, "bob.git"))
+                val workspace = File(caseRoot, "workspace").apply { mkdirs() }
+                val fakeHome = File(caseRoot, "home").apply { mkdirs() }
+                val fakeGh = File(caseRoot, "fake-gh").apply {
+                    writeText("#!/bin/sh\nexit 1\n")
+                    setExecutable(true)
+                }
+                val fakeSsh = File(caseRoot, "fake-ssh.sh").apply {
+                    writeText(
+                        """
+                        #!/bin/sh
+                        _target=""
+                        _cmd=""
+                        for _a in "${'$'}@"; do
+                          case "${'$'}_a" in
+                            *@*) _target="${'$'}_a" ;;
+                          esac
+                          _cmd="${'$'}_a"
+                        done
+                        case "${'$'}_target" in
+                          alice@*) _repo='${bareAlice.absolutePath}' ;;
+                          bob@*) _repo='${bareBob.absolutePath}' ;;
+                          *) exit 1 ;;
+                        esac
+                        case "${'$'}_cmd" in
+                          *git-receive-pack*) exec git-receive-pack "${'$'}_repo" ;;
+                          *git-upload-pack*) exec git-upload-pack "${'$'}_repo" ;;
+                          *) exit 1 ;;
+                        esac
+                        """.trimIndent() + "\n",
+                    )
+                    setExecutable(true)
+                }
+
+                initEmptyRepo(workspace)
+                File(workspace, "base.txt").writeText("base\n")
+                runRealGit(workspace, "add", "-A")
+                runRealGit(workspace, "commit", "-m", "base: shared")
+                runRealGit(workspace, "push", bareAlice.absolutePath, "main:refs/heads/main")
+                runRealGit(workspace, "push", bareBob.absolutePath, "main:refs/heads/main")
+                runRealGit(workspace, "remote", "add", "origin", bareAlice.absolutePath)
+                runRealGit(workspace, "remote", "set-url", "--push", "origin", "alice@example.test:repo.git")
+                runRealGit(workspace, "remote", "set-url", "--add", "--push", "origin", "bob@example.test:repo.git")
+                runRealGit(workspace, "config", "core.sshCommand", fakeSsh.absolutePath)
+
+                commitAndPushFromClone(caseRoot, bareAlice, "clone-alice", "alice.txt", "a\n", "alice-repo: remote commit")
+                commitAndPushFromClone(caseRoot, bareBob, "clone-bob", "bob.txt", "b\n", "bob-repo: remote commit")
+
+                File(workspace, "ours.txt").writeText("ours\n")
+                val script = GitHubCliGitAuth.buildGuestPushScript(
+                    profile = GitHubCliAuthProfile(
+                        ghExecutablePath = fakeGh.absolutePath,
+                        homeDir = fakeHome.absolutePath,
+                        expectedLogin = "EnJirad",
+                    ),
+                    commitMessage = "ours: real ssh preserved",
+                )
+                val (exitCode, output) = runShellScript(workspace, script)
+                assertEquals("Dual SSH rejection must exit non-zero without arbitrary recovery:\n$output", 1, exitCode)
+                assertFalse("Must NOT report recovery:\n$output", output.contains("ORQEN_PUSH_RECOVERED=1"))
+                val wsLog = runRealGit(workspace, "log", "--format=%s")
+                assertTrue("Local commit must be preserved:\n$wsLog", wsLog.contains("ours: real ssh preserved"))
+                assertFalse("Workspace must NOT integrate alice-repo:\n$wsLog", wsLog.contains("alice-repo: remote commit"))
+                assertFalse("Workspace must NOT integrate bob-repo:\n$wsLog", wsLog.contains("bob-repo: remote commit"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     // --- Helpers ------------------------------------------------------------
 
     private fun createBareRepo(dir: File): File {
