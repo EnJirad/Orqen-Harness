@@ -8164,8 +8164,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(activeProj.id))
         }
         if (nextDirective != null) {
+            // Clear confirmation ONLY for the dispatched directive's chat so falling back to
+            // another chat's queued directive never cancels capturedOriginChatId's confirmation.
             projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, nextDirective.chatId)
-            projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, capturedOriginChatId)
             _state.update { st ->
                 st.copy(
                     teamAwaitingStartConfirmation = projectTeamChatRouter.isAwaitingStartConfirmation(

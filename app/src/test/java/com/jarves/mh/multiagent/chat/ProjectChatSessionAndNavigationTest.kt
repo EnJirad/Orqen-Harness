@@ -792,9 +792,12 @@ class ProjectChatSessionAndNavigationTest {
 
         // startTeamWork (queued directive) and submitAutonomousTeamObjective (completion) must also scope clears by chat
         assertTrue(
-            "startTeamWork queued directive branch must clear confirmation scoped by chat",
-            startPreLaunch.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, nextDirective.chatId)") &&
-                startPreLaunch.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, capturedOriginChatId)"),
+            "startTeamWork queued directive branch must clear confirmation only for the dispatched directive's chat",
+            startPreLaunch.contains("projectTeamChatRouter.clearPendingStartConfirmation(activeProj.id, nextDirective.chatId)"),
+        )
+        assertFalse(
+            "startTeamWork queued directive branch must NOT clear capturedOriginChatId confirmation when dispatching another chat's fallback directive",
+            startPreLaunch.contains("clearPendingStartConfirmation(activeProj.id, capturedOriginChatId)"),
         )
         assertFalse(
             "startTeamWork queued directive branch must NOT clear confirmation by projectId alone",
@@ -914,5 +917,51 @@ class ProjectChatSessionAndNavigationTest {
         assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("please"))
         assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Implement OAuth2 login screen with biometric fallback and full unit tests"))
         assertFalse(ProjectTeamChatRouter.isStartConfirmationReply("Build a calculator screen"))
+    }
+
+    @Test
+    fun queuedFallbackDirectiveDispatchPreservesOriginChatConfirmation() {
+        val router = ProjectTeamChatRouter()
+
+        // Chat A has a pending Start AI Team confirmation; Chat B has a queued directive (Chat A has none)
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-A",
+                chatId = "chat-A",
+                proactiveObjective = "Continue proj-A work from chat A",
+                hasRecoverableTasks = true,
+            ),
+        )
+        router.enqueueDirective("proj-A", "chat-B", "Fix billing bug in chat B")
+
+        // Tapping Start in chat A prefers chat A's queue, falls back to chat B's directive
+        val fallbackDirective = router.pollNextDirective("proj-A", preferredChatId = "chat-A")
+        assertEquals("chat-B", fallbackDirective?.chatId)
+        assertEquals("Fix billing bug in chat B", fallbackDirective?.objective)
+
+        // Clearing ONLY the dispatched directive's chat (chat-B) preserves chat-A's confirmation
+        router.clearPendingStartConfirmation("proj-A", fallbackDirective!!.chatId)
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
+        assertEquals(
+            "Continue proj-A work from chat A",
+            router.getPendingStartConfirmation("proj-A", "chat-A")?.proactiveObjective,
+        )
+        val stillConfirmableInChatA = router.matchStartConfirmation(
+            projectId = "proj-A",
+            chatId = "chat-A",
+            replyText = "โอเค ทำต่อเลย",
+            teamIsRunning = false,
+            runningProjectId = null,
+        )
+        assertEquals("chat-A", stillConfirmableInChatA?.chatId)
+
+        // When chat A itself has a queued directive, tapping Start in chat A dispatches chat A's directive
+        // and clearing nextDirective.chatId clears chat A's confirmation
+        router.enqueueDirective("proj-A", "chat-A", "Implement chat A feature")
+        val ownDirective = router.pollNextDirective("proj-A", preferredChatId = "chat-A")
+        assertEquals("chat-A", ownDirective?.chatId)
+        router.clearPendingStartConfirmation("proj-A", ownDirective!!.chatId)
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
+        assertNull(router.getPendingStartConfirmation("proj-A", "chat-A"))
     }
 }
