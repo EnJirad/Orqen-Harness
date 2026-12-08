@@ -790,19 +790,38 @@ class ProjectChatSessionAndNavigationTest {
             submitPreSync.contains("teamIsRunning = true") && submitPreSync.contains("runningTeamProjectId = activeProj.id"),
         )
 
-        // resumeTeamWork captures targetChatId synchronously AND marks teamIsRunning = true BEFORE launching teamCycleJob coroutine
+        // resumeTeamWork captures targetChatId synchronously, preserves an existing task's originating
+        // chat via tryLaunchTeamExecution(preserveExistingTaskChat = true), NEVER cancels an active
+        // teamCycleJob, and marks teamIsRunning = true synchronously in onClaimed.
         val resumeFnStart = mainVm.indexOf("fun resumeTeamWork(originChatId: String?)")
-        val resumeFnLaunch = mainVm.indexOf("teamCycleJob = viewModelScope.launch", startIndex = resumeFnStart)
-        assertTrue("resumeTeamWork(originChatId) must exist", resumeFnStart > 0)
-        assertTrue("resumeTeamWork must launch teamCycleJob", resumeFnLaunch > resumeFnStart)
-        val resumePreLaunch = mainVm.substring(resumeFnStart, resumeFnLaunch)
+        val resumeFnEnd = mainVm.indexOf("private fun maybeScheduleAutoResumeForProject(", startIndex = resumeFnStart)
+        val resumeFnLaunch = mainVm.indexOf("projectTeamChatRouter.tryLaunchTeamExecution(", startIndex = resumeFnStart)
+        assertTrue("resumeTeamWork(originChatId) must exist", resumeFnStart > 0 && resumeFnEnd > resumeFnStart)
         assertTrue(
-            "resumeTeamWork must capture targetChatId synchronously before viewModelScope.launch",
+            "resumeTeamWork must claim execution via projectTeamChatRouter.tryLaunchTeamExecution",
+            resumeFnLaunch in (resumeFnStart + 1) until resumeFnEnd,
+        )
+        val resumePreLaunch = mainVm.substring(resumeFnStart, resumeFnLaunch)
+        val resumeFnBody = mainVm.substring(resumeFnStart, resumeFnEnd)
+        assertTrue(
+            "resumeTeamWork must capture targetChatId synchronously before tryLaunchTeamExecution",
             resumePreLaunch.contains("val targetChatId = resolveTaskChatIdOrActive("),
         )
         assertTrue(
-            "resumeTeamWork must set teamIsRunning = true synchronously before viewModelScope.launch",
-            resumePreLaunch.contains("teamIsRunning = true") && resumePreLaunch.contains("runningTeamProjectId = activeProj.id"),
+            "resumeTeamWork must preserve existing task chat binding via explicitChatId = null and fallbackChatId = originChatId",
+            resumePreLaunch.contains("explicitChatId = null") && resumePreLaunch.contains("fallbackChatId = originChatId"),
+        )
+        assertTrue(
+            "resumeTeamWork must set preserveExistingTaskChat = true",
+            resumeFnBody.contains("preserveExistingTaskChat = true"),
+        )
+        assertTrue(
+            "resumeTeamWork must set teamIsRunning = true and runningTeamProjectId synchronously in onClaimed",
+            resumeFnBody.contains("teamIsRunning = true") && resumeFnBody.contains("runningTeamProjectId = activeProj.id"),
+        )
+        assertFalse(
+            "resumeTeamWork must NEVER cancel an active teamCycleJob",
+            resumeFnBody.contains("teamCycleJob?.cancel()"),
         )
 
         // PocketDevApp wires explicit activeTeamChatId into Start and Resume callbacks
@@ -1859,6 +1878,323 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(
             "tryAutoResumeTeamWork must assign activeSupervisedTaskId ONLY inside onClaimed",
             onClaimedIdx > 0 && setActiveTaskIdx > onClaimedIdx,
+        )
+    }
+
+    @Test
+    fun liveRoleHandoverCannotCancelAcceptedStartAiTeamRunOrRerouteTaskToAnotherChat() = runBlocking {
+        val projectId = "proj-handover-race"
+        val store = ProjectChatSessionStore()
+        val chatAId = store.ensureInitialized(projectId).activeChatId
+        val chatBId = store.createNewChat(projectId, title = "Chat B").activeChatId
+        val router = ProjectTeamChatRouter()
+
+        // Seed an existing task owned by Chat A plus Chat A's pending Start AI Team confirmation
+        router.bindTaskChat(projectId, "task-chat-A-existing", chatAId)
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatAId,
+                proactiveObjective = "Execute accepted Start AI Team run for Chat A",
+                hasRecoverableTasks = true,
+            ),
+        )
+
+        var sharedTeamCycleJob: Job? = null
+        var teamIsRunning = false
+        var runningProjectId: String? = null
+        var activeSupervisedTaskId: String? = null
+
+        val handoverEnteredIo = CompletableDeferred<Unit>()
+        val releaseHandoverIo = CompletableDeferred<Unit>()
+        val chatAStarted = CompletableDeferred<Unit>()
+        val releaseChatA = CompletableDeferred<Unit>()
+        var handoverResumeClaimedDuringChatA = false
+        var handoverSubmitClaimedDuringChatA = false
+        var handoverBodyRanDuringChatA = false
+        var chatACompleted = false
+
+        // 1. Live role handover triggered from Chat B starts IO while team appears idle
+        val handoverCoroutine = launch {
+            assertFalse(teamIsRunning)
+            handoverEnteredIo.complete(Unit)
+            releaseHandoverIo.await()
+
+            // When IO returns, Chat A has ALREADY confirmed Start AI Team!
+            // Attempt A: handover tries to resume an existing active task from Chat B (even with stale flags)
+            val resumeRejected = router.tryLaunchAutomaticRecovery(
+                scope = this@runBlocking,
+                projectId = projectId,
+                chatId = chatBId,
+                taskId = "task-chat-A-existing",
+                preserveExistingTaskChat = true,
+                teamIsRunning = false,
+                teamIsPaused = false,
+                allowWhenPaused = true,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+                onClaimed = { job ->
+                    handoverResumeClaimedDuringChatA = true
+                    sharedTeamCycleJob = job
+                },
+            ) {
+                handoverBodyRanDuringChatA = true
+            }
+            assertNull("Live handover resume must be rejected while Chat A's accepted Start AI Team run is active", resumeRejected)
+
+            // Attempt B: handover tries to submit a fresh handover objective from Chat B (no active DB task yet)
+            val submitRejected = router.tryLaunchTeamExecution(
+                scope = this@runBlocking,
+                projectId = projectId,
+                chatId = chatBId,
+                preserveExistingTaskChat = false,
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+                onClaimed = { _, job ->
+                    handoverSubmitClaimedDuringChatA = true
+                    sharedTeamCycleJob = job
+                },
+            ) {
+                handoverBodyRanDuringChatA = true
+            }
+            assertNull("Live handover submit must be rejected while Chat A's accepted Start AI Team run is active", submitRejected)
+        }
+        handoverEnteredIo.await()
+
+        // 2. While Chat B's handover is in IO, Chat A confirms Start AI Team
+        val claimedA = router.tryLaunchConfirmedStart(
+            scope = this,
+            projectId = projectId,
+            chatId = chatAId,
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { _, claimedJob ->
+                sharedTeamCycleJob = claimedJob
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) { pending ->
+            try {
+                chatAStarted.complete(Unit)
+                releaseChatA.await()
+                activeSupervisedTaskId = "task-chat-A-accepted"
+                router.bindTaskChat(projectId, "task-chat-A-accepted", pending.chatId)
+                store.appendMessage(
+                    projectId = projectId,
+                    chatId = pending.chatId,
+                    message = GroupChatMessage(
+                        id = "msg-chat-a-accepted-done",
+                        senderSlot = AgentSlot.AGENT_1,
+                        senderName = "SPV",
+                        isUser = false,
+                        text = "Chat A accepted Start AI Team finished",
+                        timestamp = 5_000L,
+                        messageType = GroupMessageType.COMPLETION_REPORT,
+                    ),
+                )
+                chatACompleted = true
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+        assertTrue("Chat A confirmation must succeed while idle", claimedA != null)
+        chatAStarted.await()
+
+        // 3. Release Chat B's handover IO while Chat A is still active in its startup window
+        releaseHandoverIo.complete(Unit)
+        handoverCoroutine.join()
+
+        assertFalse("Handover resume must NOT invoke onClaimed when rejected", handoverResumeClaimedDuringChatA)
+        assertFalse("Handover submit must NOT invoke onClaimed when rejected", handoverSubmitClaimedDuringChatA)
+        assertFalse("Handover body must NOT execute when rejected", handoverBodyRanDuringChatA)
+        assertFalse("Live role handover must NOT cancel Chat A's accepted Start AI Team job", claimedA!!.job.isCancelled)
+        assertEquals(
+            "Live role handover from Chat B must NOT reroute project task chat away from Chat A",
+            chatAId,
+            router.resolveTaskChatId(projectId),
+        )
+        assertEquals(
+            "Live role handover from Chat B must NOT reroute Chat A's existing task away from Chat A",
+            chatAId,
+            router.resolveTaskChatId(projectId, taskId = "task-chat-A-existing"),
+        )
+
+        // 4. Release Chat A and verify it completes cleanly in Chat A with zero leakage to Chat B
+        releaseChatA.complete(Unit)
+        claimedA.job.join()
+        assertTrue(chatACompleted)
+        assertEquals("task-chat-A-accepted", activeSupervisedTaskId)
+        assertFalse(teamIsRunning)
+        assertFalse(router.hasActiveTeamExecution(projectId))
+        assertEquals(listOf("Chat A accepted Start AI Team finished"), store.getMessages(projectId, chatAId).map { it.text })
+        assertTrue(store.getMessages(projectId, chatBId).isEmpty())
+
+        // 5. Once idle, resuming Chat A's task via handover or Resume button from Chat B MUST preserve Chat A
+        // (never rerouting the task to Chat B), and while that execution is active, Start confirmations are blocked.
+        val resumeStarted = CompletableDeferred<Unit>()
+        val releaseResume = CompletableDeferred<Unit>()
+        var resolvedResumeChat: String? = null
+        val resumedJob = router.tryLaunchTeamExecution(
+            scope = this,
+            projectId = projectId,
+            chatId = chatBId,
+            taskId = "task-chat-A-existing",
+            preserveExistingTaskChat = true,
+            teamIsRunning = teamIsRunning,
+            runningProjectId = runningProjectId,
+            externalActiveJob = sharedTeamCycleJob,
+            onClaimed = { effectiveChat, job ->
+                resolvedResumeChat = effectiveChat
+                sharedTeamCycleJob = job
+                teamIsRunning = true
+                runningProjectId = projectId
+            },
+        ) { effectiveChat ->
+            try {
+                assertEquals("Preserved resume must run in Chat A, not Chat B", chatAId, effectiveChat)
+                resumeStarted.complete(Unit)
+                releaseResume.await()
+            } finally {
+                if (sharedTeamCycleJob === coroutineContext[Job]) {
+                    sharedTeamCycleJob = null
+                    teamIsRunning = false
+                    runningProjectId = null
+                }
+            }
+        }
+        assertTrue("Idle resume with preserveExistingTaskChat must succeed", resumedJob != null)
+        assertEquals("Preserved resume must stay pinned to Chat A", chatAId, resolvedResumeChat)
+        assertEquals(chatAId, router.resolveTaskChatId(projectId, taskId = "task-chat-A-existing"))
+        assertTrue(router.hasActiveTeamExecution(projectId))
+        resumeStarted.await()
+
+        // While activeTeamExecutionJob is running, confirmed Start AI Team and automatic recovery are both rejected
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = projectId,
+                chatId = chatBId,
+                proactiveObjective = "Chat B objective",
+                hasRecoverableTasks = false,
+            ),
+        )
+        assertNull(
+            "tryLaunchConfirmedStart must reject while activeTeamExecutionJob is active",
+            router.tryLaunchConfirmedStart(
+                scope = this,
+                projectId = projectId,
+                chatId = chatBId,
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+            ) {},
+        )
+        assertNull(
+            "tryLaunchAutomaticRecovery must reject while activeTeamExecutionJob is active",
+            router.tryLaunchAutomaticRecovery(
+                scope = this,
+                projectId = projectId,
+                chatId = chatBId,
+                taskId = "task-chat-A-existing",
+                teamIsRunning = false,
+                runningProjectId = null,
+                externalActiveJob = sharedTeamCycleJob,
+            ) {},
+        )
+        assertFalse("Active team execution job must NOT be cancelled", resumedJob!!.isCancelled)
+
+        releaseResume.complete(Unit)
+        resumedJob.join()
+        assertFalse(router.hasActiveTeamExecution(projectId))
+    }
+
+    @Test
+    fun liveRoleHandoverAndManualLaunchPathsAreNonPreemptiveAndPreserveTaskOriginChat() {
+        val repoRoot = listOf(File("."), File("..")).firstOrNull { File(it, "app/src/main/java").isDirectory }
+        if (repoRoot == null) return
+
+        val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
+
+        fun extractFunction(signature: String, nextAnchor: String): String {
+            val start = mainVm.indexOf(signature)
+            val end = mainVm.indexOf(nextAnchor, startIndex = start)
+            assertTrue("Missing function $signature", start > 0 && end > start)
+            return mainVm.substring(start, end)
+        }
+
+        // 1. tryHandleLiveRoleHandover must NEVER call preemptive resumeTeamWork(), must check
+        // isTeamExecutionBusy before/after IO, must resume idle tasks via tryAutoResumeTeamWork
+        // with originChatId = null + fallbackChatId = chatId (preserving originating chat), and
+        // must pass expectedProjectId = projectId when submitting a new handover objective.
+        val handoverBody = extractFunction(
+            "private fun tryHandleLiveRoleHandover(",
+            "private fun handleIdleAgentChatReply(",
+        )
+        assertFalse(
+            "tryHandleLiveRoleHandover must NOT call resumeTeamWork(",
+            handoverBody.contains("resumeTeamWork("),
+        )
+        assertFalse(
+            "tryHandleLiveRoleHandover must NOT cancel shared teamCycleJob",
+            handoverBody.contains("teamCycleJob?.cancel()"),
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must guard against active runs with isTeamExecutionBusy",
+            handoverBody.contains("if (isTeamExecutionBusy(_state.value))"),
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must resume idle tasks via tryAutoResumeTeamWork",
+            handoverBody.contains("tryAutoResumeTeamWork("),
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must preserve existing task origin chat (originChatId = null, fallbackChatId = chatId)",
+            handoverBody.contains("originChatId = null") && handoverBody.contains("fallbackChatId = chatId"),
+        )
+        assertTrue(
+            "tryHandleLiveRoleHandover must scope fresh handover submission by expectedProjectId = projectId",
+            handoverBody.contains("expectedProjectId = projectId"),
+        )
+
+        // 2. submitAutonomousTeamObjective must claim exclusively via projectTeamChatRouter.tryLaunchTeamExecution,
+        // NEVER cancel an active teamCycleJob, and NEVER overwrite projectTaskChatIds before claiming.
+        val submitBody = extractFunction(
+            "fun submitAutonomousTeamObjective(",
+            "fun clearTeamChat()",
+        )
+        assertTrue(
+            "submitAutonomousTeamObjective must claim via projectTeamChatRouter.tryLaunchTeamExecution",
+            submitBody.contains("projectTeamChatRouter.tryLaunchTeamExecution("),
+        )
+        assertTrue(
+            "submitAutonomousTeamObjective must check isTeamExecutionBusy before claiming",
+            submitBody.contains("if (isTeamExecutionBusy(currentState)) return"),
+        )
+        assertFalse(
+            "submitAutonomousTeamObjective must NEVER cancel an active teamCycleJob",
+            submitBody.contains("teamCycleJob?.cancel()"),
+        )
+        val submitPreClaim = submitBody.substring(0, submitBody.indexOf("projectTeamChatRouter.tryLaunchTeamExecution("))
+        assertFalse(
+            "submitAutonomousTeamObjective must NOT overwrite projectTaskChatIds before claiming",
+            submitPreClaim.contains("bindProjectTaskChat("),
+        )
+
+        // 3. Globally in MainViewModel.kt, ONLY pauseTeamWork() and stopTeamWork() may cancel teamCycleJob.
+        val cancelPositions = Regex("teamCycleJob\\?\\.cancel\\(\\)").findAll(mainVm).map { it.range.first }.toList()
+        val pauseStart = mainVm.indexOf("fun pauseTeamWork()")
+        val pauseEnd = mainVm.indexOf("private fun isTeamExecutionBusy(", startIndex = pauseStart)
+        val stopStart = mainVm.indexOf("fun stopTeamWork()")
+        val stopEnd = mainVm.indexOf("private fun ensureSupervisorSnapshotCollector()", startIndex = stopStart)
+        assertTrue("pauseTeamWork and stopTeamWork anchors must exist", pauseStart > 0 && pauseEnd > pauseStart && stopStart > 0 && stopEnd > stopStart)
+        assertEquals("Only pauseTeamWork and stopTeamWork may cancel teamCycleJob", 2, cancelPositions.size)
+        assertTrue(
+            "Every teamCycleJob?.cancel() must be inside pauseTeamWork or stopTeamWork",
+            cancelPositions.all { pos -> (pos in pauseStart until pauseEnd) || (pos in stopStart until stopEnd) },
         )
     }
 }
