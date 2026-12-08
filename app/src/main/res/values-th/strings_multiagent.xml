@@ -383,4 +383,11 @@
     <string name="office_no_active_task">ยังไม่มีงานที่กำลังดำเนินการ</string>
     <string name="office_task_dialog_title_fmt">%1$s · รายการงานที่ได้รับมอบหมาย</string>
     <string name="office_task_dialog_empty">ยังไม่มี Task จริงที่มอบหมายให้ Agent นี้</string>
+    <string name="project_chat_new_btn">แชทใหม่</string>
+    <string name="project_chat_history_btn">ประวัติแชท</string>
+    <string name="project_chat_history_title">แชทในโปรเจกต์</string>
+    <string name="project_chat_history_subtitle">แต่ละแชทแยกบริบท AI อิสระเพื่อประหยัดโทเค็น โดยใช้ข้อมูลโปรเจกต์เดียวกัน</string>
+    <string name="project_chat_active_badge">กำลังใช้งาน</string>
+    <string name="project_chat_messages_count_fmt">%1$d ข้อความ</string>
+    <string name="project_chat_empty_preview">ยังไม่มีข้อความ</string>
 </resources>

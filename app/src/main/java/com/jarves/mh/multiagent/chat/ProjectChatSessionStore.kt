@@ -1,0 +1,468 @@
+package com.jarves.mh.multiagent.chat
+
+import com.jarves.mh.multiagent.model.AgentSlot
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * Pure-Kotlin, crash-safe persistent store managing multiple isolated chat sessions per Team Project.
+ *
+ * Storage layout (outside the project's git/workspace tree so workspace files stay clean):
+ * - `<sessionsRootDir>/<safeProjectId>/index.json`
+ * - `<sessionsRootDir>/<safeProjectId>/chat_<safeChatId>.json`
+ *
+ * Guarantees:
+ * - Every read and write is keyed strictly by `(projectId, chatId)`.
+ * - First initialization automatically migrates legacy `.orqen_chat.json` messages into the initial chat session.
+ * - Creating a new chat starts with an empty message list while preserving all previous chats on disk.
+ * - Delayed replies routed to `(projectId, originChatId)` persist strictly to `originChatId` even after
+ *   the user has switched to another chat or created a new chat.
+ * - All file paths are validated against canonical boundaries to prevent directory traversal.
+ */
+class ProjectChatSessionStore(
+    private val sessionsRootDir: File,
+    private val legacyChatFileProvider: (projectId: String) -> File? = { null },
+    private val maxMessagesPerChat: Int = DEFAULT_MAX_MESSAGES_PER_CHAT,
+) {
+    private data class ProjectIndexState(
+        var activeChatId: String,
+        val sessions: MutableList<ProjectChatSession>,
+    )
+
+    private val lock = Any()
+    private val indexCache = mutableMapOf<String, ProjectIndexState>()
+    private val messagesCache = mutableMapOf<ProjectChatSessionKey, MutableList<GroupChatMessage>>()
+
+    fun ensureInitialized(
+        projectId: String,
+        defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
+        legacyTitle: String = ProjectChatSession.LEGACY_CHAT_TITLE,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): ProjectChatSnapshot = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, defaultTitle, legacyTitle, nowMillis)
+        val activeMessages = loadMessagesLocked(projectId, state.activeChatId).toList()
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = state.activeChatId,
+            activeMessages = activeMessages,
+        )
+    }
+
+    fun createNewChat(
+        projectId: String,
+        title: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): ProjectChatSnapshot = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, title, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val cleanTitle = title.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
+        val newSession = ProjectChatSession(
+            chatId = "chat-${UUID.randomUUID().toString().take(12)}",
+            projectId = projectId,
+            title = cleanTitle,
+            createdAtMillis = nowMillis,
+            updatedAtMillis = nowMillis,
+            messageCount = 0,
+            lastMessagePreview = "",
+        )
+        state.sessions.add(0, newSession)
+        state.activeChatId = newSession.chatId
+        val key = ProjectChatSessionKey(projectId, newSession.chatId)
+        messagesCache[key] = mutableListOf()
+        persistMessagesLocked(projectId, newSession.chatId, emptyList())
+        persistIndexLocked(projectId, state)
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = newSession.chatId,
+            activeMessages = emptyList(),
+        )
+    }
+
+    fun switchChat(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
+        val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId } ?: return null
+        state.activeChatId = target.chatId
+        persistIndexLocked(projectId, state)
+        val messages = loadMessagesLocked(projectId, target.chatId).toList()
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = target.chatId,
+            activeMessages = messages,
+        )
+    }
+
+    fun getActiveChatId(
+        projectId: String,
+        defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
+    ): String = synchronized(lock) {
+        loadOrCreateProjectIndexLocked(projectId, defaultTitle, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis()).activeChatId
+    }
+
+    fun listSessions(projectId: String): List<ProjectChatSession> = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
+        sortedSessionsLocked(state)
+    }
+
+    fun getMessages(projectId: String, chatId: String): List<GroupChatMessage> = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
+        if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
+            return emptyList()
+        }
+        loadMessagesLocked(projectId, chatId).toList()
+    }
+
+    fun appendMessage(
+        projectId: String,
+        chatId: String,
+        message: GroupChatMessage,
+        nowMillis: Long = message.timestamp,
+    ): AppendChatMessageResult = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val existingIdx = state.sessions.indexOfFirst { it.chatId == chatId && it.projectId == projectId }
+        val currentSession = if (existingIdx >= 0) {
+            state.sessions[existingIdx]
+        } else {
+            val recovered = ProjectChatSession(
+                chatId = chatId,
+                projectId = projectId,
+                title = ProjectChatSession.DEFAULT_CHAT_TITLE,
+                createdAtMillis = nowMillis,
+                updatedAtMillis = nowMillis,
+            )
+            state.sessions.add(recovered)
+            recovered
+        }
+
+        val list = loadMessagesLocked(projectId, chatId)
+        list.add(message)
+        if (list.size > maxMessagesPerChat) {
+            val trimmed = list.takeLast(maxMessagesPerChat).toMutableList()
+            messagesCache[ProjectChatSessionKey(projectId, chatId)] = trimmed
+        }
+        val finalList = messagesCache[ProjectChatSessionKey(projectId, chatId)] ?: list
+
+        val updatedTitle = if (message.isUser && ProjectChatSession.isDefaultTitle(currentSession.title)) {
+            ProjectChatSession.deriveTitleFromUserMessage(message.text, fallback = currentSession.title)
+        } else {
+            currentSession.title
+        }
+        val updatedSession = currentSession.copy(
+            title = updatedTitle,
+            updatedAtMillis = maxOf(currentSession.updatedAtMillis, nowMillis),
+            messageCount = finalList.size,
+            lastMessagePreview = ProjectChatSession.derivePreview(message.text),
+        )
+        val replaceIdx = state.sessions.indexOfFirst { it.chatId == chatId }
+        if (replaceIdx >= 0) {
+            state.sessions[replaceIdx] = updatedSession
+        }
+
+        persistMessagesLocked(projectId, chatId, finalList)
+        persistIndexLocked(projectId, state)
+
+        AppendChatMessageResult(
+            projectId = projectId,
+            chatId = chatId,
+            message = message,
+            updatedChatMessages = finalList.toList(),
+            updatedSessions = sortedSessionsLocked(state),
+            activeChatId = state.activeChatId,
+            belongsToActiveChat = (state.activeChatId == chatId),
+        )
+    }
+
+    fun clearChat(projectId: String, chatId: String, nowMillis: Long = System.currentTimeMillis()): ProjectChatSnapshot = synchronized(lock) {
+        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val key = ProjectChatSessionKey(projectId, chatId)
+        messagesCache[key] = mutableListOf()
+        persistMessagesLocked(projectId, chatId, emptyList())
+        val idx = state.sessions.indexOfFirst { it.chatId == chatId }
+        if (idx >= 0) {
+            state.sessions[idx] = state.sessions[idx].copy(
+                messageCount = 0,
+                lastMessagePreview = "",
+                updatedAtMillis = nowMillis,
+            )
+            persistIndexLocked(projectId, state)
+        }
+        val activeMessages = if (state.activeChatId == chatId) {
+            emptyList()
+        } else {
+            loadMessagesLocked(projectId, state.activeChatId).toList()
+        }
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = state.activeChatId,
+            activeMessages = activeMessages,
+        )
+    }
+
+    fun deleteProjectData(projectId: String) = synchronized(lock) {
+        indexCache.remove(projectId)
+        messagesCache.keys.removeAll { it.projectId == projectId }
+        runCatching {
+            val dir = safeProjectDirLocked(projectId, create = false)
+            if (dir.exists()) dir.deleteRecursively()
+        }
+    }
+
+    fun evictInMemoryCache(keepProjectId: String?, keepChatId: String?) = synchronized(lock) {
+        val inactiveProjects = indexCache.keys.filter { it != keepProjectId }
+        inactiveProjects.forEach { indexCache.remove(it) }
+        val inactiveKeys = messagesCache.keys.filter { key ->
+            key.projectId != keepProjectId || (keepChatId != null && key.chatId != keepChatId)
+        }
+        inactiveKeys.forEach { messagesCache.remove(it) }
+    }
+
+    private fun loadOrCreateProjectIndexLocked(
+        projectId: String,
+        defaultTitle: String,
+        legacyTitle: String,
+        nowMillis: Long,
+    ): ProjectIndexState {
+        indexCache[projectId]?.let { return it }
+
+        val indexFile = indexFileLocked(projectId, createDir = false)
+        if (indexFile.isFile) {
+            val parsed = parseIndexFile(projectId, indexFile)
+            if (parsed != null && parsed.sessions.isNotEmpty()) {
+                if (parsed.sessions.none { it.chatId == parsed.activeChatId }) {
+                    parsed.activeChatId = parsed.sessions.first().chatId
+                }
+                indexCache[projectId] = parsed
+                return parsed
+            }
+        }
+
+        // First initialization for this project: migrate legacy `.orqen_chat.json` if present.
+        val legacyFile = runCatching { legacyChatFileProvider(projectId) }.getOrNull()
+        val legacyMessages = if (legacyFile != null && legacyFile.isFile) {
+            parseMessagesJson(legacyFile)
+        } else {
+            emptyList()
+        }
+
+        val initialSession = if (legacyMessages.isNotEmpty()) {
+            val firstUserMsg = legacyMessages.firstOrNull { it.isUser }
+            val lastMsg = legacyMessages.last()
+            val resolvedTitle = firstUserMsg?.let {
+                ProjectChatSession.deriveTitleFromUserMessage(it.text, fallback = legacyTitle)
+            } ?: legacyTitle
+            ProjectChatSession(
+                chatId = ProjectChatSession.LEGACY_CHAT_ID,
+                projectId = projectId,
+                title = resolvedTitle,
+                createdAtMillis = legacyMessages.first().timestamp,
+                updatedAtMillis = lastMsg.timestamp,
+                messageCount = legacyMessages.size,
+                lastMessagePreview = ProjectChatSession.derivePreview(lastMsg.text),
+            )
+        } else {
+            ProjectChatSession(
+                chatId = "chat-${UUID.randomUUID().toString().take(12)}",
+                projectId = projectId,
+                title = defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
+                createdAtMillis = nowMillis,
+                updatedAtMillis = nowMillis,
+                messageCount = 0,
+                lastMessagePreview = "",
+            )
+        }
+
+        val created = ProjectIndexState(
+            activeChatId = initialSession.chatId,
+            sessions = mutableListOf(initialSession),
+        )
+        indexCache[projectId] = created
+        val key = ProjectChatSessionKey(projectId, initialSession.chatId)
+        val trimmedLegacy = legacyMessages.takeLast(maxMessagesPerChat).toMutableList()
+        messagesCache[key] = trimmedLegacy
+        persistMessagesLocked(projectId, initialSession.chatId, trimmedLegacy)
+        persistIndexLocked(projectId, created)
+        return created
+    }
+
+    private fun loadMessagesLocked(projectId: String, chatId: String): MutableList<GroupChatMessage> {
+        val key = ProjectChatSessionKey(projectId, chatId)
+        messagesCache[key]?.let { return it }
+        val file = messagesFileLocked(projectId, chatId, createDir = false)
+        val loaded = if (file.isFile) parseMessagesJson(file).toMutableList() else mutableListOf()
+        messagesCache[key] = loaded
+        return loaded
+    }
+
+    private fun sortedSessionsLocked(state: ProjectIndexState): List<ProjectChatSession> =
+        state.sessions.sortedWith(
+            compareByDescending<ProjectChatSession> { it.updatedAtMillis }
+                .thenByDescending { it.createdAtMillis },
+        )
+
+    private fun safeProjectDirLocked(projectId: String, create: Boolean): File {
+        val safeProj = ProjectChatSessionKey.sanitizeSegment(projectId)
+        val rootCanonical = sessionsRootDir.canonicalFile
+        val dir = File(rootCanonical, safeProj).canonicalFile
+        require(dir.path == rootCanonical.path || dir.path.startsWith(rootCanonical.path + File.separator)) {
+            "Invalid project directory outside sessions root"
+        }
+        if (create && !dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun indexFileLocked(projectId: String, createDir: Boolean): File {
+        val dir = safeProjectDirLocked(projectId, create = createDir)
+        return File(dir, "index.json")
+    }
+
+    private fun messagesFileLocked(projectId: String, chatId: String, createDir: Boolean): File {
+        val dir = safeProjectDirLocked(projectId, create = createDir)
+        val safeChat = ProjectChatSessionKey.sanitizeSegment(chatId)
+        val target = File(dir, "chat_$safeChat.json").canonicalFile
+        require(target.path.startsWith(dir.path + File.separator)) {
+            "Invalid chat file outside project directory"
+        }
+        return target
+    }
+
+    private fun persistIndexLocked(projectId: String, state: ProjectIndexState) {
+        runCatching {
+            val file = indexFileLocked(projectId, createDir = true)
+            val arr = JSONArray()
+            sortedSessionsLocked(state).forEach { s ->
+                arr.put(
+                    JSONObject()
+                        .put("chatId", s.chatId)
+                        .put("projectId", s.projectId)
+                        .put("title", s.title)
+                        .put("createdAtMillis", s.createdAtMillis)
+                        .put("updatedAtMillis", s.updatedAtMillis)
+                        .put("messageCount", s.messageCount)
+                        .put("lastMessagePreview", s.lastMessagePreview),
+                )
+            }
+            val root = JSONObject()
+                .put("version", 1)
+                .put("projectId", projectId)
+                .put("activeChatId", state.activeChatId)
+                .put("sessions", arr)
+            atomicWriteText(file, root.toString())
+        }
+    }
+
+    private fun persistMessagesLocked(projectId: String, chatId: String, messages: List<GroupChatMessage>) {
+        runCatching {
+            val file = messagesFileLocked(projectId, chatId, createDir = true)
+            val snapshot = messages.takeLast(maxMessagesPerChat)
+            val arr = JSONArray()
+            snapshot.forEach { msg ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", msg.id)
+                        put("senderSlot", msg.senderSlot?.id.orEmpty())
+                        put("senderName", msg.senderName)
+                        put("isUser", msg.isUser)
+                        put("text", msg.text)
+                        put("timestamp", msg.timestamp)
+                        put("messageType", msg.messageType.name)
+                        put("relatedTaskId", msg.relatedTaskId.orEmpty())
+                        put("relatedFilePath", msg.relatedFilePath.orEmpty())
+                        put("relatedCommitSha", msg.relatedCommitSha.orEmpty())
+                        put("workStatus", msg.workStatus.orEmpty())
+                        put("workDetails", JSONArray(msg.workDetails))
+                        put("imagePaths", JSONArray(msg.imagePaths))
+                        put("suggestedTaskPrompt", msg.suggestedTaskPrompt.orEmpty())
+                        put("apkFilePath", msg.apkFilePath.orEmpty())
+                    },
+                )
+            }
+            atomicWriteText(file, arr.toString())
+        }
+    }
+
+    private fun parseIndexFile(projectId: String, file: File): ProjectIndexState? = runCatching {
+        val root = JSONObject(file.readText())
+        val activeChatId = root.optString("activeChatId").trim()
+        val arr = root.optJSONArray("sessions") ?: JSONArray()
+        val sessions = mutableListOf<ProjectChatSession>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val cid = obj.optString("chatId").trim()
+            if (cid.isBlank()) continue
+            val created = obj.optLong("createdAtMillis", System.currentTimeMillis())
+            sessions += ProjectChatSession(
+                chatId = cid,
+                projectId = projectId,
+                title = obj.optString("title").ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
+                createdAtMillis = created,
+                updatedAtMillis = obj.optLong("updatedAtMillis", created),
+                messageCount = obj.optInt("messageCount", 0),
+                lastMessagePreview = obj.optString("lastMessagePreview"),
+            )
+        }
+        if (sessions.isEmpty()) return null
+        val resolvedActive = activeChatId.takeIf { id -> sessions.any { it.chatId == id } }
+            ?: sessions.first().chatId
+        ProjectIndexState(activeChatId = resolvedActive, sessions = sessions)
+    }.getOrNull()
+
+    private fun parseMessagesJson(file: File): List<GroupChatMessage> = runCatching {
+        val raw = file.readText()
+        if (raw.isBlank()) return emptyList()
+        val arr = JSONArray(raw)
+        val loaded = mutableListOf<GroupChatMessage>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val slotId = obj.optString("senderSlot").takeIf { it.isNotBlank() && it != "null" }
+            val slot = slotId?.let { AgentSlot.fromId(it) }
+            val typeName = obj.optString("messageType", GroupMessageType.NORMAL.name)
+            val msgType = runCatching { GroupMessageType.valueOf(typeName) }.getOrDefault(GroupMessageType.NORMAL)
+            val details = mutableListOf<String>()
+            obj.optJSONArray("workDetails")?.let { dArr ->
+                for (j in 0 until dArr.length()) details += dArr.optString(j)
+            }
+            val imgs = mutableListOf<String>()
+            obj.optJSONArray("imagePaths")?.let { iArr ->
+                for (j in 0 until iArr.length()) imgs += iArr.optString(j)
+            }
+            loaded += GroupChatMessage(
+                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                senderSlot = slot,
+                senderName = obj.optString("senderName"),
+                isUser = obj.optBoolean("isUser", slot == null),
+                text = obj.optString("text"),
+                timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+                messageType = msgType,
+                relatedTaskId = obj.optString("relatedTaskId").takeIf { it.isNotBlank() },
+                relatedFilePath = obj.optString("relatedFilePath").takeIf { it.isNotBlank() },
+                relatedCommitSha = obj.optString("relatedCommitSha").takeIf { it.isNotBlank() },
+                workStatus = obj.optString("workStatus").takeIf { it.isNotBlank() },
+                workDetails = details,
+                imagePaths = imgs,
+                suggestedTaskPrompt = obj.optString("suggestedTaskPrompt").takeIf { it.isNotBlank() },
+                apkFilePath = obj.optString("apkFilePath").takeIf { it.isNotBlank() },
+            )
+        }
+        loaded
+    }.getOrDefault(emptyList())
+
+    private fun atomicWriteText(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content)
+            tmp.delete()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_MESSAGES_PER_CHAT = 200
+    }
+}

@@ -64,6 +64,9 @@ import com.jarves.mh.R
 import com.jarves.mh.model.Project
 import com.jarves.mh.multiagent.chat.GroupChatMessage
 import com.jarves.mh.multiagent.chat.GroupMessageType
+import com.jarves.mh.multiagent.chat.ProjectBackNavigationAction
+import com.jarves.mh.multiagent.chat.ProjectChatSession
+import com.jarves.mh.multiagent.chat.ProjectWorkspaceNavigationPolicy
 import com.jarves.mh.multiagent.locks.FileLock
 import com.jarves.mh.multiagent.model.*
 import com.jarves.mh.multiagent.supervisor.ContinuousExecutionConfig
@@ -218,6 +221,10 @@ fun TeamWorkspaceScreen(
     onSendGroupMessage: (text: String, type: GroupMessageType, targetSlot: AgentSlot?) -> Unit,
     onSendGroupMessageWithImages: ((text: String, type: GroupMessageType, targetSlot: AgentSlot?, imageUris: List<Uri>) -> Unit)? = null,
     onClearGroupChat: () -> Unit = {},
+    chatSessions: List<ProjectChatSession> = emptyList(),
+    activeChatId: String? = null,
+    onNewChat: (() -> Unit)? = null,
+    onSelectChat: ((String) -> Unit)? = null,
     onPushToGit: (gitUrl: String?, apiKey: String?) -> Unit = { _, _ -> },
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
@@ -312,8 +319,8 @@ fun TeamWorkspaceScreen(
         }
     }
 
-    val chatListState = rememberSaveable(project.id, saver = LazyListState.Saver) { LazyListState() }
-    var chatInitialScrollDone by rememberSaveable(project.id) { mutableStateOf(false) }
+    val chatListState = rememberSaveable(project.id, activeChatId, saver = LazyListState.Saver) { LazyListState() }
+    var chatInitialScrollDone by rememberSaveable(project.id, activeChatId) { mutableStateOf(false) }
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val canonicalWorkspace = remember(project.id, project.slug) {
@@ -358,6 +365,10 @@ fun TeamWorkspaceScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val topLeftBackAction = ProjectWorkspaceNavigationPolicy.resolveTopLeftArrowAction(
+                        liveLogsOpen = showLiveLogsOverlay,
+                        mcpSettingsOpen = showTeamMcpSettings,
+                    )
                     Surface(
                         shape = OrqenShapes.IconMedium,
                         color = MaterialTheme.colorScheme.surface,
@@ -365,14 +376,20 @@ fun TeamWorkspaceScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .clickable {
-                                if (activeTab == TeamWorkspaceTab.CHAT && !showLiveLogsOverlay) onBackToFolders()
-                                else navigateWorkspaceBack()
+                                when (topLeftBackAction) {
+                                    ProjectBackNavigationAction.EXIT_PROJECT_TO_HOME -> onBackToFolders()
+                                    ProjectBackNavigationAction.POP_WORKSPACE_BACK_STACK -> navigateWorkspaceBack()
+                                }
                             },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = if (activeTab == TeamWorkspaceTab.CHAT && !showLiveLogsOverlay) "Back to projects" else "Back",
+                                contentDescription = if (topLeftBackAction == ProjectBackNavigationAction.EXIT_PROJECT_TO_HOME) {
+                                    "Back to projects"
+                                } else {
+                                    "Back"
+                                },
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -567,6 +584,10 @@ fun TeamWorkspaceScreen(
                         initialScrollDone = chatInitialScrollDone,
                         onInitialScrollDone = { chatInitialScrollDone = true },
                         onClearChat = onClearGroupChat,
+                        chatSessions = chatSessions,
+                        activeChatId = activeChatId,
+                        onNewChat = onNewChat,
+                        onSelectChat = onSelectChat,
                         hasGitRemote = hasGitRemote,
                         gitPushRunning = gitPushRunning,
                         parallelSwarmEnabled = parallelSwarmEnabled,
@@ -585,7 +606,7 @@ fun TeamWorkspaceScreen(
                             pendingFileToOpen = path
                             navigateWorkspaceTo(tab = TeamWorkspaceTab.FILES)
                         },
-                        draftConversationKey = "team:${project.id}",
+                        draftConversationKey = "team:${project.id}:${activeChatId.orEmpty()}",
                         initialDraftText = initialChatDraft,
                         onDraftTextChanged = onChatDraftChanged,
                         onStartImplementation = onStartImplementation,
@@ -594,7 +615,8 @@ fun TeamWorkspaceScreen(
                         onSendMessageWithImages = onSendGroupMessageWithImages,
                         onSendMessage = onSendGroupMessage,
                         onOpenLiveVoice = onOpenLiveVoice,
-                        onBack = onBackToFolders,
+                        onBack = { navigateWorkspaceBack() },
+                        onExitProject = onBackToFolders,
                     )
                 }
 

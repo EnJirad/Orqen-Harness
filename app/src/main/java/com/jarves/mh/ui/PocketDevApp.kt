@@ -2838,12 +2838,16 @@ private fun RootScreenHost(
                                 projectImporting = state.projectImporting,
                                 onBackToFolders = { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) },
                                 onSendGroupMessage = { text, type, targetSlot ->
-                                    viewModel.postTeamChatMessage(text, type, targetSlot)
+                                    viewModel.postTeamChatMessage(text, type, targetSlot, chatId = state.activeTeamChatId)
                                 },
                                 onSendGroupMessageWithImages = { text, type, targetSlot, uris ->
-                                    viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris)
+                                    viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris, chatId = state.activeTeamChatId)
                                 },
                                 onClearGroupChat = viewModel::clearTeamChat,
+                                chatSessions = state.teamChatSessions,
+                                activeChatId = state.activeTeamChatId,
+                                onNewChat = viewModel::createNewTeamChat,
+                                onSelectChat = viewModel::switchTeamChat,
                                 onPushToGit = { url, apiKey -> viewModel.pushTeamProjectToGit(url, apiKey) },
                                 onCommitLocalCheckpoint = viewModel::commitTeamProjectLocally,
                                 onSafePullFromGit = viewModel::safePullTeamProjectFromGit,
@@ -2903,13 +2907,14 @@ private fun RootScreenHost(
                                 onSaveTeamFileCopy = viewModel::saveTeamWorkspaceFileCopy,
                                 onShareTeamFile = viewModel::shareTeamWorkspaceFile,
                                 onDownloadTeamZip = viewModel::downloadTeamWorkspaceZip,
-                                initialChatDraft = viewModel.loadTeamChatDraft(activeTeamProj.id),
-                                onChatDraftChanged = { draft -> viewModel.saveTeamChatDraft(activeTeamProj.id, draft) },
+                                initialChatDraft = viewModel.loadTeamChatDraft(activeTeamProj.id, state.activeTeamChatId),
+                                onChatDraftChanged = { draft -> viewModel.saveTeamChatDraft(activeTeamProj.id, draft, conversationId = state.activeTeamChatId) },
                                 onStartImplementation = {
                                     viewModel.postTeamChatMessage(
                                         text = "Start building this based on our finalized discussion.",
                                         type = com.jarves.mh.multiagent.chat.GroupMessageType.TASK_ASSIGNMENT,
                                         targetSlot = null,
+                                        chatId = state.activeTeamChatId,
                                     )
                                 },
                                 onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
@@ -2998,6 +3003,13 @@ private fun RootScreenHost(
                             awaitingStartConfirmation = state.teamAwaitingStartConfirmation,
                             pendingDirectivesCount = state.teamPriorityDirectivesCount,
                             onClearChat = viewModel::clearTeamChat,
+                            chatSessions = state.teamChatSessions,
+                            activeChatId = state.activeTeamChatId,
+                            onNewChat = viewModel::createNewTeamChat,
+                            onSelectChat = viewModel::switchTeamChat,
+                            draftConversationKey = "team:${state.activeTeamProject?.id.orEmpty()}:${state.activeTeamChatId.orEmpty()}",
+                            initialDraftText = viewModel.loadTeamChatDraft(state.activeTeamProject?.id, state.activeTeamChatId),
+                            onDraftTextChanged = { draft -> viewModel.saveTeamChatDraft(state.activeTeamProject?.id, draft, conversationId = state.activeTeamChatId) },
                             hasGitRemote = state.teamActiveProjectHasGitRemote,
                             gitPushRunning = state.teamGitPushRunning,
                             parallelSwarmEnabled = state.teamParallelSwarmEnabled,
@@ -3009,15 +3021,16 @@ private fun RootScreenHost(
                                     text = "Start building this based on our finalized discussion.",
                                     type = com.jarves.mh.multiagent.chat.GroupMessageType.TASK_ASSIGNMENT,
                                     targetSlot = null,
+                                    chatId = state.activeTeamChatId,
                                 )
                             },
                             onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
                             onOpenLiveVoice = onOpenLiveVoice,
                             onSendMessageWithImages = { text, type, targetSlot, uris ->
-                                viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris)
+                                viewModel.postTeamChatMessageWithImages(text, type, targetSlot, uris, chatId = state.activeTeamChatId)
                             },
                             onSendMessage = { text, type, targetSlot ->
-                                viewModel.postTeamChatMessage(text, type, targetSlot)
+                                viewModel.postTeamChatMessage(text, type, targetSlot, chatId = state.activeTeamChatId)
                             },
                             onExitProject = { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) },
                             onBack = { viewModel.setTeamScreenMode(TeamScreenMode.DASHBOARD) },

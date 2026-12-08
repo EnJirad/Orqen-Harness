@@ -492,6 +492,8 @@ data class AppUiState(
     val teamIsRunning: Boolean = false,
     val teamIsPaused: Boolean = false,
     val teamGroupMessages: List<GroupChatMessage> = emptyList(),
+    val teamChatSessions: List<com.jarves.mh.multiagent.chat.ProjectChatSession> = emptyList(),
+    val activeTeamChatId: String? = null,
     val teamApkDeliveryState: com.jarves.mh.multiagent.ui.ApkDeliveryUiState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(),
     val managerTaskQueueSnapshot: com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot = com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot(),
     val providerConfigs: List<ProviderConfig> = emptyList(),
@@ -601,82 +603,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var consecutiveAutoResumeCount: Int = 0
     @Volatile private var hasEnteredProjectThisSession: Boolean = false
     @Volatile private var sawNetworkLost: Boolean = false
-    private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<AgentSlot, kotlinx.coroutines.Job>()
+    private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, kotlinx.coroutines.Job>()
     private val pendingTeamDirectives = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    private val teamProjectChats = mutableMapOf<String, MutableList<GroupChatMessage>>()
+    private val projectChatTypingTracker = com.jarves.mh.multiagent.chat.ProjectChatTypingTracker()
+    private val activeTeamTaskChatIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val teamProjectTerminals = mutableMapOf<String, String>()
 
     private fun projectChatFile(projectId: String): File =
         File(File(getApplication<Application>().filesDir, "team_workspaces/$projectId").apply { mkdirs() }, ".orqen_chat.json")
 
-    private fun loadProjectTeamChat(projectId: String): MutableList<GroupChatMessage> {
-        teamProjectChats[projectId]?.let { return it }
-        val loaded = mutableListOf<GroupChatMessage>()
-        val file = projectChatFile(projectId)
-        if (file.isFile) {
-            runCatching {
-                val arr = org.json.JSONArray(file.readText())
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val slotId = obj.optString("senderSlot").takeIf { it.isNotBlank() }
-                    val typeName = obj.optString("messageType", GroupMessageType.NORMAL.name)
-                    val msgType = runCatching { GroupMessageType.valueOf(typeName) }.getOrDefault(GroupMessageType.NORMAL)
-                    val details = mutableListOf<String>()
-                    obj.optJSONArray("workDetails")?.let { dArr ->
-                        for (j in 0 until dArr.length()) details += dArr.optString(j)
-                    }
-                    val imgs = mutableListOf<String>()
-                    obj.optJSONArray("imagePaths")?.let { iArr ->
-                        for (j in 0 until iArr.length()) imgs += iArr.optString(j)
-                    }
-                    loaded += GroupChatMessage(
-                        id = obj.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
-                        senderSlot = slotId?.let { AgentSlot.fromId(it) },
-                        senderName = obj.optString("senderName"),
-                        text = obj.optString("text"),
-                        timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
-                        messageType = msgType,
-                        relatedFilePath = obj.optString("relatedFilePath").takeIf { it.isNotBlank() },
-                        workStatus = obj.optString("workStatus").takeIf { it.isNotBlank() },
-                        workDetails = details,
-                        imagePaths = imgs,
-                        suggestedTaskPrompt = obj.optString("suggestedTaskPrompt").takeIf { it.isNotBlank() },
-                        apkFilePath = obj.optString("apkFilePath").takeIf { it.isNotBlank() },
-                    )
-                }
-            }
-        }
-        teamProjectChats[projectId] = loaded
-        return loaded
+    private val projectChatSessionStore by lazy {
+        com.jarves.mh.multiagent.chat.ProjectChatSessionStore(
+            sessionsRootDir = File(getApplication<Application>().filesDir, "team_chat_sessions"),
+            legacyChatFileProvider = { projectId -> projectChatFile(projectId) },
+        )
     }
 
-    private fun persistProjectTeamChat(projectId: String, messages: List<GroupChatMessage>) {
-        val snapshot = messages.takeLast(200)
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val arr = org.json.JSONArray()
-                snapshot.forEach { msg ->
-                    arr.put(
-                        org.json.JSONObject().apply {
-                            put("id", msg.id)
-                            put("senderSlot", msg.senderSlot?.id.orEmpty())
-                            put("senderName", msg.senderName)
-                            put("text", msg.text)
-                            put("timestamp", msg.timestamp)
-                            put("messageType", msg.messageType.name)
-                            put("relatedFilePath", msg.relatedFilePath.orEmpty())
-                            put("workStatus", msg.workStatus.orEmpty())
-                            put("workDetails", org.json.JSONArray(msg.workDetails))
-                            put("imagePaths", org.json.JSONArray(msg.imagePaths))
-                            put("suggestedTaskPrompt", msg.suggestedTaskPrompt.orEmpty())
-                            put("apkFilePath", msg.apkFilePath.orEmpty())
-                        },
-                    )
-                }
-                projectChatFile(projectId).writeText(arr.toString())
-            }
+    private fun defaultTeamChatTitle(): String =
+        if (isThaiUiLanguage()) "แชทใหม่" else com.jarves.mh.multiagent.chat.ProjectChatSession.DEFAULT_CHAT_TITLE
+
+    private fun legacyTeamChatTitle(): String =
+        if (isThaiUiLanguage()) "แชทเดิม" else com.jarves.mh.multiagent.chat.ProjectChatSession.LEGACY_CHAT_TITLE
+
+    private fun resolveTargetTeamChatId(projectId: String, explicitChatId: String? = null): String {
+        val explicit = explicitChatId?.trim()?.takeIf { it.isNotBlank() }
+        if (explicit != null) return explicit
+        val st = _state.value
+        if (st.activeTeamProject?.id == projectId && !st.activeTeamChatId.isNullOrBlank()) {
+            return st.activeTeamChatId
+        }
+        return projectChatSessionStore.ensureInitialized(
+            projectId = projectId,
+            defaultTitle = defaultTeamChatTitle(),
+            legacyTitle = legacyTeamChatTitle(),
+        ).activeChatId
+    }
+
+    private fun syncActiveChatTypingUiState() {
+        val activeProjId = _state.value.activeTeamProject?.id
+        val activeChatId = _state.value.activeTeamChatId
+        val snap = projectChatTypingTracker.snapshotFor(activeProjId, activeChatId)
+        _state.update {
+            it.copy(
+                teamTypingAgents = snap.typingAgents,
+                teamTypingAgentName = snap.typingAgentName,
+                teamTypingAgentSlot = snap.typingAgentSlot,
+                teamStreamingAgentName = snap.streamingAgentName,
+                teamStreamingAgentSlot = snap.streamingAgentSlot,
+                teamStreamingText = snap.streamingText,
+            )
         }
     }
+
+    fun createNewTeamChat() {
+        val projectId = _state.value.activeTeamProject?.id ?: return
+        val snapshot = projectChatSessionStore.createNewChat(
+            projectId = projectId,
+            title = defaultTeamChatTitle(),
+        )
+        pendingStartConfirmation = null
+        val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+        _state.update {
+            it.copy(
+                teamChatSessions = snapshot.sessions,
+                activeTeamChatId = snapshot.activeChatId,
+                teamGroupMessages = snapshot.activeMessages,
+                teamAwaitingStartConfirmation = false,
+                teamTypingAgents = typingSnap.typingAgents,
+                teamTypingAgentName = typingSnap.typingAgentName,
+                teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                teamStreamingAgentName = typingSnap.streamingAgentName,
+                teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                teamStreamingText = typingSnap.streamingText,
+            )
+        }
+    }
+
+    fun switchTeamChat(chatId: String) {
+        val projectId = _state.value.activeTeamProject?.id ?: return
+        if (chatId.isBlank() || _state.value.activeTeamChatId == chatId) return
+        val snapshot = projectChatSessionStore.switchChat(projectId, chatId) ?: return
+        val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+        _state.update {
+            it.copy(
+                teamChatSessions = snapshot.sessions,
+                activeTeamChatId = snapshot.activeChatId,
+                teamGroupMessages = snapshot.activeMessages,
+                teamTypingAgents = typingSnap.typingAgents,
+                teamTypingAgentName = typingSnap.typingAgentName,
+                teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                teamStreamingAgentName = typingSnap.streamingAgentName,
+                teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                teamStreamingText = typingSnap.streamingText,
+            )
+        }
+    }
+
+    private fun teamDraftConversationId(projectId: String, chatId: String?): String =
+        if (!chatId.isNullOrBlank()) {
+            com.jarves.mh.multiagent.chat.ProjectChatSessionKey(projectId, chatId).toDraftConversationId()
+        } else {
+            "group"
+        }
     val chatDraftStore by lazy {
         com.jarves.mh.data.ChatDraftStore(
             storageFile = File(getApplication<Application>().filesDir, "orqen_chat_drafts.json"),
@@ -707,26 +735,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         chatDraftStore.clearDraft(chatDraftStore.singleProjectKey(projectId, chatId.orEmpty()))
     }
 
-    fun loadTeamChatDraft(projectId: String?, conversationId: String = "group"): String {
+    fun loadTeamChatDraft(projectId: String?, conversationId: String? = null): String {
         if (projectId.isNullOrBlank()) return ""
-        return chatDraftStore.getDraftText(chatDraftStore.teamProjectKey(projectId, conversationId))
+        val effectiveConv = teamDraftConversationId(projectId, conversationId ?: _state.value.activeTeamChatId)
+        return chatDraftStore.getDraftText(chatDraftStore.teamProjectKey(projectId, effectiveConv))
     }
 
-    fun saveTeamChatDraft(projectId: String?, text: String, cursor: Int = text.length, conversationId: String = "group") {
+    fun saveTeamChatDraft(projectId: String?, text: String, cursor: Int = text.length, conversationId: String? = null) {
         if (projectId.isNullOrBlank()) return
+        val effectiveConv = teamDraftConversationId(projectId, conversationId ?: _state.value.activeTeamChatId)
         chatDraftStore.saveDraft(
-            conversationKey = chatDraftStore.teamProjectKey(projectId, conversationId),
+            conversationKey = chatDraftStore.teamProjectKey(projectId, effectiveConv),
             text = text,
             cursorPosition = cursor,
             projectId = projectId,
-            conversationId = conversationId,
+            conversationId = effectiveConv,
             mode = com.jarves.mh.data.DraftChatMode.TEAM_CHAT,
         )
     }
 
-    fun clearTeamChatDraft(projectId: String?, conversationId: String = "group") {
+    fun clearTeamChatDraft(projectId: String?, conversationId: String? = null) {
         if (projectId.isNullOrBlank()) return
-        chatDraftStore.clearDraft(chatDraftStore.teamProjectKey(projectId, conversationId))
+        val effectiveConv = teamDraftConversationId(projectId, conversationId ?: _state.value.activeTeamChatId)
+        chatDraftStore.clearDraft(chatDraftStore.teamProjectKey(projectId, effectiveConv))
     }
 
     fun updateTeamProjectIdentity(
@@ -966,6 +997,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 appendProjectTeamMessage(
                                     projectId = upd.projectId,
+                                    chatId = activeTeamTaskChatIds[upd.projectId],
                                     senderSlot = AgentSlot.AGENT_1,
                                     senderName = supName,
                                     text = upd.detail,
@@ -990,6 +1022,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendAgentLiveLog(AgentSlot.AGENT_1, upd.detail)
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
+                                chatId = activeTeamTaskChatIds[upd.projectId],
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = upd.detail,
@@ -1019,6 +1052,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendAgentLiveLog(slot, upd.detail.ifBlank { "Started '${upd.stepTitle}'" })
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
+                                chatId = activeTeamTaskChatIds[upd.projectId],
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = spvUpdateText,
@@ -1121,6 +1155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }.trim()
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
+                                chatId = activeTeamTaskChatIds[upd.projectId],
                                 senderSlot = slot,
                                 senderName = displayName,
                                 text = memberCompletionText,
@@ -1135,6 +1170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             appendAgentLiveLog(slot, "[REVIEW_REJECTED] ${upd.detail.take(350)}")
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
+                                chatId = activeTeamTaskChatIds[upd.projectId],
                                 senderSlot = slot,
                                 senderName = displayName,
                                 text = upd.detail,
@@ -1157,6 +1193,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             appendProjectTeamMessage(
                                 projectId = upd.projectId,
+                                chatId = activeTeamTaskChatIds[upd.projectId],
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = supName,
                                 text = spvRecoveryMsg,
@@ -1981,16 +2018,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cachedRecentExitSummary = null
         val activeTeamProjId = _state.value.activeTeamProject?.id
         // Evict inactive project chats & terminals from RAM (all history remains persisted on disk).
-        val inactiveChatKeys = teamProjectChats.keys.filter { it != activeTeamProjId }
-        inactiveChatKeys.forEach { teamProjectChats.remove(it) }
-        if (activeTeamProjId != null) {
-            teamProjectChats[activeTeamProjId]?.let { msgs ->
-                if (msgs.size > 120) {
-                    val trimmed = msgs.takeLast(120).toMutableList()
-                    teamProjectChats[activeTeamProjId] = trimmed
-                }
-            }
-        }
+        projectChatSessionStore.evictInMemoryCache(
+            keepProjectId = activeTeamProjId,
+            keepChatId = _state.value.activeTeamChatId,
+        )
         val inactiveTermKeys = teamProjectTerminals.keys.filter { it != activeTeamProjId }
         inactiveTermKeys.forEach { teamProjectTerminals.remove(it) }
         // Trim AI response cache and inactive project memory caches.
@@ -4696,7 +4727,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         preferences.activeTeamProjectId = project.id
-        val cachedHistory = teamProjectChats[project.id]?.toList()
         val projectTerminal = teamProjectTerminals[project.id].orEmpty()
         val projectRunning = _state.value.runningTeamProjectId == project.id && _state.value.teamIsRunning
         val projectAwaitingConfirm = pendingStartConfirmation?.projectId == project.id
@@ -4704,21 +4734,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(
                 activeTeamProject = project,
-                teamGroupMessages = cachedHistory ?: emptyList(),
+                teamGroupMessages = emptyList(),
+                teamChatSessions = emptyList(),
+                activeTeamChatId = null,
                 teamTerminalOutput = projectTerminal,
                 teamAgentLiveLogs = if (projectRunning) it.teamAgentLiveLogs else emptyMap(),
-                teamTypingAgentName = if (projectRunning) it.teamTypingAgentName else null,
-                teamTypingAgentSlot = if (projectRunning) it.teamTypingAgentSlot else null,
-                teamStreamingAgentName = if (projectRunning) it.teamStreamingAgentName else null,
-                teamStreamingAgentSlot = if (projectRunning) it.teamStreamingAgentSlot else null,
-                teamStreamingText = if (projectRunning) it.teamStreamingText else "",
+                teamTypingAgents = emptyMap(),
+                teamTypingAgentName = null,
+                teamTypingAgentSlot = null,
+                teamStreamingAgentName = null,
+                teamStreamingAgentSlot = null,
+                teamStreamingText = "",
                 teamAwaitingStartConfirmation = projectAwaitingConfirm,
                 activeSupervisedTaskId = projectActiveTaskId,
             )
         }
         // Load uncached disk chat history, git remote, & sweep stalled tasks off the Main Thread to guarantee zero ANR!
         viewModelScope.launch(Dispatchers.IO) {
-            val loadedHistory = if (cachedHistory == null) loadProjectTeamChat(project.id).toList() else null
+            val chatSnapshot = projectChatSessionStore.ensureInitialized(
+                projectId = project.id,
+                defaultTitle = defaultTeamChatTitle(),
+                legacyTitle = legacyTeamChatTitle(),
+            )
             val hasRemote = detectTeamProjectGitRemote(project.id)
             val recoveredCount = runCatching {
                 autonomousSupervisorEngine.sweepStalledAndOrphanedTasks(project.id)
@@ -4729,9 +4766,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else null
             withContext(Dispatchers.Main) {
                 if (_state.value.activeTeamProject?.id == project.id) {
+                    val typingSnap = projectChatTypingTracker.snapshotFor(project.id, chatSnapshot.activeChatId)
                     _state.update { cur ->
                         cur.copy(
-                            teamGroupMessages = loadedHistory ?: cur.teamGroupMessages,
+                            teamChatSessions = chatSnapshot.sessions,
+                            activeTeamChatId = chatSnapshot.activeChatId,
+                            teamGroupMessages = chatSnapshot.activeMessages,
+                            teamTypingAgents = typingSnap.typingAgents,
+                            teamTypingAgentName = typingSnap.typingAgentName,
+                            teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                            teamStreamingAgentName = typingSnap.streamingAgentName,
+                            teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                            teamStreamingText = typingSnap.streamingText,
                             teamActiveProjectHasGitRemote = hasRemote,
                             teamFileLocks = updatedLocks ?: cur.teamFileLocks,
                         )
@@ -4874,7 +4920,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             teamProjectTerminals[prevId] = _state.value.teamTerminalOutput
         }
         File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").mkdirs()
-        teamProjectChats[project.id] = mutableListOf()
+        val initialChatSnap = projectChatSessionStore.ensureInitialized(project.id, defaultTitle = defaultTeamChatTitle())
         teamProjectTerminals[project.id] = ""
         val updated = listOf(project) + _state.value.teamProjects
         preferences.saveTeamProjects(updated)
@@ -4883,9 +4929,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 teamProjects = updated,
                 activeTeamProject = project,
-                teamGroupMessages = emptyList(),
+                teamChatSessions = initialChatSnap.sessions,
+                activeTeamChatId = initialChatSnap.activeChatId,
+                teamGroupMessages = initialChatSnap.activeMessages,
                 teamTerminalOutput = "",
                 teamAgentLiveLogs = emptyMap(),
+                teamTypingAgents = emptyMap(),
                 teamTypingAgentName = null,
                 teamTypingAgentSlot = null,
                 teamStreamingAgentName = null,
@@ -4911,7 +4960,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             teamProjectTerminals[prevId] = _state.value.teamTerminalOutput
         }
         File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").mkdirs()
-        teamProjectChats[project.id] = mutableListOf()
+        val initialChatSnap = projectChatSessionStore.ensureInitialized(project.id, defaultTitle = defaultTeamChatTitle())
         teamProjectTerminals[project.id] = ""
         val updated = listOf(project) + _state.value.teamProjects
         preferences.saveTeamProjects(updated)
@@ -4920,9 +4969,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 teamProjects = updated,
                 activeTeamProject = project,
-                teamGroupMessages = emptyList(),
+                teamChatSessions = initialChatSnap.sessions,
+                activeTeamChatId = initialChatSnap.activeChatId,
+                teamGroupMessages = initialChatSnap.activeMessages,
                 teamTerminalOutput = "",
                 teamAgentLiveLogs = emptyMap(),
+                teamTypingAgents = emptyMap(),
                 teamTypingAgentName = null,
                 teamTypingAgentSlot = null,
                 teamStreamingAgentName = null,
@@ -4961,7 +5013,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.value.activeTeamProject?.id?.let { prevId ->
             teamProjectTerminals[prevId] = _state.value.teamTerminalOutput
         }
-        teamProjectChats[project.id] = mutableListOf()
+        val initialChatSnap = projectChatSessionStore.ensureInitialized(project.id, defaultTitle = defaultTeamChatTitle())
         teamProjectTerminals[project.id] = ""
         val updated = listOf(project) + _state.value.teamProjects
         preferences.saveTeamProjects(updated)
@@ -4970,9 +5022,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 teamProjects = updated,
                 activeTeamProject = project,
-                teamGroupMessages = emptyList(),
+                teamChatSessions = initialChatSnap.sessions,
+                activeTeamChatId = initialChatSnap.activeChatId,
+                teamGroupMessages = initialChatSnap.activeMessages,
                 teamTerminalOutput = "",
                 teamAgentLiveLogs = emptyMap(),
+                teamTypingAgents = emptyMap(),
                 teamTypingAgentName = null,
                 teamTypingAgentSlot = null,
                 teamStreamingAgentName = null,
@@ -5038,12 +5093,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             result.onSuccess { cloned ->
                 val updated = listOf(cloned) + _state.value.teamProjects
+                val initialChatSnap = projectChatSessionStore.ensureInitialized(cloned.id, defaultTitle = defaultTeamChatTitle())
                 preferences.saveTeamProjects(updated)
                 preferences.activeTeamProjectId = cloned.id
                 _state.update {
                     it.copy(
                         teamProjects = updated,
                         activeTeamProject = cloned,
+                        teamChatSessions = initialChatSnap.sessions,
+                        activeTeamChatId = initialChatSnap.activeChatId,
+                        teamGroupMessages = initialChatSnap.activeMessages,
                         projectImporting = false,
                         projectImportMessage = null,
                         toastMessage = "Cloned '${soloProject.name}' to AI Squad workspace",
@@ -5062,7 +5121,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteTeamProject(project: Project) {
+        projectChatTypingTracker.clearAllForProject(project.id)
+        activeTeamTaskChatIds.remove(project.id)
         viewModelScope.launch(Dispatchers.IO) {
+            projectChatSessionStore.deleteProjectData(project.id)
             File(getApplication<Application>().filesDir, "team_workspaces/${project.id}").deleteRecursively()
         }
         val updated = _state.value.teamProjects.filterNot { it.id == project.id }
@@ -5070,6 +5132,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         preferences.saveTeamProjects(updated)
         preferences.activeTeamProjectId = nextActive?.id
         _state.update { it.copy(teamProjects = updated, activeTeamProject = nextActive) }
+        if (nextActive != null && nextActive.id != project.id && _state.value.activeTeamProject?.id == nextActive.id) {
+            selectTeamProject(nextActive)
+        }
     }
 
     fun importZipToTeamProject(uri: Uri) {
@@ -5088,12 +5153,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { imported ->
                 val project = imported.project
                 val updated = listOf(project) + _state.value.teamProjects
+                val initialChatSnap = projectChatSessionStore.ensureInitialized(project.id, defaultTitle = defaultTeamChatTitle())
                 preferences.saveTeamProjects(updated)
                 preferences.activeTeamProjectId = project.id
                 _state.update {
                     it.copy(
                         teamProjects = updated,
                         activeTeamProject = project,
+                        teamChatSessions = initialChatSnap.sessions,
+                        activeTeamChatId = initialChatSnap.activeChatId,
+                        teamGroupMessages = initialChatSnap.activeMessages,
                         projectImporting = false,
                         projectImportMessage = null,
                         toastMessage = str(R.string.vm_project_imported, project.name),
@@ -5372,12 +5441,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { project ->
                 if (forTeam) {
                     val updated = listOf(project) + _state.value.teamProjects
+                    val initialChatSnap = projectChatSessionStore.ensureInitialized(project.id, defaultTitle = defaultTeamChatTitle())
                     preferences.saveTeamProjects(updated)
                     preferences.activeTeamProjectId = project.id
                     _state.update {
                         it.copy(
                             teamProjects = updated,
                             activeTeamProject = project,
+                            teamChatSessions = initialChatSnap.sessions,
+                            activeTeamChatId = initialChatSnap.activeChatId,
+                            teamGroupMessages = initialChatSnap.activeMessages,
                             gitCloneRunning = false,
                             gitCloneMessage = null,
                             toastMessage = str(R.string.vm_repository_cloned),
@@ -7833,7 +7906,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         defaultTasks.forEach { taskManager.addTask(it) }
 
         val activeTeamId = _state.value.activeTeamProject?.id
-        val initialTeamMessages = if (activeTeamId != null) loadProjectTeamChat(activeTeamId).toList() else emptyList()
+        val initialTeamChatSnap = if (activeTeamId != null) {
+            projectChatSessionStore.ensureInitialized(
+                projectId = activeTeamId,
+                defaultTitle = defaultTeamChatTitle(),
+                legacyTitle = legacyTeamChatTitle(),
+            )
+        } else null
         val initialHasGitRemote = activeTeamId?.let { detectTeamProjectGitRemote(it) } ?: false
         val initialAutoPushGit = teamGitPrefs.getBoolean("auto_push_git_enabled", false)
         val initialParallelSwarm = teamGitPrefs.getBoolean("parallel_swarm_enabled", true)
@@ -7844,7 +7923,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 teamTasks = taskManager.tasks.value,
                 teamCurrentPartNumber = taskManager.currentPartNumber.value,
                 providerConfigs = providerManager.configs.value,
-                teamGroupMessages = initialTeamMessages,
+                teamChatSessions = initialTeamChatSnap?.sessions.orEmpty(),
+                activeTeamChatId = initialTeamChatSnap?.activeChatId,
+                teamGroupMessages = initialTeamChatSnap?.activeMessages.orEmpty(),
                 teamActiveProjectHasGitRemote = initialHasGitRemote,
                 teamAutoPushGitEnabled = initialAutoPushGit,
                 teamParallelSwarmEnabled = initialParallelSwarm,
@@ -8673,8 +8754,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         objective: String,
         requiredDeliverableFiles: List<String> = emptyList(),
         attachmentPaths: List<String> = emptyList(),
+        originChatId: String? = null,
     ) {
         val activeProj = _state.value.activeTeamProject ?: return
+        val targetChatId = resolveTargetTeamChatId(activeProj.id, originChatId)
+        activeTeamTaskChatIds[activeProj.id] = targetChatId
         val cleanObjective = objective.trim()
         if (cleanObjective.isBlank()) return
         if (_state.value.teamAgents.none { it.config.isEnabled }) {
@@ -8745,11 +8829,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     phase = "START_AND_PLAN",
                     objective = cleanObjective,
                     existingTask = resumableTask ?: existingTasksForBrief.firstOrNull(),
+                    chatId = targetChatId,
                 )
                 if (!spvBriefingText.isNullOrBlank()) {
                     spvAiBriefedCurrentSubmission = true
                     appendProjectTeamMessage(
                         projectId = activeProj.id,
+                        chatId = targetChatId,
                         senderSlot = AgentSlot.AGENT_1,
                         senderName = agentNameFor(AgentSlot.AGENT_1),
                         text = spvBriefingText,
@@ -8790,6 +8876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (spvBriefingText.isNullOrBlank()) {
                             appendProjectTeamMessage(
                                 projectId = activeProj.id,
+                                chatId = targetChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = agentNameFor(AgentSlot.AGENT_1),
                                 text = "รับทราบครับ กำลังทำงานต่อจากจุดที่ค้างไว้ (${resumableTask.taskId}: ${resumableTask.title}) ทันทีครับ",
@@ -8890,6 +8977,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             builtApkRelPath = apkBuildResult.relativePath,
                             apkBuildError = apkBuildResult.buildError,
                             webEntryRel = webEntryRel,
+                            chatId = targetChatId,
                         )
                     } else null
                     val deterministicSummaryDetails = buildString {
@@ -8998,6 +9086,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     appendProjectTeamMessage(
                         projectId = activeProj.id,
+                        chatId = targetChatId,
                         senderSlot = AgentSlot.AGENT_1,
                         senderName = agentNameFor(AgentSlot.AGENT_1),
                         text = completionMsg,
@@ -9039,6 +9128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         onTaskFinished = { finished ->
                             appendProjectTeamMessage(
                                 projectId = activeProj.id,
+                                chatId = targetChatId,
                                 senderSlot = AgentSlot.AGENT_1,
                                 senderName = agentNameFor(AgentSlot.AGENT_1),
                                 text = formatTeamTaskCompletionMessage(activeProj.name, finished.title, finished.taskId, finished.status, finished.lastError),
@@ -9081,11 +9171,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearTeamChat() {
         val projectId = _state.value.activeTeamProject?.id
         if (projectId != null) {
-            teamProjectChats[projectId]?.clear()
-            persistProjectTeamChat(projectId, emptyList())
+            val chatId = resolveTargetTeamChatId(projectId)
+            val snap = projectChatSessionStore.clearChat(projectId, chatId)
+            _state.update {
+                it.copy(
+                    teamChatSessions = snap.sessions,
+                    activeTeamChatId = snap.activeChatId,
+                    teamGroupMessages = snap.activeMessages,
+                )
+            }
+        } else {
+            _state.update { it.copy(teamGroupMessages = emptyList()) }
         }
         teamChatManager.clearHistory()
-        _state.update { it.copy(teamGroupMessages = emptyList()) }
     }
 
     @Volatile
@@ -9096,8 +9194,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isThai = isThaiUiLanguage()
         val lines = mutableListOf<String>()
 
-        // 1. Agents currently replying in normal Team Chat
-        val typingNames = state.teamTypingAgents.values.distinct()
+        // 1. Agents currently replying in normal Team Chat (across active or background chats)
+        val typingNames = projectChatTypingTracker.allActiveTypingNames()
+            .ifEmpty { state.teamTypingAgents.values.distinct() }
         if (typingNames.isNotEmpty()) {
             val joined = typingNames.joinToString(", ")
             lines += if (isThai) "$joined กำลังตอบแชท..." else "$joined replying in chat..."
@@ -9144,7 +9243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncTeamForegroundNotification(projectName: String? = null, overrideDetail: String? = null) {
         val state = _state.value
-        val hasActiveChat = state.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()
+        val hasActiveChat = projectChatTypingTracker.hasAnyActiveTyping() || state.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()
         val hasActiveWork = state.teamIsRunning
         val projName = projectName ?: state.activeTeamProject?.name ?: "ORQEN"
         if (!hasActiveChat && !hasActiveWork) {
@@ -9182,7 +9281,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         teamForegroundServiceActive = true
         com.jarves.mh.runtime.RuntimeTaskController.stopAction = {
-            activeTeamChatJobs.keys.toList().forEach { cancelTeamChatAgent(it) }
+            activeTeamChatJobs.keys.toList().forEach { cancelTeamChatTurn(it) }
             if (_state.value.teamIsRunning) stopTeamWork()
         }
         com.jarves.mh.runtime.RuntimeTaskController.pauseAction = { pauseTeamWork() }
@@ -9223,6 +9322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         builtApkRelPath: String? = null,
         apkBuildError: String? = null,
         webEntryRel: String? = null,
+        chatId: String? = null,
     ): String? {
         val enabledAgents = _state.value.teamAgents.filter { it.config.isEnabled }
         val spv = com.jarves.mh.multiagent.collab.SpvConversationRouter.selectSoleOwnerFacingSupervisor(enabledAgents)
@@ -9249,10 +9349,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val taskSteps = existingTask?.let { t ->
             withContext(Dispatchers.IO) { orqenTaskStore.listStepsForTask(t.taskId) }
         }.orEmpty()
-        val recentChat = _state.value.teamGroupMessages.takeLast(20).joinToString("\n") { m ->
-            val who = if (m.senderSlot == null) ownerName else m.senderName
-            "- $who: ${m.text.trim().take(320)}"
+        val targetChatId = resolveTargetTeamChatId(project.id, chatId)
+        val scopedChatMessages = withContext(Dispatchers.IO) {
+            projectChatSessionStore.getMessages(project.id, targetChatId)
         }
+        val recentChat = com.jarves.mh.multiagent.chat.ProjectChatContextAssembler.buildRecentDiscussionContext(
+            chatMessages = scopedChatMessages,
+            ownerName = ownerName,
+            maxMessages = 20,
+            maxCharsPerMessage = 320,
+        )
 
         val prompt = buildString {
             appendLine("You are ${spv.config.name} (SPV — Supervisor, Planner & QA) leading this AI Team for project '${project.name}'.")
@@ -9339,6 +9445,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     knownAgyModels = _state.value.antigravityModels,
                     enableWorkspaceTools = useReadOnlyInspection,
                     readOnlyTools = true,
+                    projectId = project.id,
+                    sessionId = com.jarves.mh.multiagent.chat.ProjectChatContextAssembler.buildIsolatedAiSessionId(
+                        projectId = project.id,
+                        chatId = targetChatId,
+                        agentId = spv.config.slot.id,
+                    ),
                     onProgress = { chunk ->
                         val cleaned = chunk.trim()
                         if (cleaned.isNotBlank()) {
@@ -9459,7 +9571,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun stopTeamForegroundService() {
         // Keep the foreground service alive if a normal Team Chat reply is still running!
-        if (_state.value.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()) {
+        if (projectChatTypingTracker.hasAnyActiveTyping() || _state.value.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()) {
             syncTeamForegroundNotification()
             return
         }
@@ -9496,7 +9608,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         imagePaths: List<String> = emptyList(),
         suggestedTaskPrompt: String? = null,
         apkFilePath: String? = null,
-    ) {
+        chatId: String? = null,
+    ): GroupChatMessage {
         val msg = GroupChatMessage(
             senderSlot = senderSlot,
             senderName = senderName,
@@ -9510,13 +9623,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             apkFilePath = apkFilePath,
         )
         if (projectId != null) {
-            val list = loadProjectTeamChat(projectId)
-            list.add(msg)
-            persistProjectTeamChat(projectId, list)
-            if (_state.value.activeTeamProject?.id == projectId) {
-                _state.update { it.copy(teamGroupMessages = list.toList()) }
+            val targetChatId = resolveTargetTeamChatId(projectId, chatId)
+            val result = projectChatSessionStore.appendMessage(
+                projectId = projectId,
+                chatId = targetChatId,
+                message = msg,
+            )
+            val curState = _state.value
+            if (curState.activeTeamProject?.id == projectId) {
+                val activeVisibleChatId = curState.activeTeamChatId ?: result.activeChatId
+                val shouldUpdateVisibleMessages = activeVisibleChatId == targetChatId
+                _state.update { st ->
+                    st.copy(
+                        teamChatSessions = result.updatedSessions,
+                        activeTeamChatId = st.activeTeamChatId ?: result.activeChatId,
+                        teamGroupMessages = if (shouldUpdateVisibleMessages) {
+                            result.updatedChatMessages
+                        } else {
+                            st.teamGroupMessages
+                        },
+                    )
+                }
             }
         }
+        return msg
     }
 
     private fun resolveTeamCanonicalWorkspace(project: Project): com.jarves.mh.multiagent.workspace.CanonicalWorkspace =
@@ -10689,12 +10819,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         type: GroupMessageType = GroupMessageType.NORMAL,
         targetSlot: AgentSlot? = null,
         imageUris: List<Uri>,
+        chatId: String? = null,
     ) {
         val projectId = _state.value.activeTeamProject?.id
         if (projectId == null || imageUris.isEmpty()) {
-            postTeamChatMessage(text, type, targetSlot)
+            postTeamChatMessage(text, type, targetSlot, chatId = chatId)
             return
         }
+        val targetChatId = resolveTargetTeamChatId(projectId, chatId)
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             val uploadsDir = File(app.filesDir, "team_workspaces/$projectId/.orqen_uploads").apply { mkdirs() }
@@ -10728,30 +10860,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val savedPaths = savedFiles.map { it.absolutePath }
                 // STRICT CHAT MODE ISOLATION: attaching images in Chat Mode (NORMAL) stays in Chat Mode!
                 if (type == GroupMessageType.NORMAL) {
-                    appendProjectTeamMessage(
+                    val posted = appendProjectTeamMessage(
                         projectId = projectId,
+                        chatId = targetChatId,
                         senderSlot = null,
                         senderName = effectiveOwnerName(),
                         text = text,
                         messageType = GroupMessageType.NORMAL,
                         imagePaths = savedPaths,
                     )
-                    clearTeamChatDraft(projectId)
-                    handleIdleAgentChatReply(projectId, text, targetSlot)
+                    clearTeamChatDraft(projectId, targetChatId)
+                    handleIdleAgentChatReply(projectId, targetChatId, text, targetSlot, posted.id)
                     return@withContext
                 }
                 appendProjectTeamMessage(
                     projectId = projectId,
+                    chatId = targetChatId,
                     senderSlot = null,
                     senderName = effectiveOwnerName(),
                     text = text,
                     messageType = type,
                     imagePaths = savedPaths,
                 )
-                clearTeamChatDraft(projectId)
+                clearTeamChatDraft(projectId, targetChatId)
                 savedFiles.forEach { pendingTeamImageFiles.add(it) }
+                val scopedMessages = projectChatSessionStore.getMessages(projectId, targetChatId)
                 val finalizedObjective = com.jarves.mh.multiagent.collab.SpvModePolicy.buildObjectiveFromDiscussion(
-                    recentMessages = _state.value.teamGroupMessages,
+                    recentMessages = scopedMessages,
                     explicitInstruction = text,
                     attachmentPaths = savedPaths,
                 ).ifBlank { text }
@@ -10766,7 +10901,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val runningId = _state.value.runningTeamProjectId
                 val canAutoStart = !_state.value.teamIsRunning && (runningId == null || runningId == projectId)
                 if (canAutoStart) {
-                    submitAutonomousTeamObjective(finalizedObjective, attachmentPaths = savedPaths)
+                    submitAutonomousTeamObjective(finalizedObjective, attachmentPaths = savedPaths, originChatId = targetChatId)
                 } else {
                     _state.value.activeTeamProject?.let { proj ->
                         val team = syncTeamProfilesForProject(proj)
@@ -10794,6 +10929,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun tryHandleLiveRoleHandover(
         projectId: String,
+        chatId: String,
         userMessage: String,
         targetSlot: AgentSlot?,
         enabledAgents: List<AgentState>,
@@ -10841,6 +10977,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val stepInfo = if (reassignedSteps > 0) " ($reassignedSteps ขั้นตอนที่ค้างอยู่ถูกโอนมาเรียบร้อย)" else ""
             appendProjectTeamMessage(
                 projectId = projectId,
+                chatId = chatId,
                 senderSlot = takeover.config.slot,
                 senderName = takeover.config.name,
                 text = "รับทราบครับ $ownerName! ผมรับช่วงต่อจาก ${relieved.config.name} ทันที$stepInfo จะลุยทำต่อจากจุดเดิมให้เลยครับ ให้ ${relieved.config.name} พักมาคุยกับ $ownerName ได้เต็มที่ครับ",
@@ -10848,6 +10985,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             appendProjectTeamMessage(
                 projectId = projectId,
+                chatId = chatId,
                 senderSlot = relieved.config.slot,
                 senderName = relieved.config.name,
                 text = "ส่งมอบงานต่อให้ ${takeover.config.name} เรียบร้อยครับ $ownerName ตอนนี้ผมว่างพร้อมคุยกับ $ownerName แล้วครับ มีเรื่องไหนให้ช่วยบอกได้เลย!",
@@ -10880,19 +11018,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // No active task yet — dispatch the takeover agent's task directly
                 submitAutonomousTeamObjective(
                     "[Handover to ${takeover.config.name} (${takeover.config.slot.id})] $userMessage",
+                    originChatId = chatId,
                 )
             }
         }
         return true
     }
 
-    private fun handleIdleAgentChatReply(projectId: String, userMessage: String, targetSlot: AgentSlot?) {
+    private fun handleIdleAgentChatReply(
+        projectId: String,
+        chatId: String,
+        userMessage: String,
+        targetSlot: AgentSlot?,
+        userMessageId: String? = null,
+    ) {
         val project = _state.value.teamProjects.firstOrNull { it.id == projectId } ?: _state.value.activeTeamProject ?: return
         val enabledAgents = _state.value.teamAgents.filter { it.config.isEnabled }
         if (enabledAgents.isEmpty()) return
 
         // 1. Dynamic Live Role Handover via @mention (e.g. "@QA ช่วยมาเทสระบบและบิ้ว apk แทน SPV หน่อย ...")
-        if (tryHandleLiveRoleHandover(projectId, userMessage, targetSlot, enabledAgents)) {
+        if (tryHandleLiveRoleHandover(projectId, chatId, userMessage, targetSlot, enabledAgents)) {
             return
         }
 
@@ -10914,22 +11059,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .firstOrNull { it != responder.config.slot }
             ?.let { slot -> enabledAgents.firstOrNull { it.config.slot == slot } }
 
-        // Launch responder concurrently in its own per-agent coroutine!
+        // Launch responder concurrently in its own per-(projectId, chatId, agentSlot) coroutine!
         // Because Chat Mode is read-only (`readOnlyTools = true`), we NEVER cancel SPV or tear down
         // a working agent's active coding step (`teamCycleJob`) — busy agents answer concurrently and keep working!
         launchConcurrentAgentChatTurn(
             project = project,
+            chatId = chatId,
             responder = responder,
             enabledAgents = enabledAgents,
             userMessage = userMessage,
+            userMessageId = userMessageId,
             relayContextFromAgent = null,
             onReplyPosted = { spvReply ->
                 if (relayTeammate != null) {
                     launchConcurrentAgentChatTurn(
                         project = project,
+                        chatId = chatId,
                         responder = relayTeammate,
                         enabledAgents = enabledAgents,
                         userMessage = userMessage,
+                        userMessageId = userMessageId,
                         relayContextFromAgent = "${responder.config.name}: $spvReply",
                         onReplyPosted = null,
                     )
@@ -10938,36 +11087,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private val activeTeamChatRequestIds = java.util.concurrent.ConcurrentHashMap<AgentSlot, String>()
-    private val activeTeamChatContinuationJobs = java.util.concurrent.ConcurrentHashMap<AgentSlot, Job>()
+    private val activeTeamChatRequestIds = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, String>()
+    private val activeTeamChatContinuationJobs = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, Job>()
 
-    fun cancelTeamChatAgent(slot: AgentSlot) {
-        activeTeamChatContinuationJobs.remove(slot)?.cancel()
-        activeTeamChatJobs.remove(slot)?.cancel()
-        activeTeamChatRequestIds.remove(slot)?.let { reqId ->
+    private fun cancelTeamChatTurn(target: com.jarves.mh.multiagent.chat.ProjectChatTurnTarget) {
+        activeTeamChatContinuationJobs.remove(target)?.cancel()
+        activeTeamChatJobs.remove(target)?.cancel()
+        activeTeamChatRequestIds.remove(target)?.let { reqId ->
             teamAgentRunner.cancelRequest(reqId)
         }
-        _state.update { cur ->
-            val remainingTyping = cur.teamTypingAgents - slot
-            val nextTyping = remainingTyping.entries.lastOrNull()
-            val clearStream = cur.teamStreamingAgentSlot == slot || cur.teamStreamingAgentSlot == null
-            cur.copy(
-                teamTypingAgents = remainingTyping,
-                teamTypingAgentName = nextTyping?.value,
-                teamTypingAgentSlot = nextTyping?.key,
-                teamStreamingAgentName = if (clearStream) null else cur.teamStreamingAgentName,
-                teamStreamingAgentSlot = if (clearStream) null else cur.teamStreamingAgentSlot,
-                teamStreamingText = if (clearStream) "" else cur.teamStreamingText,
-            )
-        }
+        projectChatTypingTracker.clearTyping(target)
+        syncActiveChatTypingUiState()
         syncTeamForegroundNotification()
+    }
+
+    fun cancelTeamChatAgent(slot: AgentSlot) {
+        val activeProjId = _state.value.activeTeamProject?.id
+        val activeChatId = _state.value.activeTeamChatId
+        if (!activeProjId.isNullOrBlank() && !activeChatId.isNullOrBlank()) {
+            val activeTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(activeProjId, activeChatId, slot)
+            if (activeTeamChatJobs.containsKey(activeTarget) ||
+                activeTeamChatRequestIds.containsKey(activeTarget) ||
+                activeTeamChatContinuationJobs.containsKey(activeTarget)
+            ) {
+                cancelTeamChatTurn(activeTarget)
+                return
+            }
+        }
+        val matchingTargets = (activeTeamChatJobs.keys + activeTeamChatRequestIds.keys + activeTeamChatContinuationJobs.keys)
+            .distinct()
+            .filter { it.agentSlot == slot && (activeProjId == null || it.projectId == activeProjId) }
+        if (matchingTargets.isNotEmpty()) {
+            matchingTargets.forEach { cancelTeamChatTurn(it) }
+        } else {
+            syncActiveChatTypingUiState()
+            syncTeamForegroundNotification()
+        }
     }
 
     private fun launchConcurrentAgentChatTurn(
         project: Project,
+        chatId: String,
         responder: AgentState,
         enabledAgents: List<AgentState>,
         userMessage: String,
+        userMessageId: String? = null,
         relayContextFromAgent: String?,
         onReplyPosted: ((String) -> Unit)?,
         continuationAttempt: Int = 0,
@@ -10975,82 +11139,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val ownerName = effectiveOwnerName()
         val isBusyWorker = responder.isWorking && _state.value.teamIsRunning
+        val turnTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(
+            projectId = project.id,
+            chatId = chatId,
+            agentSlot = responder.config.slot,
+        )
         val job = viewModelScope.launch {
-            _state.update {
-                val updatedTyping = it.teamTypingAgents + (responder.config.slot to responder.config.name)
-                it.copy(
-                    teamTypingAgentName = responder.config.name,
-                    teamTypingAgentSlot = responder.config.slot,
-                    teamTypingAgents = updatedTyping,
-                )
-            }
+            projectChatTypingTracker.markTyping(turnTarget, responder.config.name)
+            syncActiveChatTypingUiState()
             syncTeamForegroundNotification(project.name)
             try {
                 val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
                 val workspaceDir = canonicalWorkspace.hostDir
-                val teamStatusSummary = enabledAgents.joinToString("\n") { a ->
-                    "- ${a.config.name} (${a.config.role.title}): ${if (a.isWorking) "กำลังทำงาน (${a.activityState.lastAction})" else "พักรออยู่"}"
+                // Strictly load ONLY messages belonging to (project.id, chatId) so new chats never leak old history!
+                val scopedChatMessages = withContext(Dispatchers.IO) {
+                    projectChatSessionStore.getMessages(project.id, chatId)
                 }
-                val recentDiscussion = _state.value.teamGroupMessages
-                    .takeLast(8)
-                    .joinToString("\n") { m ->
-                        val who = if (m.senderSlot == null) ownerName else m.senderName
-                        "- $who: ${m.text.trim().take(280)}"
-                    }
-                val chatPrompt = buildString {
-                    appendLine("You are ${responder.config.name} (${responder.config.role.title}) on this AI Team.")
-                    appendLine("INTERACTION MODE: CHAT_CONSULTATION (full read-only inspection & diagnostics).")
-                    appendLine("You CAN use ALL inspection and diagnostic tools (list_dir, read_file, search_files, run_command for read-only checks/tests/diagnostics) to thoroughly inspect the project and answer the Owner accurately.")
-                    appendLine("The ONLY restriction in Chat Mode is that you MUST NOT create, edit, or delete source files; code modifications begin when the Owner switches to Task Mode or clicks Start.")
-                    appendLine("Owner's name (address the user as): $ownerName")
-                    appendLine("Your employee personality & tone: ${responder.config.effectivePersonality()}")
-                    appendLine("STRICT RULES IN CHAT MODE:")
-                    appendLine("- DO NOT create tasks, DO NOT delegate work, DO NOT modify/create/delete any files, and DO NOT claim you started building.")
-                    appendLine("- NEVER use emojis in your replies. Keep formatting clean and professional.")
-                    appendLine("- Explain in clear, plain, easy-to-understand language. When mentioning files, refer to them by short filename only (e.g. `MainActivity.kt` instead of long nested paths like `app/src/main/java/.../MainActivity.kt`) unless the Owner explicitly asks for full paths.")
-                    appendLine("- Act as an intelligent technical partner: understand the Owner's idea, ask useful clarifying questions, analyze requirements, suggest architecture, compare options, and help refine a complete specification.")
-                    appendLine("- Remember and build upon the recent conversation context below.")
-                    if (isBusyWorker) {
-                        appendLine("NOTE: You are currently working on an active background task (${responder.activityState.lastAction}). Answer $ownerName clearly and concisely while your active work continues uninterrupted.")
-                    }
-                    if (!relayContextFromAgent.isNullOrBlank()) {
-                        appendLine("NOTE: A teammate just responded to $ownerName and looped you in for your perspective:")
-                        appendLine(relayContextFromAgent.take(500))
-                        appendLine("Give your direct, concise technical input as ${responder.config.name} (${responder.config.role.title}) so both $ownerName and your teammate see your answer.")
-                    }
-                    if (recentDiscussion.isNotBlank()) {
-                        appendLine("Recent discussion context:")
-                        appendLine(recentDiscussion)
-                    }
-                    appendLine("Current team status:")
-                    appendLine(teamStatusSummary)
-                    appendLine(
-                        com.jarves.mh.skills.AppSettingsActionDispatcher.buildReadOnlySettingsContext(
-                            themeMode = _state.value.themeMode,
-                            languageCode = _state.value.languageCode,
-                            ownerName = ownerName,
-                            autoSkillsEnabled = skillManager.autoSelectEnabled.value,
-                            skillCount = skillManager.skills.value.size,
-                            autoPushGitEnabled = _state.value.teamAutoPushGitEnabled,
-                            agents = _state.value.teamAgents,
-                        ),
-                    )
-                    appendLine("Current workspace files:")
-                    appendLine(workspaceFileListingSummary(workspaceDir))
-                    appendLine()
-                    if (!continuationHint.isNullOrBlank()) {
-                        appendLine("YOUR PREVIOUS MESSAGE (${continuationAttempt}) WAS INCOMPLETE:")
-                        appendLine("\"${continuationHint.take(500)}\"")
-                        appendLine("You only promised to check and then stopped, so $ownerName still has no answer.")
-                        appendLine("Now deliver the ACTUAL answer from what you already inspected: what is happening, why it is happening, and what you will do next. Do NOT promise to go check again.")
-                        appendLine()
-                    }
-                    appendLine("$ownerName said: \"$userMessage\"")
-                    appendLine("Reply naturally in the same language as $ownerName, addressing them as $ownerName, clearly helping refine their idea or answering their question concisely.")
-                }
+                val settingsContext = com.jarves.mh.skills.AppSettingsActionDispatcher.buildReadOnlySettingsContext(
+                    themeMode = _state.value.themeMode,
+                    languageCode = _state.value.languageCode,
+                    ownerName = ownerName,
+                    autoSkillsEnabled = skillManager.autoSelectEnabled.value,
+                    skillCount = skillManager.skills.value.size,
+                    autoPushGitEnabled = _state.value.teamAutoPushGitEnabled,
+                    agents = _state.value.teamAgents,
+                )
+                val chatPrompt = com.jarves.mh.multiagent.chat.ProjectChatContextAssembler.buildChatConsultationPrompt(
+                    projectId = project.id,
+                    chatId = chatId,
+                    responder = responder,
+                    enabledAgents = enabledAgents,
+                    ownerName = ownerName,
+                    userMessage = userMessage,
+                    chatMessages = scopedChatMessages,
+                    currentUserMessageId = userMessageId,
+                    isBusyWorker = isBusyWorker,
+                    relayContextFromAgent = relayContextFromAgent,
+                    settingsContext = settingsContext,
+                    workspaceFilesSummary = workspaceFileListingSummary(workspaceDir),
+                    continuationAttempt = continuationAttempt,
+                    continuationHint = continuationHint,
+                )
                 val providerCfg = _state.value.providerConfigs.firstOrNull { it.id == responder.config.providerId }
-                val chatReqId = "chat-${responder.config.slot.id}-${System.nanoTime()}"
-                activeTeamChatRequestIds[responder.config.slot] = chatReqId
+                val chatReqId = "chat-${project.id.take(8)}-${chatId.take(12)}-${responder.config.slot.id}-${System.nanoTime()}"
+                activeTeamChatRequestIds[turnTarget] = chatReqId
+                val isolatedSessionId = com.jarves.mh.multiagent.chat.ProjectChatContextAssembler.buildIsolatedAiSessionId(
+                    projectId = project.id,
+                    chatId = chatId,
+                    agentId = responder.config.slot.id,
+                )
                 val res = teamAgentRunner.executeTurn(
                     agent = responder,
                     providerConfig = providerCfg,
@@ -11063,8 +11200,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     enableWorkspaceTools = true,
                     readOnlyTools = true,
                     requestId = chatReqId,
+                    projectId = project.id,
+                    sessionId = isolatedSessionId,
                     onProgress = { chunk ->
-                        if (activeTeamChatRequestIds[responder.config.slot] != chatReqId) return@executeTurn
+                        if (activeTeamChatRequestIds[turnTarget] != chatReqId) return@executeTurn
                         val cleanedChunk = chunk.trim()
                         if (cleanedChunk.isNotBlank() && !cleanedChunk.startsWith("Cache hit")) {
                             appendAgentLiveLog(responder.config.slot, cleanedChunk)
@@ -11074,7 +11213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Hard Stop Guard: if the user tapped Stop while this AI was thinking/responding,
                 // immediately abort without posting any fallback message or triggering follow-ups!
                 if (coroutineContext[kotlinx.coroutines.Job]?.isActive != true ||
-                    activeTeamChatRequestIds[responder.config.slot] != chatReqId
+                    activeTeamChatRequestIds[turnTarget] != chatReqId
                 ) {
                     return@launch
                 }
@@ -11121,19 +11260,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         append("รายการนี้มีผลกระทบสำคัญ กรุณายืนยันก่อนดำเนินการ: ${approvalNotes.joinToString(", ")}")
                     }
                 }
-                // Avoid O(N^2) intermediate string copies and 10x full AppUiState recompositions:
-                // post the completed reply directly in a single atomic state update.
-                _state.update {
-                    if (it.teamStreamingAgentSlot == responder.config.slot) {
-                        it.copy(
-                            teamStreamingAgentName = null,
-                            teamStreamingAgentSlot = null,
-                            teamStreamingText = "",
-                        )
-                    } else it
-                }
+                projectChatTypingTracker.clearStreaming(turnTarget)
+                syncActiveChatTypingUiState()
+                // Always persist the reply strictly to the originating (project.id, chatId),
+                // even if the user switched to a different chat while waiting!
                 appendProjectTeamMessage(
                     projectId = project.id,
+                    chatId = chatId,
                     senderSlot = responder.config.slot,
                     senderName = responder.config.name,
                     text = finalReply,
@@ -11146,46 +11279,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // waiting for the Owner to ask again.
                 if (continuationAttempt < ChatContinuationPolicy.MAX_CONTINUATIONS &&
                     ChatContinuationPolicy.promisesOnly(finalReply) &&
-                    activeTeamChatRequestIds[responder.config.slot] == chatReqId) {
+                    activeTeamChatRequestIds[turnTarget] == chatReqId) {
                     val contJob = viewModelScope.launch {
                         delay(700L)
                         launchConcurrentAgentChatTurn(
                             project = project,
+                            chatId = chatId,
                             responder = responder,
                             enabledAgents = enabledAgents,
                             userMessage = userMessage,
+                            userMessageId = userMessageId,
                             relayContextFromAgent = relayContextFromAgent,
                             onReplyPosted = onReplyPosted,
                             continuationAttempt = continuationAttempt + 1,
                             continuationHint = finalReply,
                         )
                     }
-                    activeTeamChatContinuationJobs[responder.config.slot] = contJob
+                    activeTeamChatContinuationJobs[turnTarget] = contJob
                 }
             } finally {
-                activeTeamChatJobs.remove(responder.config.slot)
-                activeTeamChatRequestIds.remove(responder.config.slot)
-                _state.update {
-                    val remainingTyping = it.teamTypingAgents - responder.config.slot
-                    val nextTyping = remainingTyping.entries.lastOrNull()
-                    val clearStream = it.teamStreamingAgentSlot == responder.config.slot
-                    it.copy(
-                        teamTypingAgents = remainingTyping,
-                        teamTypingAgentName = nextTyping?.value,
-                        teamTypingAgentSlot = nextTyping?.key,
-                        teamStreamingAgentName = if (clearStream) null else it.teamStreamingAgentName,
-                        teamStreamingAgentSlot = if (clearStream) null else it.teamStreamingAgentSlot,
-                        teamStreamingText = if (clearStream) "" else it.teamStreamingText,
-                    )
-                }
+                activeTeamChatJobs.remove(turnTarget)
+                activeTeamChatRequestIds.remove(turnTarget)
+                projectChatTypingTracker.clearTyping(turnTarget)
+                syncActiveChatTypingUiState()
                 syncTeamForegroundNotification(project.name)
             }
         }
-        activeTeamChatJobs[responder.config.slot] = job
+        activeTeamChatJobs[turnTarget] = job
     }
 
-    fun postTeamChatMessage(text: String, type: GroupMessageType = GroupMessageType.NORMAL, targetSlot: AgentSlot? = null) {
+    fun postTeamChatMessage(
+        text: String,
+        type: GroupMessageType = GroupMessageType.NORMAL,
+        targetSlot: AgentSlot? = null,
+        chatId: String? = null,
+    ) {
         val projectId = _state.value.activeTeamProject?.id
+        val targetChatId = projectId?.let { resolveTargetTeamChatId(it, chatId) }
         val ownerName = effectiveOwnerName()
 
         // STRICT MODE SEPARATION (Phase 3):
@@ -11201,16 +11331,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             enabledAgents = enabledAgentsForRoute,
         )
         if (type == GroupMessageType.NORMAL || ownerRoute == null || !ownerRoute.shouldCreateTask) {
-            appendProjectTeamMessage(
+            val posted = appendProjectTeamMessage(
                 projectId = projectId,
+                chatId = targetChatId,
                 senderSlot = null,
                 senderName = ownerName,
                 text = text,
                 messageType = GroupMessageType.NORMAL,
             )
-            if (projectId != null) {
-                clearTeamChatDraft(projectId)
-                handleIdleAgentChatReply(projectId, text, targetSlot)
+            if (projectId != null && targetChatId != null) {
+                clearTeamChatDraft(projectId, targetChatId)
+                handleIdleAgentChatReply(projectId, targetChatId, text, targetSlot, posted.id)
             }
             return
         }
@@ -11226,15 +11357,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (activeProj != null) {
                 appendProjectTeamMessage(
                     projectId = projectId,
+                    chatId = targetChatId,
                     senderSlot = null,
                     senderName = ownerName,
                     text = text,
                     messageType = type,
                 )
-                clearTeamChatDraft(projectId)
+                clearTeamChatDraft(projectId, targetChatId)
                 val spvName = agentNameFor(AgentSlot.AGENT_1)
                 appendProjectTeamMessage(
                     projectId = projectId,
+                    chatId = targetChatId,
                     senderSlot = AgentSlot.AGENT_1,
                     senderName = spvName,
                     text = "รับทราบครับ $ownerName กำลังเริ่มบิ้วและตรวจสอบ Debug APK จากโค้ดล่าสุดให้ทันทีครับ (ไม่ต้องรันแผนเดิมซ้ำ)",
@@ -11249,6 +11382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val rel = apkRes.relativePath ?: "app/build/outputs/apk/debug/app-debug.apk"
                         appendProjectTeamMessage(
                             projectId = projectId,
+                            chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = spvName,
                             text = "บิ้ว Debug APK ของโปรเจกต์ '${activeProj.name}' เสร็จสมบูรณ์แล้วครับ $ownerName (`$rel`) สามารถกดปุ่มติดตั้ง APK ด้านล่างได้ทันที",
@@ -11260,6 +11394,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val errDetail = apkRes.buildError?.take(260)?.let { "\nรายละเอียด: $it" } ?: ""
                         appendProjectTeamMessage(
                             projectId = projectId,
+                            chatId = targetChatId,
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = spvName,
                             text = "ไม่พบไฟล์ APK ที่บิ้วสำเร็จในโปรเจกต์นี้ครับ $ownerName (อาจไม่ใช่โปรเจกต์ Android หรือยังมีจุดคอมไพล์ผิดพลาด ตรวจสอบได้ในแท็บ Terminal)$errDetail",
@@ -11271,10 +11406,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Explicit TASK_EXECUTION transition: synthesize finalized requirements from prior Chat consultation
-        // so the Owner never has to repeat previously discussed specifications!
+        // Explicit TASK_EXECUTION transition: synthesize finalized requirements ONLY from this (projectId, targetChatId)
+        // chat session so a newly created chat never pulls stale messages from older chats!
+        val scopedDiscussionMessages = if (projectId != null && targetChatId != null) {
+            projectChatSessionStore.getMessages(projectId, targetChatId)
+        } else {
+            _state.value.teamGroupMessages
+        }
         val finalizedObjective = com.jarves.mh.multiagent.collab.SpvModePolicy.buildObjectiveFromDiscussion(
-            recentMessages = _state.value.teamGroupMessages,
+            recentMessages = scopedDiscussionMessages,
             explicitInstruction = text,
         ).ifBlank { text }
 
@@ -11283,28 +11423,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(teamAwaitingStartConfirmation = false) }
 
         // Dynamic Live Role Handover also works in Task Mode (e.g. "@QA ช่วยมาเทสระบบและบิ้ว apk แทน SPV หน่อย...")
-        if (projectId != null && com.jarves.mh.multiagent.collab.TeamGroupChatRouter.detectLiveHandoverRequest(text, targetSlot, enabledAgentsForRoute) != null) {
+        if (projectId != null && targetChatId != null && com.jarves.mh.multiagent.collab.TeamGroupChatRouter.detectLiveHandoverRequest(text, targetSlot, enabledAgentsForRoute) != null) {
             appendProjectTeamMessage(
                 projectId = projectId,
+                chatId = targetChatId,
                 senderSlot = null,
                 senderName = ownerName,
                 text = text,
                 messageType = type,
             )
-            clearTeamChatDraft(projectId)
-            tryHandleLiveRoleHandover(projectId, text, targetSlot, enabledAgentsForRoute)
+            clearTeamChatDraft(projectId, targetChatId)
+            tryHandleLiveRoleHandover(projectId, targetChatId, text, targetSlot, enabledAgentsForRoute)
             return
         }
 
         // TASK / BUG / REVIEW / PROGRESS mode: dispatch real work to the AI Team!
         appendProjectTeamMessage(
             projectId = projectId,
+            chatId = targetChatId,
             senderSlot = null,
             senderName = ownerName,
             text = text,
             messageType = if (type == GroupMessageType.NORMAL) GroupMessageType.TASK_ASSIGNMENT else type,
         )
-        if (projectId != null) clearTeamChatDraft(projectId)
+        if (projectId != null) clearTeamChatDraft(projectId, targetChatId)
         pendingTeamDirectives.add(finalizedObjective)
         _state.update { it.copy(teamPriorityDirectivesCount = pendingTeamDirectives.size) }
         recordCollaborationEvent(
@@ -11317,7 +11459,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val runningId = _state.value.runningTeamProjectId
         val canAutoStart = !_state.value.teamIsRunning && (runningId == null || runningId == projectId) && projectId != null
         if (canAutoStart) {
-            submitAutonomousTeamObjective(finalizedObjective)
+            submitAutonomousTeamObjective(finalizedObjective, originChatId = targetChatId)
         } else if (_state.value.teamIsRunning && runningId == projectId) {
             _state.value.activeTeamProject?.let { proj ->
                 val team = syncTeamProfilesForProject(proj)
@@ -11342,6 +11484,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val coderName = _state.value.teamAgents.filter { it.config.isEnabled }.getOrNull(1)?.config?.name ?: ceoName
             appendProjectTeamMessage(
                 projectId = projectId,
+                chatId = targetChatId,
                 senderSlot = AgentSlot.AGENT_1,
                 senderName = ceoName,
                 text = "รับทราบครับ $ownerName! ผมรับคำสั่งใหม่แล้วและกำลังอัปเดตแผนงานส่งต่อให้ $coderName ดำเนินการต่อทันที",
@@ -11353,6 +11496,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val responder = targetSlot ?: AgentSlot.AGENT_1
                 appendProjectTeamMessage(
                     projectId = projectId,
+                    chatId = targetChatId,
                     senderSlot = responder,
                     senderName = agentNameFor(responder),
                     text = "รับทราบคำสั่งด่วน: \"$text\" — จัดคิวเป็นอันดับ 1 แล้ว (รอโปรเจกต์ที่กำลังรันเสร็จหรือกดหยุดก่อน)",

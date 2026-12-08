@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import com.jarves.mh.R
 import com.jarves.mh.multiagent.chat.GroupChatMessage
 import com.jarves.mh.multiagent.chat.GroupMessageType
+import com.jarves.mh.multiagent.chat.ProjectChatSession
 import com.jarves.mh.multiagent.model.AgentSlot
 import com.jarves.mh.multiagent.model.AgentState
 import com.jarves.mh.multiagent.model.ModelVerificationPhase
@@ -117,6 +118,10 @@ fun CentralGroupChatScreen(
     initialScrollDone: Boolean = false,
     onInitialScrollDone: () -> Unit = {},
     onClearChat: (() -> Unit)? = null,
+    chatSessions: List<ProjectChatSession> = emptyList(),
+    activeChatId: String? = null,
+    onNewChat: (() -> Unit)? = null,
+    onSelectChat: ((String) -> Unit)? = null,
     hasGitRemote: Boolean = false,
     gitPushRunning: Boolean = false,
     parallelSwarmEnabled: Boolean = true,
@@ -177,6 +182,7 @@ fun CentralGroupChatScreen(
         }
     }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showChatHistorySheet by remember { mutableStateOf(false) }
     var showUploadSheet by remember { mutableStateOf(false) }
     var uploadTabIndex by remember { mutableIntStateOf(0) }
     var showGitPushDialog by remember { mutableStateOf(false) }
@@ -297,6 +303,162 @@ fun CentralGroupChatScreen(
         prevImeBottom = imeBottom
     }
 
+    if (showChatHistorySheet && onSelectChat != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showChatHistorySheet = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.project_chat_history_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = stringResource(R.string.project_chat_history_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (onNewChat != null) {
+                        Spacer(Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = {
+                                showChatHistorySheet = false
+                                onNewChat()
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AddComment,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.project_chat_new_btn),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                val timeFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(chatSessions, key = { it.chatId }) { session ->
+                        val isActive = session.chatId == activeChatId
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isActive) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                            },
+                            border = BorderStroke(
+                                width = if (isActive) 1.2.dp else 0.8.dp,
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showChatHistorySheet = false
+                                    onSelectChat(session.chatId)
+                                },
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Forum,
+                                        contentDescription = null,
+                                        tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = session.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (isActive) {
+                                        Surface(
+                                            shape = OrqenShapes.Badge,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.project_chat_active_badge),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = session.lastMessagePreview.ifBlank {
+                                        stringResource(R.string.project_chat_empty_preview)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.project_chat_messages_count_fmt, session.messageCount),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = timeFmt.format(Date(session.updatedAtMillis)),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (showClearConfirm && onClearChat != null) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
@@ -412,7 +574,27 @@ fun CentralGroupChatScreen(
                     }
                 },
                 actions = {
-                    // Trash button on the left
+                    // New Chat button: starts a clean context-saving conversation in the same project
+                    if (onNewChat != null) {
+                        IconButton(onClick = onNewChat) {
+                            Icon(
+                                Icons.Default.AddComment,
+                                contentDescription = stringResource(R.string.project_chat_new_btn),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    // Chat History selector: reopen any previous conversation without losing history
+                    if (onSelectChat != null && chatSessions.isNotEmpty()) {
+                        IconButton(onClick = { showChatHistorySheet = true }) {
+                            Icon(
+                                Icons.Default.History,
+                                contentDescription = stringResource(R.string.project_chat_history_btn),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    // Trash button
                     if (onClearChat != null && messages.isNotEmpty()) {
                         IconButton(onClick = { showClearConfirm = true }) {
                             Icon(
