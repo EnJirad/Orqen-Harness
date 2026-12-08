@@ -200,10 +200,11 @@ class GitHubFallbackAndChatCompactTest {
             runGit(workspace, "push", fetchBare.absolutePath, "main:refs/heads/main")
             runGit(workspace, "push", pushBare.absolutePath, "main:refs/heads/main")
 
-            // Configure split fetch URL vs push URL, with pushInsteadOf redirecting to local bare pushBare.
+            // Configure split fetch URL vs push URL, with insteadOf mapping both to local bare repos
+            // so both UpstreamFetch and ForkPush are live and reachable (proving recovery targets ForkPush only).
             runGit(workspace, "remote", "add", "origin", "https://github.com/EnJirad/UpstreamFetch.git")
             runGit(workspace, "remote", "set-url", "--push", "origin", "https://github.com/EnJirad/ForkPush.git")
-            runGit(workspace, "config", "url.${root.absolutePath}/.pushInsteadOf", "https://github.com/")
+            runGit(workspace, "config", "url.${root.absolutePath}/.insteadOf", "https://github.com/")
 
             // Advance BOTH remotes with distinct commits.
             val fetchClone = File(root, "fetch-clone")
@@ -260,7 +261,7 @@ class GitHubFallbackAndChatCompactTest {
             assertTrue("Expected shared guest push script to run", capturedPushScript != null)
             assertFalse("Push script must not fetch named origin", capturedPushScript!!.contains("fetch origin"))
             assertFalse("Push script must not rebase onto origin tracking branch", capturedPushScript!!.contains("rebase 'origin/"))
-            assertEquals("Must not dispatch GitHub Actions when pushInsteadOf targeted non-GitHub path", null, dispatchedWorkflowCommand)
+            assertEquals("Must not dispatch GitHub Actions when effective push URL targeted non-GitHub path", null, dispatchedWorkflowCommand)
             assertTrue("Expected clean non-GitHub effective push error: ${result.error}", result.error.orEmpty().contains("not a GitHub repository"))
 
             val wsLog = runGit(workspace, "log", "--format=%s")
