@@ -33,7 +33,7 @@ class ProjectTeamChatRouter {
     private val projectTaskChatIds = LinkedHashMap<String, String>()
     private val taskOriginChatIds = LinkedHashMap<String, String>()
     private val taskProjectIds = LinkedHashMap<String, String>()
-    private val pendingConfirmations = LinkedHashMap<String, PendingStartConfirmation>()
+    private val pendingConfirmations = LinkedHashMap<ProjectChatSessionKey, PendingStartConfirmation>()
     private val directives = ArrayDeque<PendingTeamDirective>()
 
     fun bindProjectTaskChat(projectId: String, chatId: String, taskId: String? = null) {
@@ -83,8 +83,10 @@ class ProjectTeamChatRouter {
         val cleanProject = confirmation.projectId.trim()
         val cleanChat = confirmation.chatId.trim()
         if (cleanProject.isBlank() || cleanChat.isBlank()) return
+        val key = ProjectChatSessionKey(cleanProject, cleanChat)
         synchronized(lock) {
-            pendingConfirmations[cleanProject] = confirmation.copy(
+            pendingConfirmations.remove(key)
+            pendingConfirmations[key] = confirmation.copy(
                 projectId = cleanProject,
                 chatId = cleanChat,
             )
@@ -94,10 +96,15 @@ class ProjectTeamChatRouter {
     fun getPendingStartConfirmation(projectId: String, chatId: String? = null): PendingStartConfirmation? =
         synchronized(lock) {
             val cleanProject = projectId.trim()
-            val current = pendingConfirmations[cleanProject] ?: return null
+            if (cleanProject.isBlank()) return null
             val requestedChat = chatId?.trim()?.takeIf { it.isNotBlank() }
-            if (requestedChat != null && current.chatId != requestedChat) return null
-            current
+            if (requestedChat != null) {
+                pendingConfirmations[ProjectChatSessionKey(cleanProject, requestedChat)]
+            } else {
+                pendingConfirmations.entries
+                    .lastOrNull { it.key.projectId == cleanProject }
+                    ?.value
+            }
         }
 
     /**
@@ -132,8 +139,7 @@ class ProjectTeamChatRouter {
         val cleanChat = chatId?.trim().orEmpty()
         if (cleanProject.isBlank() || cleanChat.isBlank()) return false
         return synchronized(lock) {
-            val current = pendingConfirmations[cleanProject]
-            current != null && current.chatId == cleanChat
+            pendingConfirmations.containsKey(ProjectChatSessionKey(cleanProject, cleanChat))
         }
     }
 
@@ -145,15 +151,13 @@ class ProjectTeamChatRouter {
                 pendingConfirmations.clear()
                 return
             }
-            if (cleanProject.isNotBlank()) {
-                val current = pendingConfirmations[cleanProject] ?: return
-                if (cleanChat.isBlank() || current.chatId == cleanChat) {
-                    pendingConfirmations.remove(cleanProject)
-                }
+            if (cleanProject.isNotBlank() && cleanChat.isNotBlank()) {
+                pendingConfirmations.remove(ProjectChatSessionKey(cleanProject, cleanChat))
+            } else if (cleanProject.isNotBlank()) {
+                val toRemove = pendingConfirmations.keys.filter { it.projectId == cleanProject }
+                toRemove.forEach { pendingConfirmations.remove(it) }
             } else {
-                val toRemove = pendingConfirmations.entries
-                    .filter { it.value.chatId == cleanChat }
-                    .map { it.key }
+                val toRemove = pendingConfirmations.keys.filter { it.chatId == cleanChat }
                 toRemove.forEach { pendingConfirmations.remove(it) }
             }
         }
@@ -244,7 +248,8 @@ class ProjectTeamChatRouter {
                 taskProjectIds.remove(tid)
                 taskOriginChatIds.remove(tid)
             }
-            pendingConfirmations.remove(cleanProject)
+            val pendingKeysToRemove = pendingConfirmations.keys.filter { it.projectId == cleanProject }
+            pendingKeysToRemove.forEach { pendingConfirmations.remove(it) }
             val kept = directives.filterNot { it.projectId == cleanProject }
             directives.clear()
             directives.addAll(kept)

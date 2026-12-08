@@ -964,4 +964,89 @@ class ProjectChatSessionAndNavigationTest {
         assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
         assertNull(router.getPendingStartConfirmation("proj-A", "chat-A"))
     }
+
+    @Test
+    fun startingAiTeamInSecondChatPreservesFirstChatPendingConfirmation() {
+        val router = ProjectTeamChatRouter()
+
+        // Chat A starts AI Team in proj-A and receives a pending confirmation
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-A",
+                chatId = "chat-A",
+                proactiveObjective = "Continue proj-A work from chat A",
+                hasRecoverableTasks = true,
+            ),
+        )
+        // Another project also has a pending confirmation to ensure cross-project isolation
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-B",
+                chatId = "chat-B-other",
+                proactiveObjective = "Continue proj-B work",
+                hasRecoverableTasks = false,
+            ),
+        )
+
+        // Starting AI Team in chat B of the SAME project proj-A must NOT overwrite chat A's pending confirmation
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-A",
+                chatId = "chat-B",
+                proactiveObjective = "Continue proj-A work from chat B",
+                hasRecoverableTasks = false,
+            ),
+        )
+
+        // Both chat A and chat B retain their own independent pending confirmations; chat C has none
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-B"))
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-C"))
+
+        val pendingA = router.getPendingStartConfirmation("proj-A", "chat-A")
+        val pendingB = router.getPendingStartConfirmation("proj-A", "chat-B")
+        assertEquals("chat-A", pendingA?.chatId)
+        assertEquals("Continue proj-A work from chat A", pendingA?.proactiveObjective)
+        assertEquals(true, pendingA?.hasRecoverableTasks)
+        assertEquals("chat-B", pendingB?.chatId)
+        assertEquals("Continue proj-A work from chat B", pendingB?.proactiveObjective)
+        assertEquals(false, pendingB?.hasRecoverableTasks)
+
+        // Returning to chat A and confirming still matches chat A's confirmation strictly
+        val matchedA = router.matchStartConfirmation(
+            projectId = "proj-A",
+            chatId = "chat-A",
+            replyText = "โอเค ทำต่อเลย",
+            teamIsRunning = false,
+            runningProjectId = null,
+        )
+        assertEquals("chat-A", matchedA?.chatId)
+        assertEquals("Continue proj-A work from chat A", matchedA?.proactiveObjective)
+
+        // Confirming or clearing chat B clears ONLY chat B and leaves chat A intact
+        router.clearPendingStartConfirmation("proj-A", "chat-B")
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-B"))
+        assertNull(router.getPendingStartConfirmation("proj-A", "chat-B"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
+        assertEquals(
+            "Continue proj-A work from chat A",
+            router.getPendingStartConfirmation("proj-A", "chat-A")?.proactiveObjective,
+        )
+
+        // Re-adding chat B and clearing proj-A (project-wide stop/delete) removes both chats in proj-A, leaving proj-B intact
+        router.setPendingStartConfirmation(
+            PendingStartConfirmation(
+                projectId = "proj-A",
+                chatId = "chat-B",
+                proactiveObjective = "Second chat B confirmation",
+                hasRecoverableTasks = true,
+            ),
+        )
+        router.clearProject("proj-A")
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-A"))
+        assertFalse(router.isAwaitingStartConfirmation("proj-A", "chat-B"))
+        assertNull(router.getPendingStartConfirmation("proj-A", "chat-A"))
+        assertNull(router.getPendingStartConfirmation("proj-A", "chat-B"))
+        assertTrue(router.isAwaitingStartConfirmation("proj-B", "chat-B-other"))
+    }
 }
