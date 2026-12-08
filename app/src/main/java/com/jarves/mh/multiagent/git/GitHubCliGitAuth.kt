@@ -285,6 +285,7 @@ object GitHubCliGitAuth {
         """error:\s*failed to push some refs to\s+['"]([^'"]+)['"]""",
         RegexOption.IGNORE_CASE,
     )
+    private val GIT_EXIT_PREFIX_REGEX = Regex("""^git\s+.*?\s+exited with\s+\d+:\s*""")
     private val SCHEME_USERINFO_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@""")
     private val SCP_USERINFO_REGEX = Regex("""^[^/:@]+@([^/:]+:)""")
 
@@ -523,7 +524,7 @@ object GitHubCliGitAuth {
         }
 
         for (rawLine in rawOutput.lineSequence()) {
-            val line = rawLine.trimEnd('\r')
+            val line = GIT_EXIT_PREFIX_REGEX.replaceFirst(rawLine.trimEnd('\r'), "")
             if (line.startsWith("To ")) {
                 flushSection()
                 currentTo = line.removePrefix("To ").trim()

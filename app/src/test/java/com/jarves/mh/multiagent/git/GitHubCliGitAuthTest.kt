@@ -1126,9 +1126,10 @@ class GitHubCliGitAuthTest {
             ),
         )
 
-        // 4. Multi-pushurl where mirror1 ALREADY updated a ref and mirror2 rejected non-fast-forward -> null.
+        // 4. Multi-pushurl where mirror1 ALREADY updated a ref and mirror2 rejected non-fast-forward -> null
+        // (including when wrapped with LocalFirstGitEngine's "git ... exited with 1: " prefix).
         val oneUpdatedOut = """
-            To /tmp/mirror1.git
+            git push -u origin main exited with 1: To /tmp/mirror1.git
                1111111..2222222  main -> main
             To /tmp/mirror2.git
              ! [rejected]        main -> main (fetch first)
