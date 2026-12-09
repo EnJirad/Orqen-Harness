@@ -126,10 +126,31 @@ class CompactVerificationEvidenceTest {
         )
         assertTrue("pre-verified green CI evidence must pass part verification", result.passed)
         assertEquals(0, result.updatedPart.testExitCode)
+        assertEquals(true, result.updatedPart.buildVerified)
         assertEquals("./gradlew testOnlineDebugUnitTest", result.updatedPart.testCommand)
         val reportText = result.reportFile.readText()
         assertTrue(reportText.contains("./gradlew testOnlineDebugUnitTest"))
         assertTrue(reportText.contains("part-1 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a"))
+
+        // Explicit build failure must still fail closed even when preVerifiedCiEvidence is set.
+        val failedBuild = MultiPartPlanManager.recordPartVerificationAndReport(
+            workspaceDir = ws,
+            plan = executing,
+            partId = "part-1",
+            verification = PartVerificationInput(
+                modifiedFiles = listOf("app/src/main/Test.kt"),
+                reviewerApproved = true,
+                reviewerNotes = "REVIEW_APPROVED",
+                testExitCode = 0,
+                testSummary = "Passed",
+                buildPassed = false,
+                ciRunId = "48346040548",
+                headCommitSha = "e69b92320cbd",
+                artifactSha = "sha256:56d7272d803a",
+                preVerifiedCiEvidence = true,
+            ),
+        )
+        assertFalse("explicit buildPassed=false must never be bypassed", failedBuild.passed)
     }
 
     @Test

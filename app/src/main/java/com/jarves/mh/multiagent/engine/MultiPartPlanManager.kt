@@ -548,6 +548,7 @@ object MultiPartPlanManager {
             !verification.ciRunId.isNullOrBlank() &&
             !verification.artifactSha.isNullOrBlank()
         val effectiveTestExitCode = verification.testExitCode ?: if (hasGreenCiBypass) 0 else null
+        val effectiveBuildPassed = verification.buildPassed ?: if (hasGreenCiBypass) true else null
         val effectiveTestCommand = verification.testCommand?.takeIf { it.isNotBlank() } ?: part.testCommand
         val effectiveTestSummary = when {
             verification.testSummary.isNotBlank() &&
@@ -564,7 +565,7 @@ object MultiPartPlanManager {
         if (part.requireTestsPass && effectiveTestExitCode != 0) {
             failures += "Automated tests did not pass (exitCode=$effectiveTestExitCode): $effectiveTestSummary"
         }
-        if (part.requireBuildPass && verification.buildPassed != true) {
+        if (part.requireBuildPass && effectiveBuildPassed != true) {
             failures += "Required build verification failed or APK missing."
         }
         if (verification.unresolvedIssues.isNotEmpty()) {
@@ -578,7 +579,7 @@ object MultiPartPlanManager {
             reviewerVerdict = if (verification.reviewerApproved) "REVIEW_APPROVED" else "REVIEW_REJECTED",
             testExitCode = effectiveTestExitCode,
             testSummary = effectiveTestSummary,
-            buildVerified = verification.buildPassed,
+            buildVerified = effectiveBuildPassed,
             lastError = if (passed) null else failures.joinToString(" | "),
             completedAtMs = if (passed) now else null,
             testCommand = effectiveTestCommand,
@@ -1419,7 +1420,7 @@ object MultiPartPlanManager {
             appendLine("- **Test Command:** `${part.testCommand}`")
         }
         appendLine("- **Test Exit Code:** `${part.testExitCode ?: verification.testExitCode ?: "N/A"}`")
-        appendLine("- **Build Verified:** `${verification.buildPassed ?: "N/A"}`")
+        appendLine("- **Build Verified:** `${part.buildVerified ?: verification.buildPassed ?: "N/A"}`")
         val compactRow = CompactEvidenceRecord(
             step = part.partId,
             verdict = part.reviewerVerdict ?: if (part.status == ExecutionPartStatus.COMPLETED) "REVIEW_APPROVED" else "REVIEW_REJECTED",
