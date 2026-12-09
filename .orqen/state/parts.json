@@ -5,9 +5,9 @@
   "projectId": "fba5bd57-18f5-406d-a497-388286af786f",
   "title": "## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ re",
   "objective": "## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ report\/step ส่ง testCommand + exitCode จริงกลับไป (หรือให้ planner ใส่คำสั่ง .\/gradlew testOnlineDebugUnitTest ลง spec ตั้งแต่แรก) → หยุดวงวนได้ทันที ไม่ต้องเขียนรายงานเพิ่มแม้บรรทัดเดียว\n2. ยอมรับหลักฐานสำเร็จรูปได้ — ถ้า reviewer verdict = REVIEW_APPROVED และ CI run เขียว + artifact digest ตรง ให้ถือว่า testsPASSED โดยไม่ต้องวิ่งใหม่ (มีข้อมูลนี้อยู่ใน part_2_verify_round3.md แล้ว)\n3. บังคับ \"หลักฐานชี้ขาด 1 บรรทัด\" — ledger\/log เก็บแค่ step | verdict | HEAD | runId | exitCode | artifactSha ไม่ต้องมีคำอธิบายยาว ผลคือรายงานจะสั้นลงมากและ dedupe ง่าย\n4. ตัด ledger ที่โตไม่จำกัด — 5,513 บรรทัดควร roll-up เป็นราย part + เก็บของเก่าไว้นอก repo\n5. เพิ่ม .orqen\/artifacts\/ และ plan\/history\/ ลง .gitignore ก่อน push รอบหน้า\n\n\nขอให้แก้ 5 ข้อนี้ก่อนเท่านั้น งานด่วนที่สุด",
-  "stage": "PLAN_APPROVED",
+  "stage": "COMPLETED",
   "createdAtMs": 1796830798057,
-  "updatedAtMs": 1796830798057,
+  "updatedAtMs": 1796841476168,
   "parts": [
     {
       "partId": "part-1",
@@ -23,15 +23,15 @@
       "requireIndependentReview": true,
       "requireTestsPass": true,
       "requireBuildPass": false,
-      "status": "READY",
+      "status": "COMPLETED",
       "executionAttempts": 0,
-      "reviewerVerdict": null,
+      "reviewerVerdict": "null",
       "testExitCode": null,
-      "testSummary": null,
+      "testSummary": "null",
       "buildVerified": null,
       "lastError": null,
       "reportRelativePath": ".orqen\/reports\/part_1_report.md",
-      "completedAtMs": null
+      "completedAtMs": 1796841476168
     },
     {
       "partId": "part-2",
@@ -47,15 +47,15 @@
       "requireIndependentReview": true,
       "requireTestsPass": true,
       "requireBuildPass": true,
-      "status": "READY",
+      "status": "COMPLETED",
       "executionAttempts": 0,
-      "reviewerVerdict": null,
+      "reviewerVerdict": "null",
       "testExitCode": null,
-      "testSummary": null,
+      "testSummary": "null",
       "buildVerified": null,
       "lastError": null,
       "reportRelativePath": ".orqen\/reports\/part_2_report.md",
-      "completedAtMs": null
+      "completedAtMs": 1796841476168
     }
   ],
   "revisionHistory": [

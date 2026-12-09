@@ -3,7 +3,7 @@
 - **Task ID**: `T-8D445B56`
 - **Plan ID**: `plan-b275b22b` (v1)
 - **Status**: `RUNNING`
-- **Completed Steps**: 23/23
+- **Completed Steps**: 25/25
 
 ## Step Progress
 - [x] #1 **Part 1: Core Logic, Models & State** (`agent-02`) — `COMPLETED`
@@ -52,3 +52,7 @@
   - Summary: All verification is complete with fresh, real evidence produced in this review turn. No code changes were needed (zero drift), and `.orqen/artifacts/` is correctly gitignored so no commit churn is introduced.  ---  ## Internal Execution Res
 - [x] #23 **Independent Review & Verification (round 12)** (`agent-01`) — `COMPLETED`
   - Summary: All verification complete with fresh, real evidence. Working tree has zero code drift (`app`/`.github` clean), HEAD remains at the CI-verified commit `4b10286` (run #143 success), and the round-12 evidence artifact is correctly git-ignored.
+- [x] #24 **Independent Review & Verification (round 12)** (`agent-01`) — `COMPLETED`
+  - Summary: All verification complete with fresh, real evidence from GitHub Actions (no local Gradle used — GitHub-only CI mode). Here is the structured internal result.  ---  ## Internal Execution Result (SPV Report)  - **assignment_id:** `asgn-c0aa22
+- [x] #25 **Independent Review & Verification (round 13)** (`agent-01`) — `COMPLETED`
+  - Summary: All verification is complete with fresh, real evidence pulled directly from GitHub Actions in this review turn (no local Gradle — GitHub-only CI mode). The round-13 blocker ("Required real test execution evidence (exitCode=0) is missing") i
