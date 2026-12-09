@@ -1,6 +1,7 @@
 package com.jarves.mh.multiagent.ui
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -21,9 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import com.jarves.mh.multiagent.engine.ApkDeliveryManager
-import java.io.File
 import java.util.Locale
 
 /**
@@ -120,12 +119,110 @@ fun formatApkFileSizeMb(bytes: Long): String {
     return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
+const val APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH = "เปิดหน้าดาวน์โหลด APK"
+const val APK_DOWNLOAD_PAGE_BUTTON_LABEL_EN = "Open APK download page"
+
+private val SAFE_GITHUB_ARTIFACT_URL_REGEX = Regex(
+    """https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/\d+(?:/artifacts/\d+|#artifacts)""",
+)
+
 /**
- * Resolves a [FileProvider] content URI for an APK stored in app-private downloads or workspaces
- * using the manifest authority `${context.packageName}.files` (`res/xml/file_paths.xml`).
+ * Pure presentation contract describing which actions [ApkDeliveryStatusCard] renders.
+ * Enforces the product invariants deterministically:
+ * - Never shows an in-app APK install button.
+ * - Never shows an in-app ZIP/APK download progress bar.
+ * - Fails closed on unsafe or token-leaking URLs.
  */
-fun resolveApkFileProviderUri(context: Context, apkFile: File): Uri {
-    return FileProvider.getUriForFile(context, "${context.packageName}.files", apkFile)
+data class ApkDeliveryCardActionModel(
+    val showOpenArtifactButton: Boolean,
+    val primaryButtonLabel: String?,
+    val primaryTargetUrl: String?,
+    val showInstallApkButton: Boolean = false,
+    val showDownloadProgress: Boolean = false,
+    val showRetryButton: Boolean = false,
+    val showOpenActionsButton: Boolean = false,
+    val actionsRunUrl: String? = null,
+)
+
+fun resolveApkDeliveryCardActions(
+    state: ApkDeliveryUiState,
+    hasRetryHandler: Boolean = false,
+    secretTokenForRedactionCheck: String? = null,
+): ApkDeliveryCardActionModel {
+    val safeArtifactUrl = state.artifactDownloadUrl
+        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it, secretTokenForRedactionCheck) }
+    val safeRunUrl = state.workflowRunUrl
+        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it, secretTokenForRedactionCheck) }
+
+    return when (state.phase) {
+        ApkDeliveryPhase.ARTIFACT_READY -> ApkDeliveryCardActionModel(
+            showOpenArtifactButton = safeArtifactUrl != null,
+            primaryButtonLabel = if (safeArtifactUrl != null) APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH else null,
+            primaryTargetUrl = safeArtifactUrl,
+            showInstallApkButton = false,
+            showDownloadProgress = false,
+            showRetryButton = false,
+            showOpenActionsButton = false,
+            actionsRunUrl = safeRunUrl,
+        )
+        ApkDeliveryPhase.FAILED -> ApkDeliveryCardActionModel(
+            showOpenArtifactButton = false,
+            primaryButtonLabel = null,
+            primaryTargetUrl = null,
+            showInstallApkButton = false,
+            showDownloadProgress = false,
+            showRetryButton = hasRetryHandler,
+            showOpenActionsButton = safeRunUrl != null,
+            actionsRunUrl = safeRunUrl,
+        )
+        ApkDeliveryPhase.IDLE,
+        ApkDeliveryPhase.WAITING_FOR_BUILD,
+        ApkDeliveryPhase.BUILDING,
+        ApkDeliveryPhase.RESOLVING_ARTIFACT,
+        -> ApkDeliveryCardActionModel(
+            showOpenArtifactButton = false,
+            primaryButtonLabel = null,
+            primaryTargetUrl = null,
+            showInstallApkButton = false,
+            showDownloadProgress = false,
+            showRetryButton = false,
+            showOpenActionsButton = false,
+            actionsRunUrl = safeRunUrl,
+        )
+    }
+}
+
+/**
+ * Extracts a validated, token-free GitHub Actions Artifact browser URL from chat message text.
+ * Rejects API download endpoints, non-GitHub hosts, or URLs containing embedded credentials.
+ */
+fun extractSafeGitHubArtifactUrl(
+    text: String?,
+    secretTokenForRedactionCheck: String? = null,
+): String? {
+    if (text.isNullOrBlank()) return null
+    val match = SAFE_GITHUB_ARTIFACT_URL_REGEX.find(text) ?: return null
+    val candidate = match.value.trimEnd('.', ',', ';', ')', ']', '>', '"', '\'')
+    return candidate.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it, secretTokenForRedactionCheck) }
+}
+
+/**
+ * Opens a validated, token-free GitHub Artifact page in the device's external browser so GitHub
+ * handles authentication/login natively without exposing any token in the URL.
+ */
+fun openGitHubArtifactInBrowser(
+    context: Context,
+    url: String,
+    secretTokenForRedactionCheck: String? = null,
+): Boolean {
+    if (!ApkDeliveryManager.isSafeTokenFreeGitHubUrl(url, secretTokenForRedactionCheck)) return false
+    return runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
 }
 
 /**
@@ -134,13 +231,10 @@ fun resolveApkFileProviderUri(context: Context, apkFile: File): Uri {
  *
  * Intentionally displays NO in-app APK install button and NO in-app download progress bar.
  */
-@Suppress("UNUSED_PARAMETER")
 @Composable
 fun ApkDeliveryStatusCard(
     state: ApkDeliveryUiState,
     onOpenArtifactUrl: ((String) -> Unit)? = null,
-    onInstallApk: ((String) -> Unit)? = null,
-    onDownloadApk: ((String) -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -148,6 +242,7 @@ fun ApkDeliveryStatusCard(
     if (state.phase == ApkDeliveryPhase.IDLE) return
 
     val uriHandler = LocalUriHandler.current
+    val actions = resolveApkDeliveryCardActions(state = state, hasRetryHandler = onRetry != null)
     val accentColor: Color
     val leadingIcon: ImageVector
     when (state.phase) {
@@ -177,10 +272,8 @@ fun ApkDeliveryStatusCard(
         }
     }
 
-    val safeArtifactUrl = state.artifactDownloadUrl
-        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
-    val safeRunUrl = state.workflowRunUrl
-        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
+    val safeArtifactUrl = actions.primaryTargetUrl
+    val safeRunUrl = actions.actionsRunUrl
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -308,7 +401,7 @@ fun ApkDeliveryStatusCard(
                 }
             }
 
-            if (state.phase == ApkDeliveryPhase.ARTIFACT_READY && safeArtifactUrl != null) {
+            if (actions.showOpenArtifactButton && safeArtifactUrl != null) {
                 Button(
                     onClick = {
                         if (onOpenArtifactUrl != null) {
@@ -330,7 +423,7 @@ fun ApkDeliveryStatusCard(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "เปิดหน้าดาวน์โหลด APK",
+                        text = actions.primaryButtonLabel ?: APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
@@ -351,7 +444,7 @@ fun ApkDeliveryStatusCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (onRetry != null) {
+                    if (actions.showRetryButton && onRetry != null) {
                         OutlinedButton(
                             onClick = onRetry,
                             shape = OrqenShapes.IconMedium,
@@ -363,7 +456,7 @@ fun ApkDeliveryStatusCard(
                             Text("ตรวจสอบอีกครั้ง", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = accentColor, maxLines = 1)
                         }
                     }
-                    if (safeRunUrl != null) {
+                    if (actions.showOpenActionsButton && safeRunUrl != null) {
                         OutlinedButton(
                             onClick = {
                                 if (onOpenArtifactUrl != null) {

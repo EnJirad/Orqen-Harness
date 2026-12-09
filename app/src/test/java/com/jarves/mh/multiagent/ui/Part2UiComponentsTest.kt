@@ -2,10 +2,13 @@ package com.jarves.mh.multiagent.ui
 
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.jarves.mh.multiagent.engine.ApkDeliveryState
+import com.jarves.mh.multiagent.engine.ApkDeliveryStatus
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -114,6 +117,137 @@ class Part2UiComponentsTest {
         shapes.forEach { shape ->
             assertTrue("Expected RoundedCornerShape", shape is RoundedCornerShape)
             assertNotEquals("Icon/badge shape must not be CircleShape", CircleShape, shape)
+        }
+    }
+
+    @Test
+    fun apkDeliveryCardActionsShowSingleBrowserButtonWhenArtifactReadyAndNeverInstallOrDownloadProgress() {
+        val validUrl = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48404651523/artifacts/16336551024"
+        val runUrl = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48404651523#artifacts"
+
+        val readyActions = resolveApkDeliveryCardActions(
+            ApkDeliveryUiState(
+                phase = ApkDeliveryPhase.ARTIFACT_READY,
+                repoSlug = "EnJirad/Orqen-Harness",
+                artifactName = "orqen-online-debug-apk",
+                artifactId = 16336551024L,
+                runId = "48404651523",
+                commitSha = "dee9c95c6ad8",
+                artifactDownloadUrl = validUrl,
+                workflowRunUrl = runUrl,
+                fileSizeBytes = 23_049_486L,
+            ),
+            hasRetryHandler = true,
+        )
+        assertTrue(readyActions.showOpenArtifactButton)
+        assertEquals(APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH, readyActions.primaryButtonLabel)
+        assertEquals(validUrl, readyActions.primaryTargetUrl)
+        assertFalse("Must never show in-app APK install button", readyActions.showInstallApkButton)
+        assertFalse("Must never show in-app download progress", readyActions.showDownloadProgress)
+        assertFalse(readyActions.showRetryButton)
+        assertFalse(readyActions.showOpenActionsButton)
+
+        // Every non-ready phase must also never show install button or download progress.
+        for (phase in ApkDeliveryPhase.entries) {
+            val actions = resolveApkDeliveryCardActions(
+                ApkDeliveryUiState(
+                    phase = phase,
+                    artifactDownloadUrl = validUrl,
+                    workflowRunUrl = runUrl,
+                ),
+                hasRetryHandler = true,
+            )
+            assertFalse("No install button allowed in phase $phase", actions.showInstallApkButton)
+            assertFalse("No download progress allowed in phase $phase", actions.showDownloadProgress)
+            if (phase != ApkDeliveryPhase.ARTIFACT_READY) {
+                assertFalse("Only ARTIFACT_READY may show open-artifact CTA ($phase)", actions.showOpenArtifactButton)
+            }
+            if (phase == ApkDeliveryPhase.FAILED) {
+                assertTrue(actions.showRetryButton)
+                assertTrue(actions.showOpenActionsButton)
+                assertEquals(runUrl, actions.actionsRunUrl)
+            }
+        }
+    }
+
+    @Test
+    fun apkDeliveryCardActionsFailClosedOnUnsafeOrTokenLeakingUrls() {
+        val secretToken = "ghp_superSecretTokenValue123456"
+        val unsafeUrls = listOf(
+            "https://evil.example.com/EnJirad/Orqen-Harness/actions/runs/123/artifacts/456",
+            "https://api.github.com/repos/EnJirad/Orqen-Harness/actions/artifacts/456/zip",
+            "https://github.com/EnJirad/Orqen-Harness/actions/runs/123/artifacts/456?token=$secretToken",
+            "https://user:$secretToken@github.com/EnJirad/Orqen-Harness/actions/runs/123/artifacts/456",
+            "http://github.com/EnJirad/Orqen-Harness/actions/runs/123/artifacts/456",
+        )
+        for (unsafe in unsafeUrls) {
+            val actions = resolveApkDeliveryCardActions(
+                ApkDeliveryUiState(
+                    phase = ApkDeliveryPhase.ARTIFACT_READY,
+                    artifactDownloadUrl = unsafe,
+                    workflowRunUrl = unsafe,
+                ),
+                secretTokenForRedactionCheck = secretToken,
+            )
+            assertFalse("Must fail closed for unsafe URL: $unsafe", actions.showOpenArtifactButton)
+            assertNull("Unsafe artifact URL must be dropped: $unsafe", actions.primaryTargetUrl)
+            assertNull("Unsafe run URL must be dropped: $unsafe", actions.actionsRunUrl)
+        }
+    }
+
+    @Test
+    fun extractSafeGitHubArtifactUrlParsesChatMessagesAndRejectsNonArtifactOrTokenUrls() {
+        val expected = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48404651523/artifacts/16336551024"
+        val chatMsg = "บิ้ว APK บน GitHub Actions เสร็จสมบูรณ์แล้ว กดปุ่ม 'เปิดหน้าดาวน์โหลด APK' หรือเปิดลิงก์: $expected."
+        assertEquals(expected, extractSafeGitHubArtifactUrl(chatMsg))
+
+        val hashArtifacts = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48404651523#artifacts"
+        assertEquals(hashArtifacts, extractSafeGitHubArtifactUrl("Open: $hashArtifacts"))
+
+        assertNull(extractSafeGitHubArtifactUrl("https://api.github.com/repos/EnJirad/Orqen-Harness/actions/artifacts/16336551024/zip"))
+        assertNull(extractSafeGitHubArtifactUrl("https://evil.com/EnJirad/Orqen-Harness/actions/runs/12/artifacts/34"))
+        assertNull(extractSafeGitHubArtifactUrl("Plain message without artifact URL"))
+    }
+
+    @Test
+    fun apkDeliveryBridgeMapsAllEngineStatusesAndPreservesBrowserArtifactMetadata() {
+        val url = "https://github.com/EnJirad/Orqen-Harness/actions/runs/999/artifacts/777"
+        val runUrl = "https://github.com/EnJirad/Orqen-Harness/actions/runs/999#artifacts"
+        val mapped = ApkDeliveryState(
+            status = ApkDeliveryStatus.ARTIFACT_READY,
+            repoSlug = "EnJirad/Orqen-Harness",
+            workflowName = "android-build",
+            artifactName = "orqen-online-debug-apk",
+            artifactId = 777L,
+            runId = "999",
+            commitSha = "abcdef1234567890",
+            artifactDownloadUrl = url,
+            workflowRunUrl = runUrl,
+            fileSizeBytes = 18_874_368L,
+            requiresBrowserLoginNote = true,
+            statusDetail = "พร้อมเปิดหน้าดาวน์โหลด APK",
+        ).toUiState()
+
+        assertEquals(ApkDeliveryPhase.ARTIFACT_READY, mapped.phase)
+        assertEquals("EnJirad/Orqen-Harness", mapped.repoSlug)
+        assertEquals(777L, mapped.artifactId)
+        assertEquals("999", mapped.runId)
+        assertEquals("abcdef1234567890", mapped.commitSha)
+        assertEquals(url, mapped.artifactDownloadUrl)
+        assertEquals(runUrl, mapped.workflowRunUrl)
+        assertEquals(18_874_368L, mapped.fileSizeBytes)
+        assertTrue(mapped.requiresBrowserLoginNote)
+
+        val expectedPhases = mapOf(
+            ApkDeliveryStatus.IDLE to ApkDeliveryPhase.IDLE,
+            ApkDeliveryStatus.WAITING_FOR_BUILD to ApkDeliveryPhase.WAITING_FOR_BUILD,
+            ApkDeliveryStatus.BUILDING to ApkDeliveryPhase.BUILDING,
+            ApkDeliveryStatus.RESOLVING_ARTIFACT to ApkDeliveryPhase.RESOLVING_ARTIFACT,
+            ApkDeliveryStatus.ARTIFACT_READY to ApkDeliveryPhase.ARTIFACT_READY,
+            ApkDeliveryStatus.FAILED to ApkDeliveryPhase.FAILED,
+        )
+        for ((engineStatus, expectedPhase) in expectedPhases) {
+            assertEquals(expectedPhase, ApkDeliveryState(status = engineStatus).toUiState().phase)
         }
     }
 }

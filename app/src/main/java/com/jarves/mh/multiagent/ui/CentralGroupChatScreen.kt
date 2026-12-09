@@ -141,8 +141,7 @@ fun CentralGroupChatScreen(
     parallelSwarmEnabled: Boolean = true,
     onToggleParallelSwarm: ((Boolean) -> Unit)? = null,
     onPushToGit: ((gitUrl: String?) -> Unit)? = null,
-    onInstallApk: ((String) -> Unit)? = null,
-    onDownloadApk: ((String) -> Unit)? = null,
+    onOpenArtifactUrl: ((String) -> Unit)? = null,
     apkDeliveryState: ApkDeliveryUiState? = null,
     onRetryApkDelivery: (() -> Unit)? = null,
     onDismissApkDelivery: (() -> Unit)? = null,
@@ -1108,8 +1107,7 @@ fun CentralGroupChatScreen(
                         formattedMessageCache = formattedMessageCache,
                         senderIcon = senderIcon,
                         onOpenFile = onOpenFile,
-                        onInstallApk = onInstallApk,
-                        onDownloadApk = onDownloadApk,
+                        onOpenArtifactUrl = onOpenArtifactUrl,
                         onOpenPreview = onOpenPreview,
                         onSendAsTask = { taskPrompt ->
                             pendingUserSendScroll = true
@@ -1154,12 +1152,11 @@ fun CentralGroupChatScreen(
                 }
             }
 
-            // Live post-push GitHub Actions APK Build & Download Delivery Card
+            // Live post-push GitHub Actions APK Build & Browser Artifact Link Card
             if (apkDeliveryState != null && apkDeliveryState.phase != ApkDeliveryPhase.IDLE) {
                 ApkDeliveryStatusCard(
                     state = apkDeliveryState,
-                    onInstallApk = onInstallApk,
-                    onDownloadApk = onDownloadApk,
+                    onOpenArtifactUrl = onOpenArtifactUrl,
                     onRetry = onRetryApkDelivery,
                     onDismiss = onDismissApkDelivery,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -2347,8 +2344,7 @@ fun GroupChatBubble(
     formattedMessageCache: FormattedMessageCache? = null,
     senderIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
     onOpenFile: ((String) -> Unit)? = null,
-    onInstallApk: ((String) -> Unit)? = null,
-    onDownloadApk: ((String) -> Unit)? = null,
+    onOpenArtifactUrl: ((String) -> Unit)? = null,
     onOpenPreview: (() -> Unit)? = null,
     onSendAsTask: ((String) -> Unit)? = null,
 ) {
@@ -2741,20 +2737,16 @@ fun GroupChatBubble(
                 }
             }
 
-            // Direct Installable APK Card right inside Group Chat!
-            val apkPath = message.apkFilePath?.takeIf { it.isNotBlank() }
-            if (apkPath != null && onInstallApk != null) {
-                val apkFile = remember(apkPath) { java.io.File(apkPath) }
-                val apkSizeMb by produceState(initialValue = "APK", key1 = apkPath) {
-                    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        val bytes = runCatching { apkFile.length() }.getOrDefault(0L)
-                        if (bytes > 0L) String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0)) else "APK"
-                    }
-                }
+            // Browser-based GitHub Artifact Download Card inside Group Chat (no in-app APK install or download progress)
+            val artifactBrowserUrl = remember(message.id, message.text) {
+                extractSafeGitHubArtifactUrl(message.text)
+            }
+            if (artifactBrowserUrl != null) {
+                val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF6B8F78).copy(alpha = 0.14f),
-                    border = BorderStroke(1.2.dp, Color(0xFF6B8F78).copy(alpha = 0.65f)),
+                    color = OrqenSemanticColors.Success.copy(alpha = 0.12f),
+                    border = BorderStroke(1.1.dp, OrqenSemanticColors.Success.copy(alpha = 0.55f)),
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 ) {
                     Column(
@@ -2767,62 +2759,58 @@ fun GroupChatBubble(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(34.dp)
                                     .clip(OrqenShapes.IconMedium)
-                                    .background(Color(0xFF6B8F78).copy(alpha = 0.18f)),
+                                    .background(OrqenSemanticColors.Success.copy(alpha = 0.18f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Android,
-                                    contentDescription = "APK",
-                                    tint = Color(0xFF6B8F78),
-                                    modifier = Modifier.size(20.dp),
+                                    imageVector = Icons.Default.OpenInBrowser,
+                                    contentDescription = "GitHub Artifact",
+                                    tint = OrqenSemanticColors.Success,
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    text = apkFile.name,
-                                    fontSize = 12.5.sp,
+                                    text = "ลิงก์ดาวน์โหลด APK (GitHub Artifact)",
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "$apkSizeMb · พร้อมติดตั้งลงเครื่องทันที",
-                                    fontSize = 10.5.sp,
-                                    color = Color(0xFF6B8F78),
+                                    text = "เปิดผ่านเบราว์เซอร์ (หากเป็น Repo ส่วนตัว GitHub อาจให้ลงชื่อเข้าใช้ก่อน)",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Button(
-                                onClick = { onInstallApk(apkPath) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6B8F78)),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Default.Android, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                                Spacer(Modifier.width(5.dp))
-                                Text("ติดตั้งทันที", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
-                            }
-                            if (onDownloadApk != null) {
-                                Button(
-                                    onClick = { onDownloadApk(apkPath) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3A3A3A)),
-                                    shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                                    Spacer(Modifier.width(5.dp))
-                                    Text("ดาวน์โหลด", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+                        Button(
+                            onClick = {
+                                if (onOpenArtifactUrl != null) {
+                                    onOpenArtifactUrl(artifactBrowserUrl)
+                                } else {
+                                    runCatching { uriHandler.openUri(artifactBrowserUrl) }
                                 }
-                            }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = OrqenSemanticColors.Success),
+                            shape = OrqenShapes.IconMedium,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }

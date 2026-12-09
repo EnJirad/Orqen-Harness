@@ -233,7 +233,7 @@ fun TeamWorkspaceScreen(
     onDismissGitPushAuthPrompt: () -> Unit = {},
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
-    onInstallApk: (String) -> Unit = {},
+    onOpenArtifactUrl: (String) -> Unit = {},
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
     apkDeliveryState: ApkDeliveryUiState? = null,
     onRetryApkDelivery: (() -> Unit)? = null,
@@ -404,16 +404,6 @@ fun TeamWorkspaceScreen(
     }
 
     val teamKeyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var pendingChatApkDownloadPath by remember { mutableStateOf<String?>(null) }
-    val chatApkDownloadLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive"),
-    ) { destUri ->
-        val src = pendingChatApkDownloadPath
-        pendingChatApkDownloadPath = null
-        if (destUri != null && !src.isNullOrBlank()) {
-            onSaveAbsoluteFileCopy(src, destUri)
-        }
-    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -574,11 +564,7 @@ fun TeamWorkspaceScreen(
                         parallelSwarmEnabled = parallelSwarmEnabled,
                         onToggleParallelSwarm = onToggleParallelSwarm,
                         onPushToGit = onPushToGit,
-                        onInstallApk = onInstallApk,
-                        onDownloadApk = { apkPath ->
-                            pendingChatApkDownloadPath = apkPath
-                            chatApkDownloadLauncher.launch(File(apkPath).name.ifBlank { "app-debug.apk" })
-                        },
+                        onOpenArtifactUrl = onOpenArtifactUrl,
                         apkDeliveryState = apkDeliveryState,
                         onRetryApkDelivery = onRetryApkDelivery,
                         onDismissApkDelivery = onDismissApkDelivery,
@@ -619,7 +605,8 @@ fun TeamWorkspaceScreen(
                     onPushToGit = onPushToGit,
                     onCommitLocalCheckpoint = onCommitLocalCheckpoint,
                     onSafePullFromGit = onSafePullFromGit,
-                    onInstallApk = onInstallApk,
+                    onOpenArtifactUrl = onOpenArtifactUrl,
+                    apkDeliveryState = apkDeliveryState,
                     onSaveAbsoluteFileCopy = onSaveAbsoluteFileCopy,
                     onUploadFiles = onUploadTeamFiles,
                     onCreateFolder = onCreateTeamFolder,
@@ -796,7 +783,8 @@ private fun TeamFilesTab(
     onPushToGit: (gitUrl: String?) -> Unit = {},
     onCommitLocalCheckpoint: (message: String, onDone: (String) -> Unit) -> Unit = { _, onDone -> onDone("Commit handler not configured") },
     onSafePullFromGit: (onDone: (String) -> Unit) -> Unit = { onDone -> onDone("Pull handler not configured") },
-    onInstallApk: (String) -> Unit = {},
+    onOpenArtifactUrl: (String) -> Unit = {},
+    apkDeliveryState: ApkDeliveryUiState? = null,
     onSaveAbsoluteFileCopy: (sourcePath: String, destUri: Uri) -> Unit = { _, _ -> },
     onUploadFiles: (parentRelPath: String, uris: List<Uri>, onDone: () -> Unit) -> Unit = { _, _, _ -> },
     onCreateFolder: (parentRelPath: String, folderName: String, onDone: () -> Unit) -> Unit = { _, _, _ -> },
@@ -1370,6 +1358,8 @@ private fun TeamFilesTab(
                 if (isApkFile) {
                     val apkBytes = activeEditor?.latestDiskVersion?.sizeBytes ?: 0L
                     val sizeMb = String.format(java.util.Locale.US, "%.1f MB", apkBytes / (1024.0 * 1024.0))
+                    val safeArtifactUrl = apkDeliveryState?.artifactDownloadUrl
+                        ?.takeIf { com.jarves.mh.multiagent.engine.ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -1385,15 +1375,24 @@ private fun TeamFilesTab(
                                 Icon(Icons.Default.Android, contentDescription = "APK", tint = OrqenSemanticColors.Success, modifier = Modifier.size(48.dp))
                                 Text(currentFile.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, textAlign = TextAlign.Center)
                                 Text("$sizeMb · Android Package (APK)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Button(
-                                    onClick = { onInstallApk(currentFile.absolutePath) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = OrqenSemanticColors.Success),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Default.Android, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("ติดตั้ง APK ทันที", fontWeight = FontWeight.Bold, color = Color.White)
+                                if (safeArtifactUrl != null) {
+                                    Button(
+                                        onClick = { onOpenArtifactUrl(safeArtifactUrl) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = OrqenSemanticColors.Success),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH, fontWeight = FontWeight.Bold, color = Color.White)
+                                    }
+                                } else {
+                                    Text(
+                                        text = "ดาวน์โหลด APK จากหน้า GitHub Actions Artifact ผ่านเบราว์เซอร์หลังการบิลด์เสร็จสมบูรณ์",
+                                        fontSize = 11.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
                                 }
                                 Button(
                                     onClick = {
@@ -1406,7 +1405,7 @@ private fun TeamFilesTab(
                                 ) {
                                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color.White)
                                     Spacer(Modifier.width(8.dp))
-                                    Text("ดาวน์โหลด / บันทึก APK", fontWeight = FontWeight.Bold, color = Color.White)
+                                    Text("บันทึกไฟล์สำเนา", fontWeight = FontWeight.Bold, color = Color.White)
                                 }
                             }
                         }
@@ -1702,28 +1701,25 @@ private fun TeamFilesTab(
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val safeDeliverableArtifactUrl = apkDeliveryState?.artifactDownloadUrl
+                        ?.takeIf { com.jarves.mh.multiagent.engine.ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
+                    if (safeDeliverableArtifactUrl != null) {
+                        AssistChip(
+                            onClick = { onOpenArtifactUrl(safeDeliverableArtifactUrl) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = OrqenSemanticColors.Success,
+                                )
+                            },
+                            label = { Text(APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH, fontSize = 11.sp) },
+                        )
+                    }
                     deliverables.forEach { del ->
                         val rel = WorkspaceFileTreeLoader.resolveRelativePath(workspaceDir, del)
                         val isApk = del.extension.equals("apk", ignoreCase = true)
-                        AssistChip(
-                            onClick = {
-                                if (isApk) {
-                                    onInstallApk(del.absolutePath)
-                                } else {
-                                    pendingDownloadSingleRelPath = rel
-                                    saveSingleFileLauncher.launch(del.name)
-                                }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    if (isApk) Icons.Default.Android else Icons.Default.Download,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = if (isApk) OrqenSemanticColors.Success else PocketOrange,
-                                )
-                            },
-                            label = { Text(if (isApk) "ติดตั้ง ${del.name}" else del.name, fontSize = 11.sp) },
-                        )
                         if (isApk) {
                             AssistChip(
                                 onClick = {
@@ -1739,7 +1735,23 @@ private fun TeamFilesTab(
                                         tint = PocketOrange,
                                     )
                                 },
-                                label = { Text("ดาวน์โหลด ${del.name}", fontSize = 11.sp) },
+                                label = { Text("บันทึก ${del.name}", fontSize = 11.sp) },
+                            )
+                        } else {
+                            AssistChip(
+                                onClick = {
+                                    pendingDownloadSingleRelPath = rel
+                                    saveSingleFileLauncher.launch(del.name)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = PocketOrange,
+                                    )
+                                },
+                                label = { Text(del.name, fontSize = 11.sp) },
                             )
                         }
                     }

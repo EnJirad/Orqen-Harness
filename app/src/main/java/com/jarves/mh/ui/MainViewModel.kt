@@ -10565,7 +10565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val lower = summary.lowercase()
         val shortDetail = when {
-            lower.contains("apk") -> if (isThai) "ทำงานสำเร็จ · พร้อมติดตั้ง APK" else "Completed · APK ready to install"
+            lower.contains("apk") -> if (isThai) "ทำงานสำเร็จ · พร้อมเปิดหน้าดาวน์โหลด APK" else "Completed · APK download page ready"
             lower.contains("preview") -> if (isThai) "ทำงานสำเร็จ · พร้อมเปิดดู Preview" else "Completed · Preview ready"
             summary.trim().length in 1..52 -> summary.trim()
             else -> if (isThai) "ทำงานสำเร็จแล้ว" else "Task completed"
@@ -11232,29 +11232,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun installTeamApk(apkPath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val apkFile = File(apkPath)
-            if (!apkFile.isFile || apkFile.length() <= 0L) {
-                withContext(Dispatchers.Main) {
-                    _state.update { it.copy(toastMessage = "ไม่พบไฟล์ APK: ${apkFile.name}") }
-                }
-                return@launch
-            }
-            withContext(Dispatchers.Main) {
-                _state.update { it.copy(toastMessage = "กำลังเตรียมติดตั้ง ${apkFile.name}…") }
-            }
-            runCatching {
-                com.jarves.mh.runtime.AndroidAppInstaller.install(
-                    context = getApplication(),
-                    apk = apkFile,
-                    launchAfterInstall = true,
+    /**
+     * Opens a verified, token-free GitHub Actions Artifact page in the external browser.
+     * Fails closed for any non-GitHub URL or URL containing embedded credentials/tokens.
+     */
+    fun openApkArtifactPage(url: String) {
+        val opened = com.jarves.mh.multiagent.ui.openGitHubArtifactInBrowser(
+            context = getApplication(),
+            url = url,
+        )
+        if (!opened) {
+            _state.update {
+                it.copy(
+                    toastMessage = if (isThaiUiLanguage()) {
+                        "ไม่สามารถเปิดหน้าดาวน์โหลด APK บนเบราว์เซอร์ได้ (ลิงก์ไม่ปลอดภัยหรือไม่พบเบราว์เซอร์)"
+                    } else {
+                        "Unable to open APK download page in browser (invalid URL or no browser available)"
+                    },
                 )
-            }.onFailure { err ->
-                android.util.Log.e("OrqenMainViewModel", "Failed to install team APK: $apkPath", err)
-                withContext(Dispatchers.Main) {
-                    _state.update { it.copy(toastMessage = "ไม่สามารถเปิดติดตั้ง APK ได้: ${err.message?.take(120) ?: err.javaClass.simpleName}") }
-                }
             }
         }
     }

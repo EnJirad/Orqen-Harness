@@ -131,6 +131,7 @@ import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Preview
@@ -502,6 +503,7 @@ fun PocketDevApp(viewModel: MainViewModel = viewModel()) {
             onOpenAttachment = viewModel::openChatAttachment,
             onBuildAndRunAndroid = viewModel::buildAndRunAndroidApp,
             onAndroidAction = viewModel::performAndroidAction,
+            onOpenArtifactUrl = viewModel::openApkArtifactPage,
             onRefreshAndroidDashboard = viewModel::refreshAndroidDashboard,
             onShareAndroidApk = viewModel::shareAndroidApk,
             onSaveAndroidApk = viewModel::saveAndroidApk,
@@ -2879,7 +2881,7 @@ private fun RootScreenHost(
                                 onDismissGitPushAuthPrompt = viewModel::dismissTeamGitPushAuthPrompt,
                                 onCommitLocalCheckpoint = viewModel::commitTeamProjectLocally,
                                 onSafePullFromGit = viewModel::safePullTeamProjectFromGit,
-                                onInstallApk = viewModel::installTeamApk,
+                                onOpenArtifactUrl = viewModel::openApkArtifactPage,
                                 onSaveAbsoluteFileCopy = viewModel::saveAbsoluteFileCopy,
                                 apkDeliveryState = state.teamApkDeliveryState,
                                 onRetryApkDelivery = viewModel::retryTeamApkDelivery,
@@ -3089,7 +3091,10 @@ private fun RootScreenHost(
                                 parallelSwarmEnabled = state.teamParallelSwarmEnabled,
                                 onToggleParallelSwarm = viewModel::setTeamParallelSwarmEnabled,
                                 onPushToGit = { url -> viewModel.pushTeamProjectToGit(gitUrl = url) },
-                                onInstallApk = viewModel::installTeamApk,
+                                onOpenArtifactUrl = viewModel::openApkArtifactPage,
+                                apkDeliveryState = state.teamApkDeliveryState,
+                                onRetryApkDelivery = viewModel::retryTeamApkDelivery,
+                                onDismissApkDelivery = viewModel::dismissTeamApkDelivery,
                                 onStartImplementation = {
                                     viewModel.postTeamChatMessage(
                                         text = "Start building this based on our finalized discussion.",
@@ -5325,6 +5330,7 @@ private fun WorkspaceScreen(
     onOpenAttachment: (ChatAttachment) -> Unit,
     onBuildAndRunAndroid: () -> Unit,
     onAndroidAction: (AndroidAction) -> Unit,
+    onOpenArtifactUrl: (String) -> Unit = {},
     onRefreshAndroidDashboard: () -> Unit,
     onShareAndroidApk: () -> Unit,
     onSaveAndroidApk: (Uri) -> Unit,
@@ -5384,7 +5390,6 @@ private fun WorkspaceScreen(
     val context = LocalContext.current
     val isAndroidProject = state.androidProjectDetected
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var pendingAndroidAction by remember { mutableStateOf<AndroidAction?>(null) }
     var exportSelection by remember(state.activeProject?.id) { mutableStateOf(ExportSelection()) }
     var exportSelectionMode by remember(state.activeProject?.id) { mutableStateOf(false) }
     val exportProjectLauncher = rememberLauncherForActivityResult(
@@ -5419,17 +5424,6 @@ private fun WorkspaceScreen(
             val uri = pendingPhotoUri?.let(Uri::parse)
             pendingPhotoUri = null
             if (saved && uri != null) onAddAttachments(listOf(uri))
-        },
-    )
-    val unknownAppsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-        onResult = {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()) {
-                pendingAndroidAction?.let(onAndroidAction)
-            } else {
-                Toast.makeText(context, context.getString(R.string.ws_allow_app_installs), Toast.LENGTH_LONG).show()
-            }
-            pendingAndroidAction = null
         },
     )
     val saveApkLauncher = rememberLauncherForActivityResult(
@@ -5482,13 +5476,12 @@ private fun WorkspaceScreen(
     var showAndroidBuild by rememberSaveable { mutableStateOf(false) }
     val activeChat = state.projectChats.firstOrNull { it.id == state.activeChatId }
     val requestAndroidAction: (AndroidAction) -> Unit = { action ->
-        val mayInstall = action in setOf(AndroidAction.INSTALL, AndroidAction.RUN, AndroidAction.BUILD_AND_RUN)
-        if (mayInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-            pendingAndroidAction = action
-            unknownAppsLauncher.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
-        } else {
-            onAndroidAction(action)
+        // Build window no longer installs APKs inside the app; build actions trigger CI/build only.
+        val normalizedAction = when (action) {
+            AndroidAction.INSTALL, AndroidAction.BUILD_AND_RUN -> AndroidAction.BUILD
+            else -> action
         }
+        onAndroidAction(normalizedAction)
     }
 
     LaunchedEffect(state.projectExportSucceededAtMillis) {
@@ -5503,6 +5496,7 @@ private fun WorkspaceScreen(
             state = state,
             onClose = { onStopAndroidLogcat(); showAndroidBuild = false },
             onAction = requestAndroidAction,
+            onOpenArtifactUrl = onOpenArtifactUrl,
             onCancelBuild = onCancelAndroidBuild,
             onRefresh = onRefreshAndroidDashboard,
             onInstallTools = onInstallAndroidTools,
@@ -5883,6 +5877,7 @@ private fun AndroidDashboardScreen(
     state: AppUiState,
     onClose: () -> Unit,
     onAction: (AndroidAction) -> Unit,
+    onOpenArtifactUrl: (String) -> Unit = {},
     onCancelBuild: () -> Unit,
     onRefresh: () -> Unit,
     onInstallTools: () -> Unit,
@@ -5939,12 +5934,6 @@ private fun AndroidDashboardScreen(
                             )
                             if (state.androidApkInfo != null) {
                                 HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.install)) },
-                                    leadingIcon = { Icon(Icons.Default.InstallMobile, null) },
-                                    enabled = !state.androidBuildRunning,
-                                    onClick = { showBuildMenu = false; onAction(AndroidAction.INSTALL) },
-                                )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.share)) },
                                     leadingIcon = { Icon(Icons.Default.Share, null) },
@@ -6003,6 +5992,7 @@ private fun AndroidDashboardScreen(
                     showRawLog = showRawLog,
                     onToggleRawLog = { showRawLog = !showRawLog },
                     onAction = onAction,
+                    onOpenArtifactUrl = onOpenArtifactUrl,
                     onCancelBuild = onCancelBuild,
                     onInstallTools = onInstallTools,
                     onOpenIssue = onOpenIssue,
@@ -6060,28 +6050,31 @@ private fun AndroidDashboardScreen(
                             }
                         }
                         item {
+                            val safeBuildArtifactUrl = (state.androidBuildArtifactUrl ?: state.teamApkDeliveryState.artifactDownloadUrl)
+                                ?.takeIf { com.jarves.mh.multiagent.engine.ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (safeBuildArtifactUrl != null && !state.androidBuildRunning) {
+                                    Button(
+                                        onClick = { onOpenArtifactUrl(safeBuildArtifactUrl) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = PocketGreen),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(Icons.Default.OpenInBrowser, null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(com.jarves.mh.multiagent.ui.APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
+                                    Button(
                                         onClick = { onAction(AndroidAction.BUILD) },
-                                        enabled = !state.androidBuildRunning && DevStack.ANDROID in state.installedDevStacks,
+                                        enabled = !state.androidBuildRunning && (state.buildApkOnGitHub || DevStack.ANDROID in state.installedDevStacks),
                                         modifier = Modifier.weight(1f),
                                     ) { Icon(Icons.Default.Build, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.build)) }
                                     OutlinedButton(
-                                        onClick = { onAction(AndroidAction.INSTALL) }, enabled = !state.androidBuildRunning && state.androidApkInfo != null,
-                                        modifier = Modifier.weight(1f),
-                                    ) { Icon(Icons.Default.InstallMobile, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.install)) }
-                                }
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = { onAction(AndroidAction.RUN) }, enabled = !state.androidBuildRunning && state.androidApkInfo != null,
-                                        modifier = Modifier.weight(1f),
-                                    ) { Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.run)) }
-                                    Button(
-                                        onClick = { onAction(AndroidAction.BUILD_AND_RUN) },
+                                        onClick = { onAction(AndroidAction.CLEAN) },
                                         enabled = !state.androidBuildRunning && DevStack.ANDROID in state.installedDevStacks,
                                         modifier = Modifier.weight(1f),
-                                    ) { Icon(Icons.Default.Launch, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.build_and_run)) }
+                                    ) { Icon(Icons.Default.Delete, null); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.clean_project)) }
                                 }
                                 if (state.androidBuildRunning) {
                                     OutlinedButton(onClick = onCancelBuild, modifier = Modifier.fillMaxWidth()) {
@@ -6250,38 +6243,31 @@ private fun ProfessionalAndroidOverview(
     showRawLog: Boolean,
     onToggleRawLog: () -> Unit,
     onAction: (AndroidAction) -> Unit,
+    onOpenArtifactUrl: (String) -> Unit = {},
     onCancelBuild: () -> Unit,
     onInstallTools: () -> Unit,
     onOpenIssue: (AndroidBuildIssue) -> Unit,
 ) {
     val apk = state.androidApkInfo
-    val toolsInstalled = DevStack.ANDROID in state.installedDevStacks
-    val primaryAction = when {
-        apk == null -> AndroidAction.BUILD
-        apk.stale -> AndroidAction.BUILD_AND_RUN
-        apk.installedMatches -> AndroidAction.RUN
-        else -> AndroidAction.INSTALL
-    }
-    val primaryLabel = when (primaryAction) {
-        AndroidAction.BUILD -> R.string.build
-        AndroidAction.INSTALL -> R.string.install
-        AndroidAction.RUN -> R.string.run_app
-        else -> R.string.build_and_run
-    }
+    val safeArtifactUrl = (state.androidBuildArtifactUrl ?: state.teamApkDeliveryState.artifactDownloadUrl)
+        ?.takeIf { com.jarves.mh.multiagent.engine.ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
+    val toolsInstalled = state.buildApkOnGitHub || DevStack.ANDROID in state.installedDevStacks
+    val primaryAction = AndroidAction.BUILD
+    val primaryLabel = R.string.build
     val statusTitle = when {
         state.androidBuildRunning -> androidStageLabel(state.androidBuildStage)
         state.androidBuildStage == AndroidBuildStage.FAILED -> stringResource(R.string.android_build_failed_title)
+        safeArtifactUrl != null -> "ลิงก์ดาวน์โหลด APK พร้อมแล้ว"
         apk == null -> stringResource(R.string.android_ready_to_build)
         apk.stale -> stringResource(R.string.android_ready_to_rebuild)
-        apk.installedMatches -> stringResource(R.string.android_ready_to_run)
-        else -> stringResource(R.string.android_ready_to_install)
+        else -> stringResource(R.string.android_ready_to_build)
     }
     val statusDescription = when {
         state.androidBuildRunning -> state.androidBuildMessage ?: androidStageLabel(state.androidBuildStage)
+        safeArtifactUrl != null -> "กดปุ่มด้านล่างเพื่อเปิดหน้า GitHub Artifact ผ่านเบราว์เซอร์ (หากเป็น Repo ส่วนตัว GitHub อาจให้ลงชื่อเข้าใช้ก่อน)"
         apk == null -> stringResource(R.string.android_no_apk_description)
         apk.stale -> stringResource(R.string.android_source_changed_short)
-        apk.installedMatches -> stringResource(R.string.android_build_current_installed)
-        else -> stringResource(R.string.android_build_current_not_installed)
+        else -> state.androidBuildMessage ?: stringResource(R.string.android_no_apk_description)
     }
     val elapsedSeconds = state.androidBuildStartedAtMillis?.let { start ->
         if (state.androidBuildRunning) liveElapsedSeconds?.toLong()
@@ -6373,12 +6359,25 @@ private fun ProfessionalAndroidOverview(
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.cancel_operation))
                         }
+                    } else if (safeArtifactUrl != null) {
+                        Button(
+                            onClick = { onOpenArtifactUrl(safeArtifactUrl) },
+                            colors = ButtonDefaults.buttonColors(containerColor = PocketGreen),
+                            modifier = Modifier.fillMaxWidth().height(56.dp),
+                        ) {
+                            Icon(Icons.Default.OpenInBrowser, null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(com.jarves.mh.multiagent.ui.APK_DOWNLOAD_PAGE_BUTTON_LABEL_TH, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = { onAction(AndroidAction.FORCE_BUILD) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                            Text(stringResource(R.string.android_build_again))
+                        }
                     } else {
                         Button(
                             onClick = { onAction(primaryAction) },
                             modifier = Modifier.fillMaxWidth().height(56.dp),
                         ) {
-                            Icon(Icons.Default.PlayArrow, null)
+                            Icon(Icons.Default.Build, null)
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(primaryLabel), fontWeight = FontWeight.SemiBold)
                         }
