@@ -93,4 +93,68 @@ class VerificationLedgerTest {
         assertEquals(LedgerStatus.UNKNOWN, ExecutionStallDetector.evaluate(false, 0, 0, 0).state)
         assertEquals(LedgerStatus.UNKNOWN, ExecutionStallDetector.evaluate(true, 1, 1, 2 * 60 * 60 * 1000L).state)
     }
+
+    @Test
+    fun compactEvidenceDeduplicatesByStepAndHead() {
+        val (ledger, _) = ledger("compact-one-line")
+        val row = CompactLedgerRow(
+            step = "step-1726dce7",
+            verdict = "REVIEW_APPROVED",
+            headSha = "e69b92320cbd",
+            runId = "48346040548",
+            exitCode = 0,
+            artifactSha = "sha256:56d7272d803a",
+        )
+        ledger.recordCompactEvidence(row, nowMillis = 1000L)
+        ledger.recordCompactEvidence(row, nowMillis = 2000L)
+        val entries = ledger.read()
+        assertEquals(1, entries.size)
+        val entry = entries.values.single()
+        assertEquals(LedgerStatus.PASSED, entry.status)
+        assertEquals(0, entry.exitCode)
+        assertEquals(
+            "step-1726dce7 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a",
+            entry.summary,
+        )
+    }
+
+    @Test
+    fun rollUpByPartAndArchiveCapsActiveLedgerAndWritesHistoryOutsideRepo() {
+        val repoDir = File(System.getProperty("java.io.tmpdir"), "orqen-ledger-rollup-repo").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val externalArchive = File(System.getProperty("java.io.tmpdir"), "orqen-ledger-rollup-archive").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val ledgerFile = File(repoDir, ".orqen/verification-ledger.tsv")
+        val ledger = VerificationLedger(ledgerFile, maxEntries = 50, archiveDir = externalArchive)
+
+        for (i in 1..25) {
+            ledger.record(
+                LedgerEntry(
+                    key = ledger.entryKey("sha-$i", "./gradlew testOnlineDebugUnitTest"),
+                    status = LedgerStatus.PASSED,
+                    exitCode = 0,
+                    startedAtMillis = i * 1000L,
+                    completedAtMillis = i * 1000L + 500L,
+                    summary = "exit 0",
+                    executionId = "part-${(i % 3) + 1}:step-$i",
+                ),
+            )
+        }
+        assertEquals(25, ledger.read().size)
+
+        val result = ledger.rollUpByPartAndArchive(maxActiveEntries = 2, externalArchiveDir = externalArchive)
+        assertEquals(2, result.keptEntries)
+        assertEquals(23, result.archivedEntries)
+        assertNotNull(result.archiveFile)
+        assertTrue(result.archiveFile!!.isFile)
+        assertFalse(
+            "archive file must live outside the repo directory",
+            result.archiveFile!!.canonicalPath.startsWith(repoDir.canonicalPath),
+        )
+        assertEquals(2, ledger.read().size)
+    }
 }

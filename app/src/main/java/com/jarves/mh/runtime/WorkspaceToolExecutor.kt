@@ -1041,26 +1041,28 @@ class WorkspaceToolExecutor(
                         timedOut = res.timedOut,
                     )
                 } else null
-                runCatching {
-                    ledger?.record(
-                        LedgerEntry(
-                            key = ledger.entryKey(workspaceRevision, cmd),
-                            status = when {
-                                res.timedOut -> LedgerStatus.FAILED
-                                res.exitCode == 0 -> LedgerStatus.PASSED
-                                else -> LedgerStatus.FAILED
-                            },
-                            exitCode = res.exitCode,
-                            startedAtMillis = res.startedAtMs,
-                            completedAtMillis = res.completedAtMs,
-                            summary = when {
-                                res.timedOut -> "timed out; incomplete"
-                                res.exitCode == 0 -> "exit 0"
-                                else -> "exit ${res.exitCode}"
-                            },
-                            executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}",
-                        ),
-                    )
+                if (isTest || isBuild) {
+                    runCatching {
+                        ledger?.record(
+                            LedgerEntry(
+                                key = ledger.entryKey(workspaceRevision, cmd),
+                                status = when {
+                                    res.timedOut -> LedgerStatus.FAILED
+                                    res.exitCode == 0 -> LedgerStatus.PASSED
+                                    else -> LedgerStatus.FAILED
+                                },
+                                exitCode = res.exitCode,
+                                startedAtMillis = res.startedAtMs,
+                                completedAtMillis = res.completedAtMs,
+                                summary = when {
+                                    res.timedOut -> "timed out; incomplete"
+                                    res.exitCode == 0 -> "exit 0"
+                                    else -> "exit ${res.exitCode}"
+                                },
+                                executionId = "${taskId.orEmpty()}:${stepId.orEmpty()}",
+                            ),
+                        )
+                    }
                 }
                 // SIVE Gate E: record which revision this build actually came from, so a later
                 // verification never has to guess from a timestamp.

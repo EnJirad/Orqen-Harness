@@ -418,4 +418,25 @@ class ReviewProtocolTest {
         assertFalse(decision.approved)
         assertEquals(ReviewStatus.TIMEOUT, decision.status)
     }
+
+    @Test
+    fun compactOneLinePipeVerdictRowsApproveAndFailClosedOnFailures() {
+        val canonical = "step-1726dce7 | REVIEW_APPROVED | e69b9232 | 48346040548 | 0 | sha256:56d7272d803a2940"
+        assertTrue("canonical 1-line pipe verdict must approve", ReviewProtocol.parse(canonical).approved)
+
+        val round6Backticked = "`e69b9232…|step-1726dce7 round6 independent review: run 48346040548 exit=0 tests=1051/0F/0E utr=sha256:56d7272d...f193 apk=sha256:690148c7...e5b6|PASSED|0|REVIEW_APPROVED|TESTS_PASSED`"
+        assertTrue("round6 pipe-delimited ledger line must approve", ReviewProtocol.parse(round6Backticked).approved)
+
+        val nonZeroExit = "step-1726dce7 | REVIEW_APPROVED | e69b9232 | 48346040548 | 1 | sha256:56d7272d803a2940"
+        assertFalse("non-zero exit code in 1-line row must fail closed", ReviewProtocol.parse(nonZeroExit).approved)
+
+        val failedStatus = "step-1726dce7 | FAILED | e69b9232 | 48346040548 | 0 | REVIEW_APPROVED"
+        assertFalse("FAILED cell in pipe row must fail closed", ReviewProtocol.parse(failedStatus).approved)
+
+        val pipeRejection = "step-1726dce7 | REVIEW_REJECTED | e69b9232 | 48346040548 | 1 | sha256:56d7272d\nREVIEW_APPROVED"
+        assertFalse("pipe-delimited REVIEW_REJECTED must beat approval", ReviewProtocol.parse(pipeRejection).approved)
+
+        val pipeProse = "notes | the reviewer said REVIEW_APPROVED would be needed | end"
+        assertFalse("prose mention inside pipe row must not approve", ReviewProtocol.parse(pipeProse).approved)
+    }
 }

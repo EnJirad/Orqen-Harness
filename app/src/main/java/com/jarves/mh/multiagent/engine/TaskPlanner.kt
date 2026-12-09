@@ -170,10 +170,13 @@ class DynamicTeamPlanCompiler {
                 title = "Part ${part.partNumber} Review & QA: ${part.title}",
                 description = buildString {
                     appendLine("Independently inspect changed files for Part ${part.partNumber} (${part.partId}) against `${part.specRelativePath}`.")
+                    if (part.testCommand.isNotBlank()) {
+                        appendLine("Canonical test command: `${part.testCommand}`")
+                    }
                     if (isGitHubOnlyCi) {
                         appendLine("GITHUB-ONLY CI MODE IS ENABLED: Do NOT run local `gradle` or `./gradlew` on this device.")
                         appendLine("Commit and push the changes to GitHub so ALL unit tests and APK builds run exclusively on GitHub Actions. Inspect GitHub Actions run status/logs for any errors.")
-                        appendLine("Emit `REVIEW_APPROVED` after inspecting the actual code changes and verifying GitHub Actions CI (or `REVIEW_REJECTED: <specific code/CI defects>` if real defects exist — never reject merely because local Gradle is disabled).")
+                        appendLine("Emit `REVIEW_APPROVED` on a standalone line (plus 1-line evidence `step | verdict | HEAD | runId | exitCode | artifactSha`) after inspecting the actual code changes and verifying GitHub Actions CI (or `REVIEW_REJECTED: <specific code/CI defects>` if real defects exist — never reject merely because local Gradle is disabled).")
                     } else {
                         appendLine("Execute actual test commands via `run_command` (and build verification if required). Real exitCode=0 evidence is mandatory.")
                         appendLine("Emit `REVIEW_APPROVED` only after inspecting real changes and confirming tests pass, or `REVIEW_REJECTED: <specific defects>`.")

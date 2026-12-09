@@ -122,6 +122,14 @@ object ReviewProtocol {
         RegexOption.IGNORE_CASE,
     )
 
+    private val PIPE_FAILING_CELL = Regex(
+        """^(?:FAILED|FAIL|TESTS_FAILED|BUILD_FAILED|ERROR|TIMEOUT|CANCELLED|BLOCKED|REVIEW_REJECTED|CHANGES_REQUESTED|exit(?:Code)?=[1-9]\d*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PIPE_PURE_APPROVAL_CELL = Regex(
+        """^(?:(?:verdict|status|outcome)\s*[:=]\s*)?REVIEW_APPROVED(?:\s*(?:[/—–,-]|\s)\s*(?:TESTS_PASSED|BUILD_OK))?$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val CLOSING_INLINE_DECORATION = Regex("""^[*`_]+""")
     private val REASON_SEPARATOR = Regex("""^[:—–-]\s*""")
     private val FENCED_BLOCK = Regex("```(?:json)?\\s*(.*?)```", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
@@ -207,6 +215,24 @@ object ReviewProtocol {
         for (lineIdx in lines.indices) {
             val line = lines[lineIdx]
             if (!REJECTED_TOKEN.containsMatchIn(line)) continue
+
+            val trimmed = line.trim()
+            if (trimmed.count { it == '|' } >= 2) {
+                val pipeCells = trimmed.trim('`').split('|').map { it.trim().trim('`', '*', '_', ' ') }
+                for (cell in pipeCells) {
+                    val tokenMatch = REJECTION_VERDICT_PREFIX.find(cell) ?: continue
+                    val afterToken = cell.substring(tokenMatch.range.last + 1).trim()
+                    val rest = afterToken.replace(CLOSING_INLINE_DECORATION, "").trim()
+                    if (REASON_SEPARATOR.containsMatchIn(rest)) {
+                        val inlineReason = rest.replace(REASON_SEPARATOR, "").trim()
+                        if (inlineReason.isNotBlank()) return inlineReason.take(400)
+                        return "Reviewer rejected the work."
+                    }
+                    if (rest.isEmpty() || rest.none { it.isLetterOrDigit() }) {
+                        return "Reviewer rejected the work."
+                    }
+                }
+            }
 
             val candidateOffsets = buildList {
                 add(0)
@@ -337,6 +363,20 @@ object ReviewProtocol {
             val trimmed = line.trim()
             if (trimmed.startsWith("|") && trimmed.count { it == '|' } >= 2) {
                 trimmed.split('|').forEach { cell -> add(cell.trim()) }
+            } else if (trimmed.count { it == '|' } >= 2) {
+                // Compact pipe-delimited 1-line evidence rows such as:
+                //   step | REVIEW_APPROVED | HEAD | runId | 0 | sha256:...
+                //   `e69b9232...|...|PASSED|0|REVIEW_APPROVED|TESTS_PASSED`
+                // Fail closed if any cell reports a failure/non-zero exit, and only credit a cell
+                // that is purely a standalone approval verdict token (never arbitrary prose).
+                val cells = trimmed.trim('`').split('|').map { it.trim().trim('`', '*', '_', ' ') }
+                val hasFailingCell = cells.withIndex().any { (idx, cell) ->
+                    PIPE_FAILING_CELL.matches(cell) ||
+                        (cells.size == 6 && idx == 4 && cell.isNotEmpty() && cell.all { it.isDigit() } && cell.toIntOrNull() != 0)
+                }
+                if (!hasFailingCell) {
+                    cells.filter { PIPE_PURE_APPROVAL_CELL.matches(it) }.forEach { add(it) }
+                }
             }
             SENTENCE_BOUNDARY.split(line).forEach { sentence -> add(sentence) }
         }
