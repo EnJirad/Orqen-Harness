@@ -601,9 +601,9 @@ object ChatHistoryStorageGuard {
         fun skipValue(depth: Int = 0): Boolean {
             if (depth > 64) return false
             skipWhitespace()
-            return when (peek()) {
-                -1 -> false
-                '"'.code -> skipString()
+            when (peek()) {
+                -1 -> return false
+                '"'.code -> return skipString()
                 '{'.code -> {
                     readChar()
                     skipWhitespace()
@@ -648,7 +648,7 @@ object ChatHistoryStorageGuard {
                         }
                     }
                 }
-                else -> readPrimitiveToken() != null
+                else -> return readPrimitiveToken() != null
             }
         }
 
