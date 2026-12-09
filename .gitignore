@@ -69,3 +69,9 @@ dist/update-test/
 
 # Local baseline worktree
 .baseline/
+
+# ORQEN harness transient outputs — must never be committed.
+# Keep only the small manifest / reports in Git; downloaded CI artifacts and
+# per-version plan history snapshots are local working data.
+.orqen/artifacts/
+.orqen/plan/history/
