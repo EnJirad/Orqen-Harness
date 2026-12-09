@@ -37,12 +37,21 @@ class AntigravityBridgeTest {
     }
 
     @Test
+    fun `tool completion preserves exit codes and keeps absent codes unknown`() {
+        fun parse(payload: String) = AntigravityEventParser.parse(
+            """{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":$payload}}""",
+        ) as AntigravityParsedEvent.ToolCompleted
+        assertNull(parse("""{"output":"BUILD SUCCESSFUL"}""").exitCode)
+        assertEquals(7, parse("""{"output":{"exit_code":7}}""").exitCode)
+    }
+
+    @Test
     fun `shows the command from official tool info`() {
         val parsed = AntigravityEventParser.parse(
             """{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"python3 hello.py"}}}}""",
         )
         assertEquals(
-            AntigravityParsedEvent.ToolStarted("Bash", "python3 hello.py"),
+            AntigravityParsedEvent.ToolStarted("Bash", "python3 hello.py", "python3 hello.py"),
             parsed,
         )
     }

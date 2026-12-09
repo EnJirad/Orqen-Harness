@@ -47,6 +47,7 @@ class OrqenTaskDatabaseHelper(
         migrateV6ToV7(db)
         migrateV7ToV8(db)
         migrateV8ToV9(db)
+        migrateV9ToV10(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -80,6 +81,14 @@ class OrqenTaskDatabaseHelper(
             // Non-destructive v8 -> v9: Developer Intelligence & Persistent Experience tables
             migrateV8ToV9(db)
         }
+        if (oldVersion < 10) migrateV9ToV10(db)
+    }
+
+    private fun migrateV9ToV10(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE task_steps ADD COLUMN test_command TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE verification_evidence ADD COLUMN source_revision TEXT")
+        db.execSQL("ALTER TABLE verification_evidence ADD COLUMN run_id TEXT")
+        db.execSQL("ALTER TABLE verification_evidence ADD COLUMN github_repository TEXT")
     }
 
     private fun createV1Schema(db: SQLiteDatabase) {
@@ -942,7 +951,7 @@ class OrqenTaskDatabaseHelper(
 
     companion object {
         const val DATABASE_NAME = "orqen_autonomous_tasks.db"
-        const val DATABASE_VERSION = 9
+        const val DATABASE_VERSION = 10
         private val instances = java.util.concurrent.ConcurrentHashMap<String, OrqenTaskDatabaseHelper>()
 
         /**
@@ -1264,6 +1273,7 @@ class SqliteOrqenTaskStore(
             put("retry_count", step.retryCount)
             put("idempotency_key", step.idempotencyKey)
             put("part_id", step.partId)
+            put("test_command", step.testCommand)
         }
         upsertSafe("task_steps", cv, "step_id = ?", arrayOf(step.stepId))
     }
@@ -1520,6 +1530,9 @@ class SqliteOrqenTaskStore(
             put("evidence_id", evidence.evidenceId)
             put("task_id", evidence.taskId)
             put("part_id", evidence.partId)
+            put("source_revision", evidence.sourceRevision)
+            put("run_id", evidence.runId)
+            put("github_repository", evidence.githubRepository)
             put("step_id", evidence.stepId)
             put("evidence_type", evidence.evidenceType)
             put("command", evidence.command)
@@ -2018,6 +2031,7 @@ class SqliteOrqenTaskStore(
         retryCount = getInt(getColumnIndexOrThrow("retry_count")),
         idempotencyKey = getString(getColumnIndexOrThrow("idempotency_key")),
         partId = getStringOrNull("part_id"),
+        testCommand = getStringOrNull("test_command").orEmpty(),
     )
 
     private fun Cursor.toAgentExecutionEntity() = AgentExecutionEntity(
@@ -2108,6 +2122,9 @@ class SqliteOrqenTaskStore(
         artifactPath = getStringOrNull("artifact_path"),
         artifactSizeBytes = getLongOrNull("artifact_size_bytes") ?: 0L,
         timestampMs = getLong(getColumnIndexOrThrow("timestamp_ms")),
+        sourceRevision = getStringOrNull("source_revision"),
+        runId = getStringOrNull("run_id"),
+        githubRepository = getStringOrNull("github_repository"),
     )
 
     private fun Cursor.toChatDraftEntity() = PersistentChatDraftEntity(

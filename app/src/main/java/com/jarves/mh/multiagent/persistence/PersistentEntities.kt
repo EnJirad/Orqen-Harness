@@ -334,6 +334,7 @@ data class TaskStepEntity(
     val retryCount: Int = 0,
     val idempotencyKey: String = "idem-${UUID.randomUUID().toString().take(12)}",
     val partId: String? = null,
+    val testCommand: String = "",
 )
 
 data class AgentExecutionEntity(
@@ -426,7 +427,7 @@ data class VerificationEvidenceEntity(
     val taskId: String,
     val partId: String? = null,
     val stepId: String,
-    val evidenceType: String, // TEST, BUILD, REVIEW, TOOL
+    val evidenceType: String, // TEST, BUILD, REVIEW, TOOL, CI_TEST, CI_BUILD_TEST
     val command: String = "",
     val workingDir: String = "",
     val exitCode: Int? = null,
@@ -440,6 +441,9 @@ data class VerificationEvidenceEntity(
     val artifactPath: String? = null,
     val artifactSizeBytes: Long = 0L,
     val timestampMs: Long = System.currentTimeMillis(),
+    val sourceRevision: String? = null,
+    val runId: String? = null,
+    val githubRepository: String? = null,
 )
 
 /**

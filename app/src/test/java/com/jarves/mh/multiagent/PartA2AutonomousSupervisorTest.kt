@@ -106,6 +106,63 @@ class PartA2AutonomousSupervisorTest {
         ModelCandidate("provider-qa", "model-qa-v1", setOf("review", "qa", "test"), priority = 9),
     )
 
+    @Test
+    fun matchingCiEvidenceSkipsReviewerAndSurvivesAnotherVerificationAttempt() = runBlocking {
+        val store = InMemoryOrqenTaskStore()
+        val collab = InMemoryCollaborationStore()
+        val (project, workspace) = newProject(store, "ci-reuse")
+        val head = "a".repeat(40)
+        val digest = "sha256:" + "b".repeat(64)
+        val command = "./gradlew testOnlineDebugUnitTest"
+        val row = CompactEvidenceRecord("review-1", "REVIEW_APPROVED", head, "48330643017", 0, digest)
+        File(workspace, ".git").mkdirs()
+        File(workspace, ".git/HEAD").writeText(head)
+        val reports = File(workspace, ".orqen/reports").apply { mkdirs() }
+        File(reports, "part_1_report.md").writeText(row.formatOneLine())
+
+        val task = TaskEntity(projectId = project.projectId, title = "P0", description = "Verify test evidence")
+        val step = TaskStepEntity(
+            stepId = row.step, taskId = task.taskId, sequenceNumber = 1, title = "Review",
+            description = "Review", assignedAgentId = "reviewer", requiresReview = true,
+            partId = "part-1", testCommand = command,
+        )
+        store.upsertTask(task)
+        store.upsertStep(step)
+        val testRuntime = object : AIExecutionRuntime {
+            override suspend fun execute(request: RuntimeExecutionRequest, onProgress: suspend (String) -> Unit): RuntimeExecutionResponse =
+                error("The reviewer must not run for verified evidence")
+            override fun cancel(requestId: String) = true
+            override fun getProviderCapabilities(providerId: String) = RuntimeCapabilities(true, false, false, false)
+        }
+        var metadataRequests = 0
+        val engine = AutonomousSupervisorEngine(
+            taskStore = store, collabStore = collab, runtime = testRuntime,
+            ciMetadataLookup = { _, runId, expectedHead ->
+                metadataRequests++
+                assertEquals(row.runId, runId)
+                assertEquals(head, expectedHead)
+                CiVerificationMetadata(runId, head, "success", "success", command, setOf(digest))
+            },
+        )
+        val input = StepExecutionInput(task, step, DynamicAgentProfile("reviewer", "Reviewer", "QA"), workspace, "", null)
+        val previousMode = com.jarves.mh.runtime.BuildModePolicy.githubOnly
+        com.jarves.mh.runtime.BuildModePolicy.githubOnly = true
+        try {
+            repeat(2) {
+                val output = engine.executeVerificationAware(input) { error("Reviewer or tests invoked again") }
+                assertTrue(output.reviewApproved)
+            }
+        } finally {
+            com.jarves.mh.runtime.BuildModePolicy.githubOnly = previousMode
+        }
+        assertEquals(1, metadataRequests)
+        val evidence = store.listVerificationEvidenceForTask(task.taskId).single()
+        assertEquals(command, evidence.command)
+        assertEquals(0, evidence.exitCode)
+        assertEquals(row.runId, evidence.runId)
+        assertTrue(evidence.stdout.isEmpty())
+    }
+
     // --- 1. Watchdog: Idle Stream Timeout vs Active Tool vs Heartbeat vs Deduplication ---
     @Test
     fun test01_WatchdogDistinguishesToolRunHeartbeatSuspectedStallConfirmedStallAndDeduplicates() {

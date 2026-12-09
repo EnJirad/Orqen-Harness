@@ -87,7 +87,7 @@ object ResultVerifier {
             VerificationMode.TEST_VERIFICATION -> {
                 if (spec.testEvidence.isNotEmpty()) {
                     val lastTest = spec.testEvidence.last()
-                    val passed = lastTest.outcome == TestExecutionOutcome.TESTS_PASSED && lastTest.exitCode == 0
+                    val passed = !lastTest.timedOut && lastTest.outcome == TestExecutionOutcome.TESTS_PASSED && lastTest.exitCode == 0
                     if (passed) {
                         VerificationOutcome(true, spec.mode, "Verified real test execution passed (exit 0): ${lastTest.command}")
                     } else {

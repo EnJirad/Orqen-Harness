@@ -78,6 +78,11 @@ class RuntimeStepExecutionAdapter(
             appendLine(swarmCapabilityDirective)
             appendLine()
             append(input.compactContext)
+            if (input.step.testCommand.isNotBlank()) {
+                appendLine()
+                appendLine("Verification command: `${input.step.testCommand}`")
+                appendLine("Verification scope: Step ${input.step.stepId}, Part ${input.step.partId.orEmpty()}")
+            }
             if (mcpPromptBlock.isNotBlank()) {
                 appendLine()
                 appendLine()
@@ -124,6 +129,7 @@ class RuntimeStepExecutionAdapter(
         val idleLimitMs = stepTimeoutMs.coerceAtLeast(10L)
         val pollIntervalMs = (idleLimitMs / 4L).coerceIn(10L, 2_000L)
 
+        val revisionAtStart = GitRevision.worktreeRevision(input.workspaceDir, GitRevision.readHeadCommit(input.workspaceDir))
         val response = try {
             coroutineScope {
                 val execDeferred = async {
@@ -330,6 +336,17 @@ class RuntimeStepExecutionAdapter(
                     "${followUp.outputText.trim()}\n\n$resultsBlock"
                 } else {
                     "${finalOutputText.trim()}\n\n$resultsBlock"
+                }
+            }
+        }
+
+        // Older runtime adapters may supply typed process results without a revision. Bind
+        // those only when the source stayed unchanged for the entire execution.
+        if (combinedTestEvidence.any { it.sourceRevision == null }) {
+            val revisionAtEnd = GitRevision.worktreeRevision(input.workspaceDir, GitRevision.readHeadCommit(input.workspaceDir))
+            if (revisionAtStart == revisionAtEnd) {
+                combinedTestEvidence = combinedTestEvidence.map {
+                    if (it.sourceRevision == null) it.copy(sourceRevision = revisionAtEnd) else it
                 }
             }
         }

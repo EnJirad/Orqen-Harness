@@ -42,24 +42,6 @@ private val NON_DETERMINISTIC = Regex(
         "pnpm\\s+install|yarn\\s+(add|install)|pip\\s+install|go\\s+get|git\\s+(pull|fetch|clone))\\b",
 )
 
-/**
- * Decisive 1-line verification row stored in the ledger:
- * `step | verdict | HEAD | runId | exitCode | artifactSha`
- */
-data class CompactLedgerRow(
-    val step: String,
-    val verdict: String,
-    val headSha: String,
-    val runId: String,
-    val exitCode: Int,
-    val artifactSha: String,
-) {
-    fun formatOneLine(): String = listOf(step, verdict, headSha, runId, exitCode.toString(), artifactSha)
-        .joinToString(" | ") { it.replace('|', '/').replace('\n', ' ').replace('\t', ' ').trim() }
-
-    fun dedupeKey(): String = "${step.trim()}|${headSha.trim().take(12).lowercase()}"
-}
-
 data class LedgerRollUpResult(
     val keptEntries: Int,
     val archivedEntries: Int,
@@ -81,49 +63,27 @@ class VerificationLedger(
     fun read(): Map<String, LedgerEntry> {
         if (!file.isFile) return emptyMap()
         return runCatching {
-            file.readLines()
-                .mapNotNull(::decode)
-                .associateBy { it.key }
+            readStrict()
         }.getOrDefault(emptyMap())
     }
 
     @Synchronized
     fun record(entry: LedgerEntry) {
-        val entries = read().toMutableMap()
+        val entries = readStrict().toMutableMap()
         entries[entry.key] = entry
         val limit = maxEntries.coerceAtLeast(1)
         if (entries.size > limit) {
             val sorted = entries.values.sortedByDescending { it.completedAtMillis }
             val kept = sorted.take(limit)
             val evicted = sorted.drop(limit)
-            appendToExternalArchive(evicted, archiveDir ?: defaultExternalArchiveDir())
-            writeAtomically(kept)
+            if (appendToExternalArchive(evicted, archiveDir ?: defaultExternalArchiveDir()) != null) {
+                writeAtomically(kept)
+            } else {
+                writeAtomically(entries.values)
+            }
         } else {
             writeAtomically(entries.values)
         }
-    }
-
-    /**
-     * Records a decisive 1-line evidence row (`step | verdict | HEAD | runId | exitCode | artifactSha`)
-     * deduplicated by `(step, HEAD)`.
-     */
-    @Synchronized
-    fun recordCompactEvidence(row: CompactLedgerRow, nowMillis: Long = System.currentTimeMillis()) {
-        val key = entryKey(row.headSha, "evidence:${row.step.trim()}")
-        val passed = row.exitCode == 0 && !row.verdict.contains("REJECT", ignoreCase = true) &&
-            !row.verdict.contains("FAIL", ignoreCase = true)
-        record(
-            LedgerEntry(
-                key = key,
-                status = if (passed) LedgerStatus.PASSED else LedgerStatus.FAILED,
-                exitCode = row.exitCode,
-                startedAtMillis = nowMillis,
-                completedAtMillis = nowMillis,
-                logPath = row.artifactSha.trim(),
-                summary = row.formatOneLine(),
-                executionId = row.step.trim(),
-            ),
-        )
     }
 
     /**
@@ -137,7 +97,7 @@ class VerificationLedger(
         externalArchiveDir: File? = archiveDir ?: defaultExternalArchiveDir(),
     ): LedgerRollUpResult {
         if (!file.isFile) return LedgerRollUpResult(keptEntries = 0, archivedEntries = 0, archiveFile = null)
-        val rawEntries = runCatching { file.readLines().mapNotNull(::decode) }.getOrDefault(emptyList())
+        val rawEntries = file.readLines().filter(String::isNotBlank).map { requireNotNull(decode(it)) }
         if (rawEntries.isEmpty()) return LedgerRollUpResult(keptEntries = 0, archivedEntries = 0, archiveFile = null)
 
         val limit = maxActiveEntries.coerceAtLeast(1)
@@ -158,6 +118,9 @@ class VerificationLedger(
         } else {
             null
         }
+        if (evicted.isNotEmpty() && archivedFile == null) {
+            return LedgerRollUpResult(rawEntries.size, 0, null)
+        }
         writeAtomically(kept)
         return LedgerRollUpResult(
             keptEntries = kept.size,
@@ -176,19 +139,17 @@ class VerificationLedger(
         if (entries.isEmpty()) return null
         return runCatching {
             targetDir.mkdirs()
-            val workspaceTag = (file.parentFile?.parentFile?.name ?: "workspace")
-                .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .take(48)
-            val archiveFile = File(targetDir, "$workspaceTag-verification-ledger-archive.tsv")
-            val text = entries.joinToString("\n", postfix = "\n") { encode(it) }
-            archiveFile.appendText(text)
+            val archiveFile = File(targetDir, "${ledgerHash(file.canonicalPath)}-execution-cache.tsv")
+            val archived = if (archiveFile.exists()) archiveFile.readLines() else emptyList()
+            val lines = (archived + entries.map(::encode)).distinct()
+            atomicLedgerWrite(archiveFile, lines.joinToString("\n", postfix = "\n"))
             archiveFile
         }.getOrNull()
     }
 
     @Synchronized
     fun forget(key: String) {
-        val entries = read().toMutableMap()
+        val entries = readStrict().toMutableMap()
         if (entries.remove(key) != null) writeAtomically(entries.values)
     }
 
@@ -196,7 +157,7 @@ class VerificationLedger(
     @Synchronized
     fun invalidateOtherCommits(currentCommitSha: String?) {
         val prefix = "${currentCommitSha?.trim().orEmpty().ifBlank { "no-commit" }}|"
-        val kept = read().values.filter { it.key.startsWith(prefix) }
+        val kept = readStrict().values.filter { it.key.startsWith(prefix) }
         writeAtomically(kept)
     }
 
@@ -208,19 +169,17 @@ class VerificationLedger(
     ): LedgerEntry? {
         if (!isCacheable(command)) return null
         val entry = read()[entryKey(commitSha, command)] ?: return null
-        if (entry.status != LedgerStatus.PASSED) return null
+        if (entry.status != LedgerStatus.PASSED || entry.exitCode != 0) return null
         if (nowMillis - entry.completedAtMillis > ttlMillis) return null
         return entry
     }
 
+    private fun readStrict(): Map<String, LedgerEntry> =
+        if (!file.exists()) emptyMap()
+        else file.readLines().filter(String::isNotBlank).map { requireNotNull(decode(it)) }.associateBy { it.key }
+
     private fun writeAtomically(entries: Collection<LedgerEntry>) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            val temp = File(file.parentFile, "${file.name}.tmp")
-            temp.writeText(entries.joinToString("\n") { encode(it) })
-            if (file.exists()) file.delete()
-            temp.renameTo(file)
-        }
+        atomicLedgerWrite(file, entries.joinToString("\n", transform = ::encode))
     }
 
     private fun encode(entry: LedgerEntry): String = listOf(
@@ -253,11 +212,80 @@ class VerificationLedger(
     companion object {
         const val DEFAULT_MAX_ENTRIES: Int = 200
 
-        fun forWorkspace(workspaceDir: File): VerificationLedger =
-            VerificationLedger(File(workspaceDir, ".orqen/verification-ledger.tsv"))
+        fun forWorkspace(workspaceDir: File, storage: File): VerificationLedger {
+            val directory = File(storage, ledgerHash(workspaceDir.canonicalPath))
+            val legacy = File(workspaceDir, ".orqen/verification-ledger.tsv")
+            val archive = File(directory, "archive")
+            if (legacy.isFile) runCatching {
+                val original = legacy.readText()
+                val destination = File(archive, "legacy-${ledgerHash(original)}.tsv")
+                if (!destination.isFile) atomicLedgerWrite(destination, original)
+            }
+            return VerificationLedger(File(directory, "execution-cache.tsv"), archiveDir = archive)
+        }
 
         fun defaultExternalArchiveDir(): File =
             File(System.getProperty("java.io.tmpdir"), "orqen-ledger-archive")
+    }
+}
+
+private fun ledgerHash(value: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+
+private fun atomicLedgerWrite(file: File, text: String) {
+    val directory = requireNotNull(file.absoluteFile.parentFile)
+    java.nio.file.Files.createDirectories(directory.toPath())
+    val temp = java.nio.file.Files.createTempFile(directory.toPath(), file.name, ".tmp")
+    try {
+        java.io.FileOutputStream(temp.toFile()).use {
+            it.write(text.toByteArray(Charsets.UTF_8))
+            it.fd.sync()
+        }
+        java.nio.file.Files.move(
+            temp, file.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+    } finally {
+        java.nio.file.Files.deleteIfExists(temp)
+    }
+}
+
+/** The filename encodes Part, Step and verification scope. The record itself has six cells. */
+internal class VerificationEvidenceLedger(
+    storage: File,
+    workspace: File,
+    private val maxActive: Int = VerificationLedger.DEFAULT_MAX_ENTRIES,
+) {
+    private val root = File(storage, ledgerHash(workspace.canonicalPath))
+    private val active = File(root, "evidence")
+    private val archive = File(root, "evidence-archive")
+
+    fun record(part: String, scope: String, row: com.jarves.mh.multiagent.engine.CompactEvidenceRecord) =
+        synchronized(lock) {
+            val file = File(active, "${ledgerHash(listOf(part, row.step, scope).joinToString("\u0000"))}.txt")
+            val content = row.formatOneLine() + "\n"
+            val previous = file.takeIf(File::isFile)?.readText()
+            if (previous != content) {
+                if (previous != null) archive(file, previous)
+                atomicLedgerWrite(file, content)
+            }
+            val overflow = active.listFiles { candidate -> candidate.extension == "txt" && candidate.isFile }
+                .orEmpty().sortedWith(compareByDescending<File> { it == file }.thenByDescending(File::lastModified))
+                .drop(maxActive.coerceAtLeast(1))
+            for (old in overflow) {
+                archive(old, old.readText())
+                java.nio.file.Files.deleteIfExists(old.toPath())
+            }
+        }
+
+    private fun archive(file: File, text: String) {
+        atomicLedgerWrite(File(archive, "${file.nameWithoutExtension}-${ledgerHash(text)}.txt"), text)
+    }
+
+    private companion object {
+        val lock = Any()
     }
 }
 

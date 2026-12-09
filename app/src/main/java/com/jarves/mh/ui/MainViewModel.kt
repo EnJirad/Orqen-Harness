@@ -1131,6 +1131,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             taskStore = orqenTaskStore,
             collabStore = collaborationStore,
             runtime = teamRuntimeAdapter,
+            verificationStorage = File(getApplication<Application>().filesDir, "verification"),
+            ciMetadataLookup = { workspace, runId, head ->
+                com.jarves.mh.runtime.GitHubApkBuildService(gitHubApkShell())
+                    .verificationMetadata(workspace, runId, head)
+            },
             checkpointManager = checkpointManager,
             fileLockManager = fileLockManager,
             livenessMonitor = persistentLivenessMonitor,

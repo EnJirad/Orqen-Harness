@@ -18,56 +18,40 @@ class CompactVerificationEvidenceTest {
     private fun tempWorkspace(prefix: String): File =
         Files.createTempDirectory(prefix).toFile()
 
+    private val head = "a".repeat(40)
+    private val digest = "sha256:" + "b".repeat(64)
+    private val command = "./gradlew testOnlineDebugUnitTest"
+    private val row = CompactEvidenceRecord("step-1", "REVIEW_APPROVED", head, "48330643017", 0, digest)
+    private val metadata = CiVerificationMetadata(
+        row.runId, head, "success", "success", "$command --stacktrace --console=plain", setOf(digest),
+    )
+
     @Test
-    fun oneLineRecordFormatsAndRoundTripsCleanly() {
-        val record = CompactEvidenceRecord(
-            step = "step-1726dce7",
-            verdict = "REVIEW_APPROVED",
-            headSha = "e69b92320cbd",
-            runId = "48346040548",
-            exitCode = 0,
-            artifactSha = "sha256:56d7272d803a",
-        )
-        val line = record.formatOneLine()
-        assertEquals(
-            "step-1726dce7 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a",
-            line,
-        )
-        val parsed = CompactEvidenceParser.parseOneLine(line)
-        assertNotNull(parsed)
-        assertEquals(record.copy(testCommand = ""), parsed)
-        assertTrue(parsed!!.isGreenCiApproval)
-        assertTrue(parsed.matchesHead("e69b92320cbd4a1cb35b78dfed6337cb9cf65ebb"))
-        assertFalse(parsed.matchesHead("deadbeef1234567890"))
+    fun compactEvidenceRequiresTrustedMetadataAndMatchingScope() {
+        assertEquals(row, CompactEvidenceParser.parseOneLine(row.formatOneLine()))
+        assertTrue(CompactEvidenceParser.verify(row, row.step, head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row, "other-step", head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row, row.step, head, "$command --tests Example", metadata))
+        assertFalse(CompactEvidenceParser.verify(row, row.step, head, command, metadata.copy(conclusion = "failure")))
+        assertFalse(CompactEvidenceParser.verify(row, row.step, head, command, metadata.copy(unitTestConclusion = "skipped")))
+        assertFalse(CompactEvidenceParser.verify(row, row.step, head, command, metadata.copy(artifactDigests = emptySet())))
+        assertFalse(CompactEvidenceParser.verify(row.copy(exitCode = 1), row.step, head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row.copy(headSha = head.take(12)), row.step, head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row.copy(headSha = ""), row.step, head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row.copy(artifactSha = digest.take(20)), row.step, head, command, metadata))
+        assertFalse(CompactEvidenceParser.verify(row.copy(verdict = "NOT REVIEW_APPROVED"), row.step, head, command, metadata))
     }
 
     @Test
-    fun extractsGreenCiEvidenceFromVerificationReportAndRejectsStaleHead() {
-        val report = """
-            # Part 2 — Independent Review & Verification (Round 3)
-            - **Verdict:** REVIEW_APPROVED — TESTS_PASSED
-            - **Verification HEAD:** `a30891e6054eefde98b6b01dd7295b15b621d480`
-            - Workflow run **48330643017** (`android-build`, event=push) -> status=completed, conclusion=success
-            - Command: `./gradlew testOnlineDebugUnitTest --stacktrace`
-            - `unit-test-reports` digest `sha256:23a621df49e5b9518a`
-        """.trimIndent()
-
-        val matched = CompactEvidenceParser.extractGreenCiEvidence(
-            text = report,
-            expectedHeadSha = "a30891e6054eefde98b6b01dd7295b15b621d480",
-            defaultStepId = "step-39a46c50",
-        )
-        assertNotNull("green CI report matching HEAD must be accepted", matched)
-        assertEquals("48330643017", matched!!.runId)
-        assertEquals(0, matched.exitCode)
-        assertTrue(matched.artifactSha.startsWith("sha256:23a621df49e5"))
-        assertTrue(matched.testCommand.contains("./gradlew testOnlineDebugUnitTest"))
-
-        val stale = CompactEvidenceParser.extractGreenCiEvidence(
-            text = report,
-            expectedHeadSha = "ffffffff00000000111111112222222233333333",
-        )
-        assertNull("stale report from a different HEAD must fail closed", stale)
+    fun reportCandidatesRequireMatchingPartAndRejectExplicitFailure() {
+        val ws = tempWorkspace("orqen-ci-report")
+        val reports = File(ws, ".orqen/reports").apply { mkdirs() }
+        val report = File(reports, "part_2_verify_round3.md")
+        report.writeText("- `" + row.formatOneLine() + "`")
+        assertEquals(listOf(row), CompactEvidenceParser.reportCandidates(ws, "part-2", row.step, head).toList())
+        assertTrue(CompactEvidenceParser.reportCandidates(ws, "part-1", row.step, head).none())
+        report.appendText("\nTest exitCode=1")
+        assertTrue(CompactEvidenceParser.reportCandidates(ws, "part-2", row.step, head).none())
     }
 
     @Test
@@ -115,12 +99,12 @@ class CompactVerificationEvidenceTest {
                 modifiedFiles = listOf("app/src/main/Test.kt"),
                 reviewerApproved = true,
                 reviewerNotes = "REVIEW_APPROVED",
-                testExitCode = null,
+                testExitCode = 0,
                 testSummary = "No test command recorded",
                 testCommand = "./gradlew testOnlineDebugUnitTest",
                 ciRunId = "48346040548",
-                headCommitSha = "e69b92320cbd",
-                artifactSha = "sha256:56d7272d803a",
+                headCommitSha = head,
+                artifactSha = digest,
                 preVerifiedCiEvidence = true,
             ),
         )
@@ -130,7 +114,7 @@ class CompactVerificationEvidenceTest {
         assertEquals("./gradlew testOnlineDebugUnitTest", result.updatedPart.testCommand)
         val reportText = result.reportFile.readText()
         assertTrue(reportText.contains("./gradlew testOnlineDebugUnitTest"))
-        assertTrue(reportText.contains("part-1 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a"))
+        assertTrue(reportText.contains("part-1 | REVIEW_APPROVED | $head | 48346040548 | 0 | $digest"))
 
         // Explicit build failure must still fail closed even when preVerifiedCiEvidence is set.
         val failedBuild = MultiPartPlanManager.recordPartVerificationAndReport(
@@ -145,8 +129,8 @@ class CompactVerificationEvidenceTest {
                 testSummary = "Passed",
                 buildPassed = false,
                 ciRunId = "48346040548",
-                headCommitSha = "e69b92320cbd",
-                artifactSha = "sha256:56d7272d803a",
+                headCommitSha = head,
+                artifactSha = digest,
                 preVerifiedCiEvidence = true,
             ),
         )
@@ -177,12 +161,15 @@ class CompactVerificationEvidenceTest {
             stepId = step.stepId,
             evidenceType = "REVIEW",
             reviewVerdict = "REVIEW_APPROVED",
-            stdout = "step-1 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a",
+            sourceRevision = head,
+            runId = row.runId,
+            exitCode = 0,
+            artifactPath = digest,
             changedFiles = manyFiles,
         )
         MultiPartPlanManager.syncUnifiedReports(ws, task, listOf(step), listOf(reviewEv))
         val reviewReport = File(ws, MultiPartPlanManager.REVIEW_REPORT_REL_PATH).readText()
-        assertTrue(reviewReport.contains("step-1 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a"))
+        assertTrue(reviewReport.contains("step-1 | REVIEW_APPROVED | $head | ${row.runId} | 0 | $digest"))
         assertTrue("huge changed-file lists must be capped", reviewReport.contains("(+25 more)"))
     }
 }

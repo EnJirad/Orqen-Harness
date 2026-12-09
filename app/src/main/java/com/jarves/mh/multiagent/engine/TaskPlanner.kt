@@ -18,6 +18,7 @@ data class PlannedStep(
     val requiresReview: Boolean = false,
     val idempotencyKey: String = "idem-${UUID.randomUUID().toString().take(12)}",
     val partId: String? = null,
+    val testCommand: String = "",
 )
 
 data class TaskPlan(
@@ -154,6 +155,7 @@ class DynamicTeamPlanCompiler {
                 targetFiles = part.relevantFiles,
                 requiresReview = false,
                 partId = part.partId,
+                testCommand = part.testCommand,
             )
             implStepByPartId[part.partId] = implStepId
             if (!needsReviewStep) {
@@ -196,6 +198,7 @@ class DynamicTeamPlanCompiler {
                 targetFiles = part.relevantFiles,
                 requiresReview = true,
                 partId = part.partId,
+                testCommand = part.testCommand,
             )
             verifyStepByPartId[part.partId] = verifyStepId
         }
@@ -248,6 +251,7 @@ class DynamicTeamPlanCompiler {
                         requiresReview = p.requiresReview,
                         idempotencyKey = p.idempotencyKey,
                         partId = p.partId,
+                        testCommand = p.testCommand,
                     ),
                 )
             }

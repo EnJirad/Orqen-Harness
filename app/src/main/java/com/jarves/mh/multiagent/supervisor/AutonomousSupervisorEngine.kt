@@ -136,6 +136,8 @@ class AutonomousSupervisorEngine(
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
     private val modelProbeExecutor: ModelProbeExecutor? = null,
     private val modelProbeConfig: ModelRecoveryProbeConfig = ModelRecoveryProbeConfig(),
+    private val verificationStorage: File? = null,
+    private val ciMetadataLookup: suspend (File, String, String) -> CiVerificationMetadata? = { _, _, _ -> null },
 ) {
     val registry = AgentRegistry(collabStore)
     val teamManager = AgentTeamManager(collabStore, registry)
@@ -1336,7 +1338,7 @@ class AutonomousSupervisorEngine(
                                             teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                                                 .map(AgentProfileMapper::toDynamicProfile)
                                         },
-                                        priorTestEvidenceLookup = ::priorPassingTestEvidence,
+                                        priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps, workspaceDir) },
                                         onProgress = { _, _, _, prog ->
                                             onStepLifecycleUpdate(
                                                 StepLifecycleUpdate(
@@ -1354,30 +1356,22 @@ class AutonomousSupervisorEngine(
                                             )
                                         },
                                     )
-                                    val out = pAdapter.executeStep(
-                                        StepExecutionInput(
-                                            task = task,
-                                            step = runStep,
-                                            agent = AgentProfileMapper.toDynamicProfile(prof),
-                                            workspaceDir = workspaceDir,
-                                            compactContext = ctx,
-                                            latestCheckpoint = taskStore.getLatestCheckpoint(taskId),
-                                            imageFiles = accessibleImages,
-                                        ),
+                                    val stepInput = StepExecutionInput(
+                                        task = task,
+                                        step = runStep,
+                                        agent = AgentProfileMapper.toDynamicProfile(prof),
+                                        workspaceDir = workspaceDir,
+                                        compactContext = ctx,
+                                        latestCheckpoint = taskStore.getLatestCheckpoint(taskId),
+                                        imageFiles = accessibleImages,
                                     )
+                                    val out = executeVerificationAware(stepInput) { pAdapter.executeStep(stepInput) }
                                     val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
                                     val changed = (out.modifiedFiles + checkpointManager.diffSnapshots(beforeSnap, afterSnap)).distinct()
                                     val hasFailingTest = out.testEvidence.any {
-                                        it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
+                                        !it.passedVerification()
                                     }
-                                    val effectiveParallelSpec = out.verificationSpec?.let { spec ->
-                                        if (spec.mode == VerificationMode.TEST_VERIFICATION && spec.testEvidence.isEmpty() &&
-                                            com.jarves.mh.runtime.BuildModePolicy.githubOnly && out.reviewApproved && !hasFailingTest
-                                        ) {
-                                            null
-                                        } else spec
-                                    }
-                                    val verOutcome = effectiveParallelSpec?.let { ResultVerifier.verify(workspaceDir, out.summary, it) }
+                                    val verOutcome = verifyStepOutput(runStep, out, workspaceDir)
                                     // A review step that rejected the work must not be recorded as a
                                     // completed parallel step: doing so silently discards the rejection
                                     // (no dev fix, no re-review, no REVISION_REQUESTED audit entry) and
@@ -1394,6 +1388,7 @@ class AutonomousSupervisorEngine(
                                     val passed = out.success && !reviewRejected && (verOutcome == null || verOutcome.passed)
                                     persistStepVerificationEvidence(taskId, runStep, out, changed, workspaceDir)
                                     if (passed) {
+                                        updatePartVerification(runStep, out, changed, workspaceDir)
                                         val cp = checkpointManager.buildCheckpoint(taskId, runStep.stepId, workspaceDir, changed, out.summary)
                                         val latestT = taskStore.getTask(taskId) ?: task
                                         taskStore.completeStepTransactionally(
@@ -2002,7 +1997,9 @@ class AutonomousSupervisorEngine(
                     val missing = evaluateCompletionGaps(task, allSteps, workspaceDir, requiredDeliverableFiles)
                     if (missing.isEmpty()) {
                         // Also consult AI Supervisor Advisor (with failover!) for any remaining semantic gaps
-                        val advisorFollowUps = runAdvisorWithFailover(task, allSteps, workspaceDir)
+                        val advisorFollowUps = if (currentCiEvidence(taskId, allSteps, workspaceDir).isNotEmpty()) {
+                            emptyList()
+                        } else runAdvisorWithFailover(task, allSteps, workspaceDir)
                         if (advisorFollowUps.isEmpty()) {
                             val completedAt = nowProvider()
                             val completed = task.copy(
@@ -2383,7 +2380,7 @@ class AutonomousSupervisorEngine(
                         teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                             .map(AgentProfileMapper::toDynamicProfile)
                     },
-                    priorTestEvidenceLookup = ::priorPassingTestEvidence,
+                    priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps, workspaceDir) },
                     onProgress = { tid, sid, aid, prog ->
                         val (evType, toolName, cleanDetails) = when {
                             prog.startsWith("TOOL_STARTED:") -> {
@@ -2445,17 +2442,16 @@ class AutonomousSupervisorEngine(
                             reviewFeedback = persistedReviewVerdict.removePrefix("REVIEW_REJECTED:").trim(),
                         )
                     } else {
-                        adapter.executeStep(
-                            StepExecutionInput(
-                                task = task,
-                                step = runningStep,
-                                agent = AgentProfileMapper.toDynamicProfile(agentProfile),
-                                workspaceDir = workspaceDir,
-                                compactContext = compactContext,
-                                latestCheckpoint = latestCheckpoint,
-                                imageFiles = accessibleImages,
-                            ),
+                        val stepInput = StepExecutionInput(
+                            task = task,
+                            step = runningStep,
+                            agent = AgentProfileMapper.toDynamicProfile(agentProfile),
+                            workspaceDir = workspaceDir,
+                            compactContext = compactContext,
+                            latestCheckpoint = latestCheckpoint,
+                            imageFiles = accessibleImages,
                         )
+                        executeVerificationAware(stepInput) { adapter.executeStep(stepInput) }
                     }
                 } catch (cancel: CancellationException) {
                     assignmentLedger.releaseActive(assignmentEnvelope.assignmentId)
@@ -2494,39 +2490,7 @@ class AutonomousSupervisorEngine(
                 val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
                 val changedFiles = (output.modifiedFiles + checkpointManager.diffSnapshots(beforeSnap, afterSnap)).distinct().sorted()
                 persistStepVerificationEvidence(taskId, runningStep, output, changedFiles, workspaceDir)
-                // P0 Fix: If Developer already executed and persisted real passing tests (exitCode=0)
-                // for this task, include that persisted evidence when verifying the Review/QA step!
-                val effectiveVerificationSpec = output.verificationSpec?.let { spec ->
-                    if (spec.mode == VerificationMode.TEST_VERIFICATION && spec.testEvidence.isEmpty()) {
-                        val persistedPassingTests = taskStore.listVerificationEvidenceForTask(taskId)
-                            .filter { it.evidenceType == "TEST" && it.exitCode == 0 }
-                            .map { ev ->
-                                com.jarves.mh.runtime.TestExecutionEvidence(
-                                    command = ev.command,
-                                    startedAtMs = ev.timestampMs,
-                                    completedAtMs = ev.timestampMs,
-                                    exitCode = ev.exitCode ?: 0,
-                                    stdout = ev.stdout,
-                                    stderr = ev.stderr,
-                                    outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
-                                    summary = "Persisted task test evidence (exitCode=0)",
-                                    workingDir = ev.workingDir,
-                                    passedCount = ev.passedCount,
-                                    failedCount = ev.failedCount,
-                                )
-                            }
-                        when {
-                            persistedPassingTests.isNotEmpty() -> spec.copy(testEvidence = persistedPassingTests)
-                            // When 'Build APK on GitHub' is enabled, local Gradle test commands are
-                            // intentionally blocked on the device to protect phone CPU/RAM. Do NOT
-                            // loop forever demanding local TestExecutionEvidence when the reviewer
-                            // explicitly approved the changes with no failing test runs.
-                            com.jarves.mh.runtime.BuildModePolicy.githubOnly && output.reviewApproved -> null
-                            else -> spec
-                        }
-                    } else spec
-                }
-                val verificationOutcome = effectiveVerificationSpec?.let { ResultVerifier.verify(workspaceDir, output.summary, it) }
+                val verificationOutcome = verifyStepOutput(runningStep, output, workspaceDir)
                 val verificationFailed = output.success && verificationOutcome != null && !verificationOutcome.passed
 
                 // P0 Fix: Explicit REVIEW_REJECTED must always route to the Developer fix + Re-Review
@@ -2536,7 +2500,7 @@ class AutonomousSupervisorEngine(
                 // Treating it as a review rejection would hide the real failing test behind a "please
                 // review differently" loop that can never make the suite pass.
                 val hasFailingTestEvidence = output.testEvidence.any {
-                    it.exitCode != 0 || it.outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_FAILED
+                    !it.passedVerification()
                 }
                 val isExplicitReviewRejection = output.success && runningStep.requiresReview &&
                     !output.reviewApproved && !hasFailingTestEvidence
@@ -2935,74 +2899,15 @@ class AutonomousSupervisorEngine(
                             resultSummary = output.summary.take(500),
                         ),
                     )
-                    // Synchronize real step progress & evidence to `.orqen/reports/{execution,review,verification,part_N}_report.md`!
-                    runCatching {
-                        val updatedTaskForPlan = taskStore.getTask(taskId) ?: latestTask
+                    if (!com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
                         MultiPartPlanManager.syncUnifiedReports(
-                            workspaceDir = workspaceDir,
-                            task = updatedTaskForPlan,
-                            steps = taskStore.listStepsForTask(taskId),
-                            evidence = taskStore.listVerificationEvidenceForTask(taskId),
+                            workspaceDir,
+                            taskStore.getTask(taskId) ?: latestTask,
+                            taskStore.listStepsForTask(taskId),
+                            taskStore.listVerificationEvidenceForTask(taskId),
                         )
-                        val partId = runningStep.partId
-                        if (runningStep.requiresReview && !partId.isNullOrBlank()) {
-                            val mpPlan = MultiPartPlanManager.loadPlan(workspaceDir)
-                            if (mpPlan != null && mpPlan.parts.any { it.partId == partId }) {
-                                val currentHead = runCatching { GitRevision.readHeadCommit(workspaceDir) }.getOrNull()
-                                val lastTest = output.testEvidence.lastOrNull()
-                                val persistedPassTest = if (lastTest == null) {
-                                    taskStore.listVerificationEvidenceForTask(taskId)
-                                        .lastOrNull { it.evidenceType == "TEST" && it.exitCode == 0 }
-                                } else null
-                                val greenCi = if (output.reviewApproved) {
-                                    CompactEvidenceParser.extractGreenCiEvidence(
-                                        text = output.summary,
-                                        expectedHeadSha = currentHead,
-                                        defaultStepId = runningStep.stepId,
-                                    ) ?: if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
-                                        CompactEvidenceParser.findPreVerifiedReportEvidence(
-                                            workspaceDir = workspaceDir,
-                                            expectedHeadSha = currentHead,
-                                            defaultStepId = runningStep.stepId,
-                                        )
-                                    } else null
-                                } else null
-                                val partSpec = mpPlan.parts.firstOrNull { it.partId == partId }
-                                val resolvedTestCmd = lastTest?.command
-                                    ?: persistedPassTest?.command?.takeIf { it.isNotBlank() }
-                                    ?: greenCi?.testCommand?.takeIf { it.isNotBlank() }
-                                    ?: partSpec?.testCommand?.takeIf { it.isNotBlank() }
-                                    ?: MultiPartPlanManager.resolveDefaultTestCommand(workspaceDir)
-                                val effectiveExitCode = lastTest?.exitCode
-                                    ?: persistedPassTest?.exitCode
-                                    ?: greenCi?.exitCode
-                                val effectiveTestSummary = lastTest?.summary
-                                    ?: persistedPassTest?.let { "Verified test command `${it.command}` exited 0" }
-                                    ?: greenCi?.formatOneLine()
-                                    ?: "No test command recorded"
-                                val lastBuild = output.buildEvidence.lastOrNull()
-                                MultiPartPlanManager.recordPartVerificationAndReport(
-                                    workspaceDir = workspaceDir,
-                                    plan = mpPlan,
-                                    partId = partId,
-                                    verification = PartVerificationInput(
-                                        modifiedFiles = changedFiles,
-                                        reviewerApproved = output.reviewApproved,
-                                        reviewerNotes = output.summary.take(500),
-                                        testExitCode = effectiveExitCode,
-                                        testSummary = effectiveTestSummary,
-                                        buildPassed = lastBuild?.success,
-                                        buildArtifactPath = lastBuild?.apkPath,
-                                        testCommand = resolvedTestCmd.ifBlank { null },
-                                        ciRunId = greenCi?.runId,
-                                        headCommitSha = greenCi?.headSha ?: currentHead,
-                                        artifactSha = greenCi?.artifactSha,
-                                        preVerifiedCiEvidence = greenCi?.isGreenCiApproval == true,
-                                    ),
-                                )
-                            }
-                        }
                     }
+                    updatePartVerification(runningStep, output, changedFiles, workspaceDir)
                     val completedTotalSteps = allSteps.size.coerceAtLeast(runningStep.sequenceNumber)
                     val nextPendingStep = allSteps.firstOrNull {
                         it.sequenceNumber > runningStep.sequenceNumber && it.status != StepStatus.COMPLETED
@@ -3842,46 +3747,20 @@ class AutonomousSupervisorEngine(
             if (!approved) gaps.add("Independent reviewer approval missing")
         }
 
+        val ci = currentCiEvidence(task.taskId, steps, workspaceDir)
         if (task.completionCriteria.requireTestsPass) {
-            val persistedTests = taskStore.listVerificationEvidenceForTask(task.taskId)
-                .filter { it.evidenceType == "TEST" }
-            var realTestPassed = persistedTests.any { it.exitCode == 0 }
-            if (!realTestPassed) {
-                val latestReview = collabStore.listReviewsForTask(task.taskId).maxByOrNull { it.createdAt }
-                val reviewIsApproved = latestReview != null &&
-                    (latestReview.outcome == ReviewOutcome.APPROVED || latestReview.outcome == ReviewOutcome.APPROVED_WITH_WARNINGS)
-                if (reviewIsApproved) {
-                    val currentHead = runCatching { GitRevision.readHeadCommit(workspaceDir) }.getOrNull()
-                    val reviewStepOutput = steps.firstOrNull { it.stepId == latestReview!!.reviewedStepId }?.outputSummary.orEmpty()
-                    val reviewEvStdout = taskStore.listVerificationEvidenceForTask(task.taskId)
-                        .lastOrNull { it.evidenceType == "REVIEW" && it.reviewVerdict == "REVIEW_APPROVED" }
-                        ?.stdout
-                        .orEmpty()
-                    val reviewBlob = buildString {
-                        if (reviewStepOutput.isNotBlank()) appendLine(reviewStepOutput)
-                        if (reviewEvStdout.isNotBlank()) appendLine(reviewEvStdout)
-                        latestReview!!.findings.forEach { appendLine(it) }
-                        latestReview.evidenceReferences.forEach { appendLine(it) }
-                    }
-                    val greenCiFromReview = CompactEvidenceParser.extractGreenCiEvidence(
-                        text = reviewBlob,
-                        expectedHeadSha = currentHead,
-                    )
-                    val greenCiFromReport = if (greenCiFromReview == null && com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
-                        CompactEvidenceParser.findPreVerifiedReportEvidence(
-                            workspaceDir = workspaceDir,
-                            expectedHeadSha = currentHead,
-                        )
-                    } else null
-                    realTestPassed = (greenCiFromReview ?: greenCiFromReport)?.isGreenCiApproval == true
-                }
-            }
-            if (!realTestPassed) {
+            val requiredScopes = steps.mapNotNull { verificationCommand(it, workspaceDir).takeIf(String::isNotBlank) }
+                .map(CompactEvidenceParser::commandScope).toSet()
+            val local = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) emptyList()
+                else matchingTestResults(task.taskId, steps, workspaceDir, includeCi = false)
+            val passedScopes = (ci + local).filter { it.exitCode == 0 }
+                .map { CompactEvidenceParser.commandScope(it.command) }.toSet()
+            if (passedScopes.isEmpty() || !passedScopes.containsAll(requiredScopes)) {
                 gaps.add("Required real test execution evidence (exitCode=0) is missing")
             }
         }
 
-        if (task.completionCriteria.requireBuildPass) {
+        if (task.completionCriteria.requireBuildPass && ci.none { it.evidenceType == "CI_BUILD_TEST" }) {
             val buildVerify = ResultVerifier.verify(
                 workspaceDir = workspaceDir,
                 outputSummary = "Android APK build verification",
@@ -3895,47 +3774,200 @@ class AutonomousSupervisorEngine(
         return gaps
     }
 
-    /**
-     * SIVE: returns the persisted, passing test evidence of the dependency steps a review step
-     * guards. A review step legitimately runs no tests of its own — the tests belong to the
-     * implementation step it reviews — so without this a correct approval would be rejected purely
-     * for lacking evidence. Only evidence that really ran and exited 0 is returned.
-     */
+    private fun verificationCommand(step: TaskStepEntity, workspace: File): String =
+        step.testCommand.ifBlank {
+            step.partId?.let { partId ->
+                MultiPartPlanManager.loadPlan(workspace)?.parts?.firstOrNull { it.partId == partId }?.testCommand
+            }.orEmpty()
+        }
+
+    private fun currentRevision(workspace: File): String =
+        GitRevision.worktreeRevision(workspace, GitRevision.readHeadCommit(workspace))
+
+    private fun matchingTestResults(
+        taskId: String,
+        steps: List<TaskStepEntity>,
+        workspace: File,
+        includeCi: Boolean,
+    ): List<VerificationEvidenceEntity> {
+        if (steps.isEmpty()) return emptyList()
+        val revision = currentRevision(workspace)
+        if (revision == "no-commit") return emptyList()
+        val byStep = steps.associateBy { it.stepId }
+        val head = GitRevision.readHeadCommit(workspace)
+        val repository = if (includeCi) ApkDeliveryManager.detectGitHubRepoFromWorkspace(workspace)?.slug else null
+        val commands = steps.associate { it.stepId to verificationCommand(it, workspace) }
+        return taskStore.listVerificationEvidenceForTask(taskId)
+            .filter { evidence ->
+                val step = byStep[evidence.stepId] ?: return@filter false
+                val matchesKind = if (includeCi) {
+                    evidence.evidenceType in setOf("CI_TEST", "CI_BUILD_TEST") &&
+                        evidence.sourceRevision?.substringBefore('+') == head &&
+                        evidence.githubRepository.equals(repository, ignoreCase = true)
+                } else evidence.evidenceType == "TEST"
+                matchesKind && evidence.partId == step.partId && evidence.sourceRevision == revision
+            }
+            .filter { evidence ->
+                val command = commands.getValue(evidence.stepId)
+                evidence.command.isNotBlank() && (command.isBlank() ||
+                    CompactEvidenceParser.commandScope(evidence.command) == CompactEvidenceParser.commandScope(command))
+            }
+            .groupBy { CompactEvidenceParser.commandScope(it.command) }
+            .values.mapNotNull { entries -> entries.maxByOrNull { it.timestampMs } }
+    }
+
+    private fun currentCiEvidence(taskId: String, steps: List<TaskStepEntity>, workspace: File) =
+        matchingTestResults(taskId, steps, workspace, includeCi = true).filter { it.exitCode == 0 }
+
     private fun priorPassingTestEvidence(
         taskId: String,
         dependencyStepIds: List<String>,
-    ): List<com.jarves.mh.runtime.TestExecutionEvidence> {
-        if (dependencyStepIds.isEmpty()) return emptyList()
-        val wanted = dependencyStepIds.toSet()
-        return runCatching {
-            taskStore.listVerificationEvidenceForTask(taskId)
-                .asSequence()
-                .filter { it.evidenceType == "TEST" }
-                .filter { it.stepId in wanted }
-                .filter { it.exitCode == 0 }
-                .map { ev ->
-                    com.jarves.mh.runtime.TestExecutionEvidence(
-                        command = ev.command,
-                        startedAtMs = ev.timestampMs,
-                        completedAtMs = ev.timestampMs,
-                        // Filtered above to exitCode == 0; a null exit code is UNKNOWN, never a pass.
-                        exitCode = ev.exitCode ?: -1,
-                        stdout = ev.stdout,
-                        stderr = ev.stderr,
-                        outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
-                        summary = "Persisted evidence from step ${ev.stepId}",
-                        taskId = ev.taskId,
-                        stepId = ev.stepId,
-                        workingDir = ev.workingDir,
-                        passedCount = ev.passedCount,
-                        failedCount = ev.failedCount,
-                        skippedCount = ev.skippedCount,
-                        artifactPath = ev.artifactPath,
-                        artifactSizeBytes = ev.artifactSizeBytes,
-                    )
-                }
-                .toList()
-        }.getOrDefault(emptyList())
+        workspace: File,
+    ): List<com.jarves.mh.runtime.TestExecutionEvidence> =
+        matchingTestResults(taskId, dependencyStepIds.mapNotNull(taskStore::getStep), workspace, includeCi = false)
+            .mapNotNull { evidence ->
+                val code = evidence.exitCode?.takeIf { it == 0 } ?: return@mapNotNull null
+                com.jarves.mh.runtime.TestExecutionEvidence(
+                    command = evidence.command,
+                    startedAtMs = evidence.timestampMs,
+                    completedAtMs = evidence.timestampMs,
+                    exitCode = code,
+                    stdout = "",
+                    stderr = "",
+                    outcome = com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED,
+                    summary = "Persisted test evidence from step ${evidence.stepId}",
+                    taskId = evidence.taskId,
+                    stepId = evidence.stepId,
+                    workingDir = evidence.workingDir,
+                    sourceRevision = evidence.sourceRevision,
+                )
+            }
+
+    internal suspend fun executeVerificationAware(
+        input: StepExecutionInput,
+        execute: suspend () -> StepExecutionOutput,
+    ): StepExecutionOutput {
+        val step = input.step
+        val workspace = input.workspaceDir
+        if (!step.requiresReview || !com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+            return execute()
+        }
+        val part = step.partId ?: return execute()
+        val command = verificationCommand(step, workspace)
+        val head = GitRevision.readHeadCommit(workspace)
+        if (head == null || command.isBlank()) return execute()
+        val checkedRuns = mutableMapOf<String, CiVerificationMetadata?>()
+
+        suspend fun verify(candidates: Sequence<CompactEvidenceRecord>, head: String): VerificationEvidenceEntity? {
+            for (candidate in candidates) {
+                val key = "$head:${candidate.runId}"
+                val source = currentRevision(workspace)
+                val metadata = if (checkedRuns.containsKey(key)) checkedRuns[key]
+                    else try {
+                        ciMetadataLookup(workspace, candidate.runId, head).also { checkedRuns[key] = it }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null.also { checkedRuns[key] = it }
+                    }
+                if (metadata == null || GitRevision.readHeadCommit(workspace) != head || currentRevision(workspace) != source ||
+                    !CompactEvidenceParser.verify(candidate, step.stepId, head, command, metadata)) continue
+                val digest = requireNotNull(CompactEvidenceRecord.normalizeDigest(candidate.artifactSha))
+                val scope = CompactEvidenceParser.commandScope(command)
+                val evidence = VerificationEvidenceEntity(
+                    evidenceId = "ci:${step.stepId}:$head:${VerificationCache.sha256(scope.toByteArray())}",
+                    taskId = input.task.taskId,
+                    partId = part,
+                    stepId = step.stepId,
+                    evidenceType = if (metadata.builtDebugApk) "CI_BUILD_TEST" else "CI_TEST",
+                    command = metadata.testCommand,
+                    exitCode = candidate.exitCode,
+                    reviewVerdict = candidate.verdict,
+                    artifactPath = digest,
+                    timestampMs = nowProvider(),
+                    sourceRevision = source,
+                    runId = metadata.runId,
+                    githubRepository = metadata.repositorySlug,
+                )
+                writeEvidenceRow(workspace, part, scope, candidate.copy(artifactSha = digest))
+                taskStore.insertVerificationEvidence(evidence)
+                return evidence
+            }
+            return null
+        }
+
+        val prior = currentCiEvidence(input.task.taskId, listOf(step), workspace).singleOrNull()
+            ?: verify(CompactEvidenceParser.reportCandidates(workspace, part, step.stepId, head), head)
+        if (prior != null) {
+            return StepExecutionOutput(success = true, summary = prior.compactCiRow().formatOneLine(), reviewApproved = true)
+        }
+        val output = execute()
+        if (!output.success || output.testEvidence.any { !it.passedVerification() } ||
+            output.buildEvidence.any { !it.success || it.timedOut }) return output
+        val actualHead = GitRevision.readHeadCommit(workspace) ?: return output
+        // The reviewer may have pushed the fix during this execution. Validate at its new HEAD.
+        val candidate = verify(CompactEvidenceParser.candidates(output.summary, step.stepId, actualHead), actualHead)
+        return if (candidate == null) output
+        else output.copy(reviewApproved = true, reviewFeedback = null, reviewUnrepairable = false)
+    }
+
+    private fun VerificationEvidenceEntity.compactCiRow() = CompactEvidenceRecord(
+        stepId, reviewVerdict.orEmpty(), sourceRevision.orEmpty().substringBefore('+'), runId.orEmpty(),
+        requireNotNull(exitCode), artifactPath.orEmpty(),
+    )
+
+    private fun com.jarves.mh.runtime.TestExecutionEvidence.passedVerification(): Boolean =
+        !timedOut && exitCode == 0 && outcome == com.jarves.mh.runtime.TestExecutionOutcome.TESTS_PASSED
+
+    private fun verifyStepOutput(step: TaskStepEntity, output: StepExecutionOutput, workspace: File): VerificationOutcome? {
+        if (step.requiresReview && currentCiEvidence(step.taskId, listOf(step), workspace).isNotEmpty() &&
+            output.testEvidence.none { !it.passedVerification() }) return null
+        if (step.requiresReview && output.reviewApproved && com.jarves.mh.runtime.BuildModePolicy.githubOnly &&
+            verificationCommand(step, workspace).isNotBlank()
+        ) return VerificationOutcome(false, VerificationMode.TEST_VERIFICATION, "Matching GitHub Actions test evidence is missing")
+        val spec = output.verificationSpec ?: return null
+        if (spec.mode != VerificationMode.TEST_VERIFICATION) return ResultVerifier.verify(workspace, output.summary, spec)
+        val expected = verificationCommand(step, workspace)
+        val revision = currentRevision(workspace)
+        val tests = spec.testEvidence.ifEmpty { priorPassingTestEvidence(step.taskId, step.dependencies, workspace) }
+            .filter {
+                it.sourceRevision == revision && (expected.isBlank() ||
+                    CompactEvidenceParser.commandScope(it.command) == CompactEvidenceParser.commandScope(expected))
+            }
+        return ResultVerifier.verify(workspace, output.summary, spec.copy(testEvidence = tests))
+    }
+
+    private fun updatePartVerification(step: TaskStepEntity, output: StepExecutionOutput, changed: List<String>, workspace: File) {
+        val partId = step.partId?.takeIf { step.requiresReview } ?: return
+        val plan = MultiPartPlanManager.loadPlan(workspace) ?: return
+        if (plan.parts.none { it.partId == partId }) return
+        val command = verificationCommand(step, workspace)
+        val ci = currentCiEvidence(step.taskId, listOf(step), workspace).singleOrNull()
+        val test = output.testEvidence.ifEmpty { priorPassingTestEvidence(step.taskId, step.dependencies, workspace) }
+            .lastOrNull { command.isBlank() || CompactEvidenceParser.commandScope(it.command) == CompactEvidenceParser.commandScope(command) }
+        MultiPartPlanManager.recordPartVerificationAndReport(
+            workspace, plan, partId,
+            PartVerificationInput(
+                modifiedFiles = changed,
+                reviewerApproved = output.reviewApproved,
+                reviewerNotes = output.reviewFeedback.orEmpty(),
+                testExitCode = if (test != null) test.exitCode.takeUnless { test.timedOut } else ci?.exitCode,
+                testSummary = test?.summary ?: ci?.compactCiRow()?.formatOneLine().orEmpty(),
+                buildPassed = output.buildEvidence.lastOrNull()?.success ?: ci?.let { it.evidenceType == "CI_BUILD_TEST" },
+                testCommand = test?.command ?: ci?.command ?: command.takeIf(String::isNotBlank),
+                ciRunId = ci?.runId,
+                headCommitSha = GitRevision.readHeadCommit(workspace),
+                artifactSha = ci?.artifactPath,
+                preVerifiedCiEvidence = ci != null && (test == null || test.passedVerification()),
+            ),
+            writeReport = !com.jarves.mh.runtime.BuildModePolicy.githubOnly,
+        )
+    }
+
+    private fun writeEvidenceRow(workspace: File, part: String, scope: String, row: CompactEvidenceRecord) {
+        val storage = verificationStorage ?: return
+        runCatching { com.jarves.mh.runtime.VerificationEvidenceLedger(storage, workspace).record(part, scope, row) }
+            .onFailure { android.util.Log.w("OrqenVerification", "Verification ledger write failed", it) }
     }
 
     private fun persistStepVerificationEvidence(
@@ -3946,26 +3978,38 @@ class AutonomousSupervisorEngine(
         workspaceDir: File? = null,
     ) {
         output.testEvidence.forEach { ev ->
-            taskStore.insertVerificationEvidence(
-                VerificationEvidenceEntity(
-                    taskId = taskId,
-                    partId = step.partId,
-                    stepId = step.stepId,
-                    evidenceType = "TEST",
-                    command = ev.command,
-                    workingDir = ev.workingDir,
-                    exitCode = ev.exitCode,
-                    stdout = ev.stdout,
-                    stderr = ev.stderr,
-                    passedCount = ev.passedCount,
-                    failedCount = ev.failedCount,
-                    skippedCount = ev.skippedCount,
-                    changedFiles = changedFiles,
-                    artifactPath = ev.artifactPath,
-                    artifactSizeBytes = ev.artifactSizeBytes,
-                    timestampMs = ev.completedAtMs,
-                ),
+            val command = ev.command.trim()
+            if (command.isBlank()) return@forEach
+            val scope = CompactEvidenceParser.commandScope(command)
+            val code = ev.exitCode.takeUnless { ev.timedOut || (it == 0 && !ev.passedVerification()) }
+            val revision = ev.sourceRevision
+            val dedupe = VerificationCache.sha256(listOf(step.stepId, revision.orEmpty(), scope).joinToString("\u0000").toByteArray())
+            val evidence = VerificationEvidenceEntity(
+                evidenceId = "test:$dedupe",
+                taskId = taskId,
+                partId = step.partId,
+                stepId = step.stepId,
+                evidenceType = "TEST",
+                command = command,
+                workingDir = ev.workingDir,
+                exitCode = code,
+                passedCount = ev.passedCount,
+                failedCount = ev.failedCount,
+                skippedCount = ev.skippedCount,
+                changedFiles = changedFiles,
+                artifactPath = ev.artifactPath,
+                artifactSizeBytes = ev.artifactSizeBytes,
+                timestampMs = ev.completedAtMs,
+                sourceRevision = revision,
             )
+            taskStore.insertVerificationEvidence(evidence)
+            val head = revision?.substringBefore('+')
+            if (workspaceDir != null && head != null && code != null) {
+                writeEvidenceRow(
+                    workspaceDir, step.partId.orEmpty(), scope,
+                    CompactEvidenceRecord(step.stepId, if (code == 0) "TEST_PASSED" else "TEST_FAILED", head, "local", code, "none"),
+                )
+            }
         }
         output.buildEvidence.forEach { bev ->
             taskStore.insertVerificationEvidence(
@@ -3992,42 +4036,12 @@ class AutonomousSupervisorEngine(
                     stepId = step.stepId,
                     evidenceType = "REVIEW",
                     reviewVerdict = if (output.reviewApproved) "REVIEW_APPROVED" else "REVIEW_REJECTED",
-                    stdout = output.reviewFeedback ?: output.summary.take(500),
+
                     changedFiles = changedFiles,
                     timestampMs = nowProvider(),
                 ),
             )
-            // When the reviewer approves with verified green CI run + matching artifact digest,
-            // persist a typed TEST evidence row (exitCode=0) with the real test command so the
-            // completion gate and part reports never loop on "No test command recorded".
-            if (output.reviewApproved && output.testEvidence.isEmpty()) {
-                val expectedHead = workspaceDir?.let { runCatching { GitRevision.readHeadCommit(it) }.getOrNull() }
-                val greenCi = CompactEvidenceParser.extractGreenCiEvidence(
-                    text = output.summary,
-                    expectedHeadSha = expectedHead,
-                    defaultStepId = step.stepId,
-                )
-                if (greenCi != null && greenCi.isGreenCiApproval) {
-                    val resolvedCmd = greenCi.testCommand.ifBlank {
-                        workspaceDir?.let { MultiPartPlanManager.resolveDefaultTestCommand(it) }.orEmpty()
-                            .ifBlank { "./gradlew testOnlineDebugUnitTest" }
-                    }
-                    taskStore.insertVerificationEvidence(
-                        VerificationEvidenceEntity(
-                            taskId = taskId,
-                            partId = step.partId,
-                            stepId = step.stepId,
-                            evidenceType = "TEST",
-                            command = resolvedCmd,
-                            exitCode = 0,
-                            stdout = greenCi.formatOneLine(),
-                            changedFiles = changedFiles,
-                            artifactPath = greenCi.artifactSha,
-                            timestampMs = nowProvider(),
-                        ),
-                    )
-                }
-            }
+
         }
     }
 
@@ -4142,6 +4156,7 @@ class AutonomousSupervisorEngine(
                         targetFiles = p.targetFiles,
                         requiresReview = p.requiresReview,
                         partId = p.partId,
+                        testCommand = p.testCommand,
                     ),
                 )
             }

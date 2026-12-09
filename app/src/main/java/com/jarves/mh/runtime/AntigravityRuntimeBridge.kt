@@ -37,8 +37,8 @@ data class AntigravityAuthState(
 internal sealed interface AntigravityParsedEvent {
     data class Initialized(val conversationId: String) : AntigravityParsedEvent
     data class Text(val value: String) : AntigravityParsedEvent
-    data class ToolStarted(val name: String, val detail: String) : AntigravityParsedEvent
-    data class ToolCompleted(val name: String, val detail: String) : AntigravityParsedEvent
+    data class ToolStarted(val name: String, val detail: String, val command: String? = null) : AntigravityParsedEvent
+    data class ToolCompleted(val name: String, val detail: String, val exitCode: Int? = null) : AntigravityParsedEvent
     data class Result(
         val conversationId: String?,
         val status: String,
@@ -65,7 +65,9 @@ internal object AntigravityEventParser {
                     }.ifBlank { type.ifBlank { "Tool" } }
                     val name = antigravityToolDisplayName(rawName)
                     val detail = antigravityToolDetail(step, rawName).ifBlank { name }
-                    if (step.optString("state") in setOf("DONE", "ERROR")) {
+                    val state = step.optString("state")
+                    val info = step.optJSONObject("tool_info")
+                    if (state in setOf("DONE", "ERROR")) {
                         val output = step.optJSONObject("tool_info")
                             ?.optString("output")
                             ?.takeIf(String::isNotBlank)
@@ -75,9 +77,20 @@ internal object AntigravityEventParser {
                             ?.optString("message")
                             ?.takeIf(String::isNotBlank)
                             ?.let(::redactToolDetail)
-                        AntigravityParsedEvent.ToolCompleted(name, output ?: error ?: detail)
+                        val result = info?.optJSONObject("output") ?: info?.optJSONObject("result")
+                        val exitCode = sequenceOf(result, info, step).filterNotNull()
+                            .flatMap { obj -> sequenceOf(obj.opt("exit_code"), obj.opt("exitCode")) }
+                            .mapNotNull { it?.toString()?.toIntOrNull() }
+                            .firstOrNull()?.takeUnless { state == "ERROR" && it == 0 }
+                        AntigravityParsedEvent.ToolCompleted(name, output ?: error ?: detail, exitCode)
                     } else {
-                        AntigravityParsedEvent.ToolStarted(name, detail)
+                        val parameters = info?.optJSONObject("parameters")
+                        val command = if (rawName.equals("run_command", true)) {
+                            sequenceOf("CommandLine", "command", "cmd")
+                                .mapNotNull { parameters?.opt(it) as? String }
+                                .firstOrNull(String::isNotBlank)
+                        } else null
+                        AntigravityParsedEvent.ToolStarted(name, detail, command)
                     }
                 } else null
             }

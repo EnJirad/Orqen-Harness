@@ -95,27 +95,34 @@ class VerificationLedgerTest {
     }
 
     @Test
-    fun compactEvidenceDeduplicatesByStepAndHead() {
-        val (ledger, _) = ledger("compact-one-line")
-        val row = CompactLedgerRow(
-            step = "step-1726dce7",
-            verdict = "REVIEW_APPROVED",
-            headSha = "e69b92320cbd",
-            runId = "48346040548",
-            exitCode = 0,
-            artifactSha = "sha256:56d7272d803a",
+    fun compactLedgerPreservesPartAndScopeAndArchivesPriorHead() {
+        val root = kotlin.io.path.createTempDirectory("orqen-compact").toFile()
+        val workspace = File(root, "workspace").apply { mkdirs() }
+        val store = File(root, "app-data")
+        val ledger = VerificationEvidenceLedger(store, workspace, maxActive = 3)
+        val row = com.jarves.mh.multiagent.engine.CompactEvidenceRecord(
+            "step-1", "REVIEW_APPROVED", "a".repeat(40), "48346040548", 0, "sha256:" + "b".repeat(64),
         )
-        ledger.recordCompactEvidence(row, nowMillis = 1000L)
-        ledger.recordCompactEvidence(row, nowMillis = 2000L)
-        val entries = ledger.read()
-        assertEquals(1, entries.size)
-        val entry = entries.values.single()
-        assertEquals(LedgerStatus.PASSED, entry.status)
-        assertEquals(0, entry.exitCode)
-        assertEquals(
-            "step-1726dce7 | REVIEW_APPROVED | e69b92320cbd | 48346040548 | 0 | sha256:56d7272d803a",
-            entry.summary,
-        )
+        ledger.record("part-1", "unit", row)
+        ledger.record("part-1", "unit", row)
+        ledger.record("part-2", "unit", row)
+        ledger.record("part-1", "integration", row)
+        assertEquals(3, store.walkTopDown().count { it.isFile })
+        ledger.record("part-1", "unit", row.copy(headSha = "c".repeat(40)))
+        assertEquals(3, store.walkTopDown().count { it.isFile && it.parentFile.name == "evidence" })
+        val archived = store.walkTopDown().single { it.isFile && it.parentFile.name == "evidence-archive" }
+        assertEquals(row.formatOneLine(), archived.readText().trim())
+        assertTrue(workspace.listFiles().orEmpty().isEmpty())
+
+        val archiveDir = archived.parentFile
+        archiveDir.deleteRecursively()
+        archiveDir.writeText("archive unavailable")
+        val before = store.walkTopDown().filter { it.isFile && it.parentFile.name == "evidence" }
+            .associate { it.name to it.readText() }
+        assertTrue(runCatching { ledger.record("part-1", "unit", row) }.isFailure)
+        val after = store.walkTopDown().filter { it.isFile && it.parentFile.name == "evidence" }
+            .associate { it.name to it.readText() }
+        assertEquals(before, after)
     }
 
     @Test

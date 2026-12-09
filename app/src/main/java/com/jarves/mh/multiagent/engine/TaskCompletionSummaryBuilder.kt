@@ -103,7 +103,7 @@ object TaskCompletionSummaryBuilder {
         }
 
         val sortedPaths = collectedPaths.toList().sorted()
-        val testEvidences = evidence.filter { it.evidenceType == "TEST" || it.evidenceType == "BUILD" }
+        val testEvidences = evidence.filter { it.evidenceType in setOf("TEST", "CI_TEST", "CI_BUILD_TEST", "BUILD") }
         val reviewEvidences = evidence.filter { it.evidenceType == "REVIEW" }
         val verificationSummary = buildVerificationLine(completedSteps.size, steps.size, testEvidences, reviewEvidences)
 

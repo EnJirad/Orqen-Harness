@@ -536,6 +536,7 @@ class InMemoryOrqenTaskStore(
 
     override fun insertVerificationEvidence(evidence: VerificationEvidenceEntity) {
         synchronized(lock) {
+            verificationEvidence.removeAll { it.evidenceId == evidence.evidenceId }
             verificationEvidence.add(
                 evidence.copy(
                     stdout = SecretSanitizer.sanitize(evidence.stdout),

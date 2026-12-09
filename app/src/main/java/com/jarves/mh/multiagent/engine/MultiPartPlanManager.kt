@@ -539,15 +539,17 @@ object MultiPartPlanManager {
         plan: MultiPartExecutionPlan,
         partId: String,
         verification: PartVerificationInput,
+        writeReport: Boolean = true,
     ): PartAdvancementResult {
         val part = plan.parts.first { it.partId == partId }
         val failures = mutableListOf<String>()
 
         val hasGreenCiBypass = verification.reviewerApproved &&
             verification.preVerifiedCiEvidence &&
-            !verification.ciRunId.isNullOrBlank() &&
-            !verification.artifactSha.isNullOrBlank()
-        val effectiveTestExitCode = verification.testExitCode ?: if (hasGreenCiBypass) 0 else null
+            verification.testExitCode == 0 &&
+            (verification.ciRunId?.toLongOrNull() ?: 0) > 0 &&
+            verification.artifactSha?.let { CompactEvidenceRecord.normalizeDigest(it) } != null
+        val effectiveTestExitCode = verification.testExitCode
         val effectiveBuildPassed = verification.buildPassed ?: if (hasGreenCiBypass) true else null
         val effectiveTestCommand = verification.testCommand?.takeIf { it.isNotBlank() } ?: part.testCommand
         val effectiveTestSummary = when {
@@ -610,8 +612,10 @@ object MultiPartPlanManager {
         )
 
         val reportFile = File(workspaceDir, updatedPart.reportRelativePath).apply {
-            parentFile?.mkdirs()
-            writeText(renderPartReportMarkdown(updatedPlan, updatedPart, verification, failures))
+            if (writeReport) {
+                parentFile?.mkdirs()
+                writeText(renderPartReportMarkdown(updatedPlan, updatedPart, verification, failures))
+            }
         }
         File(workspaceDir, OVERVIEW_REL_PATH).writeText(renderOverviewMarkdown(updatedPlan))
         writePartsStateJson(workspaceDir, updatedPlan)
@@ -685,13 +689,13 @@ object MultiPartPlanManager {
                     appendLine("## Decisive Evidence (step | verdict | HEAD | runId | exitCode | artifactSha)")
                     val seenRows = LinkedHashSet<String>()
                     reviews.forEach { r ->
-                        val parsedCi = CompactEvidenceParser.extractGreenCiEvidence(r.stdout, defaultStepId = r.stepId)
+                        val parsedCi = r.runId?.let { CompactEvidenceRecord(r.stepId, r.reviewVerdict.orEmpty(), r.sourceRevision.orEmpty(), it, r.exitCode ?: return@forEach, r.artifactPath.orEmpty()) }
                         val row = CompactEvidenceRecord(
                             step = r.stepId,
                             verdict = r.reviewVerdict ?: "UNKNOWN",
                             headSha = parsedCi?.headSha ?: currentHead,
                             runId = parsedCi?.runId ?: "local",
-                            exitCode = parsedCi?.exitCode ?: r.exitCode ?: if (r.reviewVerdict == "REVIEW_APPROVED") 0 else 1,
+                            exitCode = parsedCi?.exitCode ?: r.exitCode ?: return@forEach,
                             artifactSha = parsedCi?.artifactSha ?: r.artifactPath.orEmpty().ifBlank { "none" },
                         )
                         val formatted = row.formatOneLine()
@@ -729,13 +733,13 @@ object MultiPartPlanManager {
                     val seenVerifRows = LinkedHashSet<String>()
                     testsAndBuilds.forEach { ev ->
                         val verdict = if (ev.exitCode == 0) "${ev.evidenceType}_PASSED" else "${ev.evidenceType}_FAILED"
-                        val parsedCi = CompactEvidenceParser.extractGreenCiEvidence(ev.stdout, defaultStepId = ev.stepId)
+                        val parsedCi = ev.runId?.let { CompactEvidenceRecord(ev.stepId, verdict, ev.sourceRevision.orEmpty(), it, ev.exitCode ?: return@forEach, ev.artifactPath.orEmpty()) }
                         val row = CompactEvidenceRecord(
                             step = ev.stepId,
                             verdict = verdict,
                             headSha = parsedCi?.headSha ?: currentHead,
                             runId = parsedCi?.runId ?: "local",
-                            exitCode = ev.exitCode ?: -1,
+                            exitCode = ev.exitCode ?: return@forEach,
                             artifactSha = parsedCi?.artifactSha ?: ev.artifactPath.orEmpty().ifBlank { "none" },
                         )
                         val formatted = row.formatOneLine()
@@ -1421,15 +1425,18 @@ object MultiPartPlanManager {
         }
         appendLine("- **Test Exit Code:** `${part.testExitCode ?: verification.testExitCode ?: "N/A"}`")
         appendLine("- **Build Verified:** `${part.buildVerified ?: verification.buildPassed ?: "N/A"}`")
-        val compactRow = CompactEvidenceRecord(
-            step = part.partId,
-            verdict = part.reviewerVerdict ?: if (part.status == ExecutionPartStatus.COMPLETED) "REVIEW_APPROVED" else "REVIEW_REJECTED",
-            headSha = verification.headCommitSha?.take(12).orEmpty().ifBlank { "unknown" },
-            runId = verification.ciRunId.orEmpty().ifBlank { "local" },
-            exitCode = part.testExitCode ?: verification.testExitCode ?: -1,
-            artifactSha = verification.artifactSha.orEmpty().ifBlank { verification.buildArtifactPath.orEmpty().ifBlank { "none" } },
-        )
-        appendLine("- **Decisive Evidence:** `${compactRow.formatOneLine()}`")
+        val exit = part.testExitCode ?: verification.testExitCode
+        if (exit != null) {
+            val compactRow = CompactEvidenceRecord(
+                step = part.partId,
+                verdict = part.reviewerVerdict.orEmpty(),
+                headSha = verification.headCommitSha.orEmpty().ifBlank { "unknown" },
+                runId = verification.ciRunId.orEmpty().ifBlank { "local" },
+                exitCode = exit,
+                artifactSha = verification.artifactSha.orEmpty().ifBlank { "none" },
+            )
+            appendLine("- **Decisive Evidence:** `${compactRow.formatOneLine()}`")
+        }
         if (!verification.buildArtifactPath.isNullOrBlank()) {
             appendLine("- **Build Artifact:** `${verification.buildArtifactPath}`")
         }

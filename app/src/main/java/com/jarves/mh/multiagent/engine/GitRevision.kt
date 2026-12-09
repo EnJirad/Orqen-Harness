@@ -126,17 +126,28 @@ object GitRevision {
         statusRunner: GitRunner = { dir, args -> runGit(dir, args, 15L) },
         fileSignature: (File) -> String = ::defaultFileSignature,
     ): String {
-        val dirtySignature = dirtyFingerprint(
-            statusRunner(workspaceDir, listOf("status", "--porcelain")),
-            workspaceDir,
-            fileSignature,
-        )
+        val status = statusRunner(workspaceDir, listOf("status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).orqen/"))
+        val dirtySignature = if (status == null) fallbackWorkspaceSignature(workspaceDir, fileSignature)
+            else dirtyFingerprint(status, workspaceDir, fileSignature)
         return when {
             dirtySignature.isNullOrEmpty() && !commitSha.isNullOrBlank() -> commitSha.trim()
             dirtySignature.isNullOrEmpty() -> "no-commit"
             commitSha.isNullOrBlank() -> "dirty:$dirtySignature"
             else -> "${commitSha.trim()}+dirty:$dirtySignature"
         }
+    }
+
+    // Android's host process may not have Git on PATH. Keep local and resumed evidence tied to
+    // the observed files even when the Git command is available only in the guest runtime.
+    private fun fallbackWorkspaceSignature(workspace: File, fileSignature: (File) -> String): String? {
+        if (!workspace.isDirectory) return null
+        val ignored = setOf(".git", ".orqen", ".gradle", ".idea", ".cxx", "build", "node_modules", ".venv")
+        val files = workspace.walkTopDown()
+            .onEnter { it == workspace || it.name !in ignored && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+            .filter { it.isFile && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+            .map { "${it.relativeTo(workspace).invariantSeparatorsPath}:${fileSignature(it)}" }
+            .sorted().joinToString("\n")
+        return if (files.isEmpty()) null else syntheticCommitSha(files)
     }
 
     /**
@@ -153,14 +164,13 @@ object GitRevision {
         workspaceDir: File,
         fileSignature: (File) -> String = ::defaultFileSignature,
     ): String? {
-        val status = statusOutput?.trim().orEmpty()
+        val status = statusOutput?.trimEnd().orEmpty()
         if (status.isEmpty()) return null
         val paths = status.lineSequence()
             .mapNotNull { line ->
-                val trimmed = line.trim()
-                if (trimmed.length < 4) return@mapNotNull null
-                // Porcelain: XY + space + path (a rename is "old -> new"; the new path is what exists).
-                trimmed.drop(3).trim().substringAfter("->").trim()
+                if (line.length < 4) return@mapNotNull null
+                // Preserve leading status columns before taking the path.
+                line.drop(3).substringAfter(" -> ").trim().removeSurrounding("\"")
             }
             .filter { it.isNotEmpty() }
             .take(MAX_FINGERPRINT_PATHS)

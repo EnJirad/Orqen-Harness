@@ -841,7 +841,8 @@ class TeamAgentRunner(
 
         val capturedToolEvidence = mutableListOf<ToolExecutionEvidence>()
         var capturedConversationId: String? = nativeConversationId
-        var activeToolDetail = ""
+        var activeToolCommand: String? = null
+        var activeToolRevision: String? = null
         var finalProcStatus = ManagedProcessStatus.EXITED
 
         return try {
@@ -922,28 +923,36 @@ class TeamAgentRunner(
                             }
                             is AntigravityParsedEvent.ToolStarted -> {
                                 activeToolName = event.name
-                                activeToolDetail = event.detail
+                                activeToolCommand = event.command
+                                activeToolRevision = event.command?.let {
+                                    com.jarves.mh.multiagent.engine.GitRevision.worktreeRevision(
+                                        workspaceDir, com.jarves.mh.multiagent.engine.GitRevision.readHeadCommit(workspaceDir),
+                                    )
+                                }
                                 toolStartedAtMs = System.currentTimeMillis()
                                 watchdog.onToolStarted(event.name)
                                 onProgress("TOOL_STARTED:${event.name}:${event.detail.take(80)}")
                             }
                             is AntigravityParsedEvent.ToolCompleted -> {
                                 val finishedAt = System.currentTimeMillis()
+                                val completedCommand = activeToolCommand.takeIf { activeToolName == event.name }
                                 watchdog.onToolCompleted()
                                 capturedToolEvidence.add(
                                     ToolExecutionEvidence(
                                         toolName = event.name,
-                                        command = activeToolDetail.takeIf { it.isNotBlank() },
+                                        command = completedCommand,
                                         startedAtMs = if (toolStartedAtMs > 0L) toolStartedAtMs else finishedAt,
                                         completedAtMs = finishedAt,
-                                        exitCode = 0,
-                                        success = true,
-                                        isTestCommand = WorkspaceToolExecutor.isTestCommand(activeToolDetail),
-                                        isBuildCommand = WorkspaceToolExecutor.isBuildCommand(activeToolDetail),
+                                        exitCode = event.exitCode,
+                                        success = event.exitCode == 0,
+                                        isTestCommand = completedCommand?.let { WorkspaceToolExecutor.isTestCommand(it) } == true,
+                                        isBuildCommand = completedCommand?.let { WorkspaceToolExecutor.isBuildCommand(it) } == true,
+                                        sourceRevision = activeToolRevision,
                                     ),
                                 )
                                 activeToolName = null
-                                activeToolDetail = ""
+                                activeToolCommand = null
+                                activeToolRevision = null
                                 onProgress("TOOL_COMPLETED:${event.name}")
                             }
                             is AntigravityParsedEvent.Result -> {
@@ -1004,8 +1013,8 @@ class TeamAgentRunner(
                     val toolList = capturedToolEvidence.toList()
                     // P0 Fix: Convert real CLI test/build tool executions into structured TestExecutionEvidence
                     // and BuildVerificationEvidence so Antigravity CLI agents satisfy Completion Verifier!
-                    val derivedTestEvidence = toolList.filter { it.isTestCommand || it.isBuildCommand }.map { te ->
-                        val code = te.exitCode ?: if (te.success) 0 else 1
+                    val derivedTestEvidence = toolList.filter { it.isTestCommand }.mapNotNull { te ->
+                        val code = te.exitCode ?: return@mapNotNull null
                         TestExecutionEvidence(
                             command = te.command ?: te.toolName,
                             startedAtMs = te.startedAtMs,
@@ -1016,10 +1025,11 @@ class TeamAgentRunner(
                             outcome = if (code == 0) TestExecutionOutcome.TESTS_PASSED else TestExecutionOutcome.TESTS_FAILED,
                             summary = if (code == 0) "Passed via Antigravity CLI: ${te.command ?: te.toolName}" else "Failed (exit=$code)",
                             workingDir = workspaceDir.absolutePath,
+                            sourceRevision = te.sourceRevision,
                         )
                     }
-                    val derivedBuildEvidence = toolList.filter { it.isBuildCommand }.map { be ->
-                        val code = be.exitCode ?: if (be.success) 0 else 1
+                    val derivedBuildEvidence = toolList.filter { it.isBuildCommand }.mapNotNull { be ->
+                        val code = be.exitCode ?: return@mapNotNull null
                         val apkFile = File(workspaceDir, "app/build/outputs/apk")
                             .takeIf { it.isDirectory }
                             ?.walkTopDown()
@@ -1242,6 +1252,7 @@ class TeamAgentRunner(
                     fileLockManager = fileLockManager,
                     mcpToolInvoker = effectiveMcpInvoker,
                     permissions = effectivePermissions,
+                    verificationStorage = File(context.filesDir, "verification"),
                 )
                 // No whole-loop withTimeout: a fixed wall-clock window around the entire step cut
                 // off agents that were progressing normally. The loop bounds each request

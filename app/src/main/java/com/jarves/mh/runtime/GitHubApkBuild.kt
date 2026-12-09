@@ -162,6 +162,63 @@ class GitHubApkBuildService(
     private val githubAuthProfile: com.jarves.mh.multiagent.git.GitHubCliAuthProfile =
         com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(),
 ) {
+    internal suspend fun verificationMetadata(
+        workspace: File,
+        runId: String,
+        head: String,
+    ): com.jarves.mh.multiagent.engine.CiVerificationMetadata? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (!Regex("[0-9]+").matches(runId) || !Regex("[0-9a-fA-F]{40}").matches(head)) return@withContext null
+            val repo = repositorySlug(workspace)
+                ?.takeIf { Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+").matches(it) } ?: return@withContext null
+            fun query(command: String): String? =
+                shell.run(workspace, GUEST_WORKSPACE, command).let { (exit, output) -> output.takeIf { exit == 0 } }
+
+            val sourceStatus = query("git status --porcelain --untracked-files=all -- . ':(exclude).orqen/'")
+            if (sourceStatus == null || sourceStatus.isNotBlank()) return@withContext null
+            val checkedOut = query("git rev-parse --verify HEAD")?.trim()
+            if (!head.equals(checkedOut, ignoreCase = true)) return@withContext null
+            val endpoint = "repos/$repo/actions/runs/$runId"
+            val run = query("gh api $endpoint")?.let(::orgJsonObject) ?: return@withContext null
+            val workflow = run.optString("path").substringBefore('@')
+            val stepName = when (workflow) {
+                GitHubActionsWorkflow.RELATIVE_PATH -> "Run unit tests"
+                ".github/workflows/android-build.yml", ".github/workflows/android-build.yaml" -> "Unit tests"
+                else -> return@withContext null
+            }
+            if (run.optString("id") != runId || run.optString("status") != "completed" ||
+                run.optString("conclusion") != "success" || !head.equals(run.optString("head_sha"), true) ||
+                !repo.equals(run.optJSONObject("repository")?.optString("full_name"), true) ||
+                !repo.equals(run.optJSONObject("head_repository")?.optString("full_name"), true) ||
+                run.optString("event") !in setOf("push", "workflow_dispatch")
+            ) return@withContext null
+            val source = query("git show $head:$workflow") ?: return@withContext null
+            val command = UNIT_TEST_COMMAND.findAll(source)
+                .filter { it.groupValues[1] == stepName }.singleOrNull()?.groupValues?.get(2)?.trim()
+                ?: return@withContext null
+            val attempt = run.optInt("run_attempt").takeIf { it > 0 } ?: return@withContext null
+            val jobs = query("gh api '$endpoint/attempts/$attempt/jobs?per_page=100' --paginate --jq '.jobs[] | {conclusion, steps: [.steps[] | {name, conclusion}]}'")
+                ?.lineSequence()?.mapNotNull(::orgJsonObject)?.toList() ?: return@withContext null
+            val successfulJobSteps = jobs.flatMap { job ->
+                if (job.optString("conclusion") != "success") emptyList()
+                else job.optJSONArray("steps")?.let { steps ->
+                    (0 until steps.length()).mapNotNull(steps::optJSONObject)
+                }.orEmpty()
+            }
+            val unitTests = successfulJobSteps.singleOrNull { it.optString("name") == stepName }
+                ?.optString("conclusion") ?: return@withContext null
+            val builtApk = successfulJobSteps.any {
+                it.optString("name") in setOf("Assemble debug APK", "Build debug APK") && it.optString("conclusion") == "success"
+            }
+            val digests = query("gh api '$endpoint/artifacts?per_page=100' --paginate --jq '.artifacts[] | .digest // empty'")
+                ?.lineSequence()?.map(String::trim)?.filter(String::isNotBlank)?.toSet() ?: return@withContext null
+            if (query("git status --porcelain --untracked-files=all -- . ':(exclude).orqen/'") != "") return@withContext null
+            com.jarves.mh.multiagent.engine.CiVerificationMetadata(runId, head, "success", unitTests, command, digests, repo, builtApk)
+        }
+
+    private fun orgJsonObject(text: String): org.json.JSONObject? =
+        runCatching { org.json.JSONObject(text) }.getOrNull()
+
     /**
      * Ensures [workspace] has a GitHub remote. If missing and the user is authenticated with `gh`,
      * automatically initializes git (if needed), commits the project, creates a private GitHub
@@ -619,6 +676,9 @@ class GitHubApkBuildService(
 
     companion object {
         /** Any PRoot mount point works; the caller maps the host workspace here. */
+        private val UNIT_TEST_COMMAND = Regex(
+            """(?m)^[ \t]*- name: (Unit tests|Run unit tests)[ \t]*\r?\n[ \t]+run:[ \t]+([^\r\n]+)$""",
+        )
         const val GUEST_WORKSPACE = "/workspace/project"
 
         /** Sanitizes any user-defined project name into a valid GitHub repository name. */

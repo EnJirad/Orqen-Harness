@@ -43,6 +43,7 @@ data class ToolExecutionEvidence(
     val modifiedFiles: List<String> = emptyList(),
     val isTestCommand: Boolean = false,
     val isBuildCommand: Boolean = false,
+    val sourceRevision: String? = null,
 )
 
 data class TestExecutionEvidence(
@@ -67,6 +68,7 @@ data class TestExecutionEvidence(
      * A timed-out run is never a pass, even if the captured exit code happens to be 0.
      */
     val timedOut: Boolean = false,
+    val sourceRevision: String? = null,
 )
 
 data class BuildVerificationEvidence(
@@ -262,6 +264,7 @@ class WorkspaceToolExecutor(
     private val fileLockManager: FileLockManager? = null,
     private val mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
     private val permissions: AgentExecutionPermissions? = null,
+    private val verificationStorage: File? = null,
 ) {
     private val effectivePermissions: AgentExecutionPermissions = permissions ?: AgentExecutionPermissions(
         allowWorkspaceTools = true,
@@ -948,7 +951,7 @@ class WorkspaceToolExecutor(
                 val dedupKey = com.jarves.mh.multiagent.engine.VerificationDeduplicator.key(
                     workspaceDir, cmd, workspaceRevision,
                 )
-                val ledger = runCatching { VerificationLedger.forWorkspace(workspaceDir) }.getOrNull()
+                val ledger = verificationStorage?.let { VerificationLedger.forWorkspace(workspaceDir, it) }
                 if (!args.optBoolean("force", false) && ledger != null && isTestCommand(cmd)) {
                     val reusable = ledger.findReusable(cmd, workspaceRevision, System.currentTimeMillis())
                     if (reusable != null) {
@@ -958,14 +961,27 @@ class WorkspaceToolExecutor(
                                 command = cmd,
                                 startedAtMs = started,
                                 completedAtMs = System.currentTimeMillis(),
-                                exitCode = 0,
+                                exitCode = reusable.exitCode,
                                 stdout = "Reused verified evidence for revision $workspaceRevision " +
                                     "(${reusable.summary.ifBlank { "previously passed" }}). " +
                                     "Pass {\"force\":true} to execute again.",
                                 success = true,
                                 isTestCommand = true,
                             ),
-                            null,
+                            TestExecutionEvidence(
+                                command = cmd,
+                                startedAtMs = reusable.startedAtMillis,
+                                completedAtMs = reusable.completedAtMillis,
+                                exitCode = reusable.exitCode,
+                                stdout = "",
+                                stderr = "",
+                                outcome = TestExecutionOutcome.TESTS_PASSED,
+                                summary = "Reused verified test evidence",
+                                taskId = taskId,
+                                stepId = stepId,
+                                workingDir = workspaceDir.absolutePath,
+                                sourceRevision = workspaceRevision,
+                            ),
                             null,
                         )
                     }
@@ -1022,6 +1038,7 @@ class WorkspaceToolExecutor(
                         failedCount = counts.second,
                         skippedCount = counts.third,
                         timedOut = res.timedOut,
+                        sourceRevision = workspaceRevision,
                     )
                 } else null
                 val buildEv = if (isBuild) {
@@ -1416,21 +1433,27 @@ class WorkspaceToolExecutor(
         }
 
         private val testCommandPatterns = listOf(
-            Regex("""(?:^|[\s/&|;])(?:\./)?gradlew?\b.*\b(?:test\w*|check|connected\w*androidtest)\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])pytest\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])python3?\s+-m\s+(?:pytest|unittest)\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])(?:npx\s+)?(?:jest|vitest|mocha|ava)\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])cargo\s+test\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])go\s+test\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])(?:mvn|\./mvnw)\b.*\btest\b""", RegexOption.IGNORE_CASE),
-            Regex("""(?:^|[\s/&|;])(?:dotnet\s+test|ctest|phpunit|rspec|bundle\s+exec\s+rspec)\b""", RegexOption.IGNORE_CASE),
+            Regex("""^(?:\./)?gradlew?\b.*\b(?:test\w*|check|connected\w*androidtest)\b""", RegexOption.IGNORE_CASE),
+            Regex("""^pytest\b""", RegexOption.IGNORE_CASE),
+            Regex("""^python3?\s+-m\s+(?:pytest|unittest)\b""", RegexOption.IGNORE_CASE),
+            Regex("""^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b""", RegexOption.IGNORE_CASE),
+            Regex("""^(?:npx\s+)?(?:jest|vitest|mocha|ava)\b""", RegexOption.IGNORE_CASE),
+            Regex("""^cargo\s+test\b""", RegexOption.IGNORE_CASE),
+            Regex("""^go\s+test\b""", RegexOption.IGNORE_CASE),
+            Regex("""^(?:mvn|\./mvnw)\b.*\btest\b""", RegexOption.IGNORE_CASE),
+            Regex("""^(?:dotnet\s+test|ctest|phpunit|rspec|bundle\s+exec\s+rspec)\b""", RegexOption.IGNORE_CASE),
+        )
+
+        private val testDiscoveryOnly = Regex(
+            """(?:^|\s)(?:--dry-run|--collect-only|--listTests|--help|--version)(?:\s|$)""",
         )
 
         fun isTestCommand(command: String): Boolean {
             val trimmed = command.trim()
-            if (trimmed.isBlank()) return false
-            return testCommandPatterns.any { it.containsMatchIn(trimmed) }
+            if (trimmed.isBlank() || trimmed.any { it in "\n\r|;&<>" }) return false
+            if (testDiscoveryOnly.containsMatchIn(trimmed)) return false
+            val gradleDryRun = Regex("""^(?:\./)?gradlew?\b.*\s-m(?:\s|$)""", RegexOption.IGNORE_CASE)
+            return !gradleDryRun.containsMatchIn(trimmed) && testCommandPatterns.any { it.containsMatchIn(trimmed) }
         }
 
         fun parseTestCounts(output: String): Triple<Int?, Int?, Int?> {
