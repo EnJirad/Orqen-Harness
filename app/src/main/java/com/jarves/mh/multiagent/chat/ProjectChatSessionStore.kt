@@ -1,13 +1,14 @@
 package com.jarves.mh.multiagent.chat
 
-import com.jarves.mh.multiagent.model.AgentSlot
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure-Kotlin, crash-safe persistent store managing multiple isolated chat sessions per Team Project.
@@ -18,6 +19,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Guarantees:
  * - Every read and write is keyed strictly by `(projectId, chatId)`.
+ * - Per-project fine-grained locking + lock-free snapshot cache: loading or migrating a large
+ *   project NEVER blocks opening, peeking, or mutating any other project.
+ * - Streaming bounded JSON parsing (`ChatHistoryStorageGuard`) reads even multi-megabyte legacy
+ *   or bloated chat files with constant heap memory and automatically compacts them on disk.
+ * - Bounded LRU RAM cache automatically evicts idle clean projects/chats while preserving active
+ *   and dirty entries.
  * - First initialization automatically migrates non-empty legacy `.orqen_chat.json` messages into the initial chat session.
  * - Fresh projects with no saved history keep an empty session list (zero files written on disk) until a message
  *   is persisted or the user explicitly creates a new chat.
@@ -38,9 +45,10 @@ class ProjectChatSessionStore(
      * chats, or clearing chats while background coroutines read/write chat files.
      */
     private val asyncPersistence: Boolean = false,
+    private val storageBudget: ChatStorageBudget = ChatStorageBudget(maxMessagesPerChat = maxMessagesPerChat),
 ) {
     private data class ProjectIndexState(
-        var activeChatId: String,
+        @Volatile var activeChatId: String,
         val sessions: MutableList<ProjectChatSession>,
         val taskOwners: MutableMap<String, String> = LinkedHashMap(),
         var defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
@@ -53,9 +61,25 @@ class ProjectChatSessionStore(
         val taskOwners: Map<String, String>,
     )
 
-    private val lock = Any()
-    private val indexCache = mutableMapOf<String, ProjectIndexState>()
-    private val messagesCache = mutableMapOf<ProjectChatSessionKey, MutableList<GroupChatMessage>>()
+    private val effectiveMaxMessages: Int = maxMessagesPerChat.coerceAtLeast(1)
+    private val effectiveBudget: ChatStorageBudget =
+        if (storageBudget.maxMessagesPerChat == effectiveMaxMessages) {
+            storageBudget
+        } else {
+            storageBudget.copy(maxMessagesPerChat = effectiveMaxMessages)
+        }
+
+    // Per-project locks prevent a slow disk read / legacy migration on Project A from ever
+    // stalling Project B (root cause of small-project "Loading older messages" ANR hangs).
+    private val projectLocks = ConcurrentHashMap<String, Any>()
+    private val indexCache = ConcurrentHashMap<String, ProjectIndexState>()
+    private val messagesCache = ConcurrentHashMap<ProjectChatSessionKey, MutableList<GroupChatMessage>>()
+    // Immutable lock-free snapshots for O(1) main-thread-safe peeks with zero monitor contention.
+    private val snapshotCache = ConcurrentHashMap<String, ProjectChatSnapshot>()
+    private val messagesSnapshotCache = ConcurrentHashMap<ProjectChatSessionKey, List<GroupChatMessage>>()
+    private val accessClock = AtomicLong(0L)
+    private val projectLastAccess = ConcurrentHashMap<String, Long>()
+    private val chatLastAccess = ConcurrentHashMap<ProjectChatSessionKey, Long>()
 
     private val pendingWriteLock = Any()
     private val pendingIndexWrites = LinkedHashMap<String, IndexWriteSnapshot>()
@@ -73,78 +97,114 @@ class ProjectChatSessionStore(
         null
     }
 
-    /**
-     * Pure in-memory O(1) check whether [projectId] is already warm in RAM.
-     * Never performs disk I/O.
-     */
-    fun hasCachedProject(projectId: String): Boolean = synchronized(lock) {
-        indexCache.containsKey(projectId)
+    private fun projectLock(projectId: String): Any =
+        projectLocks.computeIfAbsent(projectId) { Any() }
+
+    private fun touchProject(projectId: String) {
+        projectLastAccess[projectId] = accessClock.incrementAndGet()
     }
 
-    /**
-     * Pure in-memory fast-path for instant project re-entry: returns the active [ProjectChatSnapshot]
-     * if [projectId]'s index and active chat messages are already cached in RAM, or `null` if disk
-     * loading is required. Never performs disk I/O, so it is safe to call synchronously on the
-     * Android Main Thread to prevent empty-chat flashes when exiting and re-entering a project.
-     */
-    fun peekCachedSnapshot(projectId: String): ProjectChatSnapshot? = synchronized(lock) {
-        val state = indexCache[projectId] ?: return@synchronized null
-        val activeSessionExists = state.sessions.any { it.chatId == state.activeChatId }
-        val activeMessages = if (activeSessionExists) {
-            messagesCache[ProjectChatSessionKey(projectId, state.activeChatId)]?.toList()
-                ?: return@synchronized null
-        } else {
-            emptyList()
-        }
-        ProjectChatSnapshot(
+    private fun touchChat(key: ProjectChatSessionKey) {
+        chatLastAccess[key] = accessClock.incrementAndGet()
+    }
+
+    private fun publishActiveSnapshotLocked(
+        projectId: String,
+        state: ProjectIndexState,
+        activeMessages: List<GroupChatMessage>,
+    ): ProjectChatSnapshot {
+        val snap = ProjectChatSnapshot(
             projectId = projectId,
             sessions = sortedSessionsLocked(state),
             activeChatId = state.activeChatId,
             activeMessages = activeMessages,
         )
+        snapshotCache[projectId] = snap
+        touchProject(projectId)
+        return snap
+    }
+
+    /**
+     * Pure in-memory lock-free O(1) check whether [projectId] is already warm in RAM.
+     * Never performs disk I/O and never blocks behind other projects.
+     */
+    fun hasCachedProject(projectId: String): Boolean = indexCache.containsKey(projectId)
+
+    /**
+     * Diagnostic helper: current number of projects warm in RAM.
+     */
+    fun cachedProjectCount(): Int = indexCache.size
+
+    /**
+     * Diagnostic helper: current number of chat message lists warm in RAM.
+     */
+    fun cachedChatCount(): Int = messagesCache.size
+
+    /**
+     * Pure in-memory lock-free fast-path for instant project re-entry: returns the active
+     * [ProjectChatSnapshot] if [projectId]'s index and active chat messages are already cached in RAM,
+     * or `null` if disk loading is required. Never performs disk I/O and never acquires any lock,
+     * so it is safe to call synchronously even while another project is loading from disk.
+     */
+    fun peekCachedSnapshot(projectId: String): ProjectChatSnapshot? {
+        val snap = snapshotCache[projectId] ?: return null
+        touchProject(projectId)
+        return snap
     }
 
     /**
      * Pure in-memory fast-path for switching to [chatId] when its messages are already cached.
-     * Updates `activeChatId` in memory (and schedules async index persistence if enabled) without
-     * blocking on disk reads; returns `null` if [projectId] or [chatId] must be loaded from disk.
+     * Locks only [projectId] (never blocks other projects), updates `activeChatId` in memory
+     * (and schedules async index persistence if enabled) without blocking on disk reads; returns
+     * `null` if [projectId] or [chatId] must be loaded from disk.
      */
-    fun peekCachedChatSnapshot(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(lock) {
+    fun peekCachedChatSnapshot(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(projectLock(projectId)) {
         val state = indexCache[projectId] ?: return@synchronized null
         val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
             ?: return@synchronized null
-        val cachedMessages = messagesCache[ProjectChatSessionKey(projectId, target.chatId)]?.toList()
-            ?: return@synchronized null
+        val key = ProjectChatSessionKey(projectId, target.chatId)
+        val cachedMessages = messagesCache[key]?.toList() ?: return@synchronized null
+        touchChat(key)
         if (state.activeChatId != target.chatId) {
             state.activeChatId = target.chatId
             persistIndexLocked(projectId, state)
         }
-        ProjectChatSnapshot(
-            projectId = projectId,
-            sessions = sortedSessionsLocked(state),
-            activeChatId = target.chatId,
-            activeMessages = cachedMessages,
-        )
+        publishActiveSnapshotLocked(projectId, state, cachedMessages)
     }
 
     /**
-     * Pure in-memory lookup of cached messages for `(projectId, chatId)`.
+     * Pure in-memory lock-free lookup of cached messages for `(projectId, chatId)`.
      * Returns `null` on cache miss so callers can load on `Dispatchers.IO`.
      */
-    fun peekCachedMessages(projectId: String, chatId: String): List<GroupChatMessage>? = synchronized(lock) {
-        val state = indexCache[projectId] ?: return@synchronized null
-        if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
-            return@synchronized emptyList()
+    fun peekCachedMessages(projectId: String, chatId: String): List<GroupChatMessage>? {
+        val key = ProjectChatSessionKey(projectId, chatId)
+        messagesSnapshotCache[key]?.let {
+            touchChat(key)
+            return it
         }
-        messagesCache[ProjectChatSessionKey(projectId, chatId)]?.toList()
+        val snap = snapshotCache[projectId]
+        if (snap != null) {
+            return if (snap.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
+                emptyList()
+            } else {
+                null
+            }
+        }
+        val state = indexCache[projectId] ?: return null
+        return synchronized(projectLock(projectId)) {
+            if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
+                emptyList()
+            } else {
+                messagesSnapshotCache[key] ?: messagesCache[key]?.toList()
+            }
+        }
     }
 
     /**
-     * Pure in-memory lookup of the cached active chat ID for [projectId], or `null` if not loaded.
+     * Pure in-memory lock-free lookup of the cached active chat ID for [projectId], or `null` if not loaded.
      */
-    fun peekCachedActiveChatId(projectId: String): String? = synchronized(lock) {
-        indexCache[projectId]?.activeChatId
-    }
+    fun peekCachedActiveChatId(projectId: String): String? =
+        snapshotCache[projectId]?.activeChatId ?: indexCache[projectId]?.activeChatId
 
     /**
      * Blocks until all queued background writes (when [asyncPersistence] is enabled) have finished
@@ -161,91 +221,99 @@ class ProjectChatSessionStore(
         defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
         legacyTitle: String = ProjectChatSession.LEGACY_CHAT_TITLE,
         nowMillis: Long = System.currentTimeMillis(),
-    ): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrPrepareProjectIndexLocked(projectId, defaultTitle, legacyTitle)
-        val activeMessages = if (state.sessions.any { it.chatId == state.activeChatId }) {
-            loadMessagesLocked(projectId, state.activeChatId).toList()
-        } else {
-            emptyList()
+    ): ProjectChatSnapshot {
+        val snapshot = synchronized(projectLock(projectId)) {
+            val state = loadOrPrepareProjectIndexLocked(projectId, defaultTitle, legacyTitle)
+            val activeMessages = if (state.sessions.any { it.chatId == state.activeChatId }) {
+                loadMessagesLocked(projectId, state.activeChatId).toList()
+            } else {
+                emptyList()
+            }
+            publishActiveSnapshotLocked(projectId, state, activeMessages)
         }
-        ProjectChatSnapshot(
-            projectId = projectId,
-            sessions = sortedSessionsLocked(state),
-            activeChatId = state.activeChatId,
-            activeMessages = activeMessages,
-        )
+        evictOverflowLru(keepProjectId = projectId, keepChatId = snapshot.activeChatId)
+        return snapshot
     }
 
     fun createNewChat(
         projectId: String,
         title: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
         nowMillis: Long = System.currentTimeMillis(),
-    ): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrPrepareProjectIndexLocked(projectId, title, ProjectChatSession.LEGACY_CHAT_TITLE)
-        val cleanTitle = title.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
-        var candidateId = newChatId()
-        while (candidateId == state.activeChatId || state.sessions.any { it.chatId == candidateId }) {
-            candidateId = newChatId()
+    ): ProjectChatSnapshot {
+        val snapshot = synchronized(projectLock(projectId)) {
+            val state = loadOrPrepareProjectIndexLocked(projectId, title, ProjectChatSession.LEGACY_CHAT_TITLE)
+            val cleanTitle = title.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
+            var candidateId = newChatId()
+            while (candidateId == state.activeChatId || state.sessions.any { it.chatId == candidateId }) {
+                candidateId = newChatId()
+            }
+            val newSession = ProjectChatSession(
+                chatId = candidateId,
+                projectId = projectId,
+                title = cleanTitle,
+                createdAtMillis = nowMillis,
+                updatedAtMillis = nowMillis,
+                messageCount = 0,
+                lastMessagePreview = "",
+            )
+            state.sessions.add(0, newSession)
+            state.activeChatId = newSession.chatId
+            val key = ProjectChatSessionKey(projectId, newSession.chatId)
+            messagesCache[key] = mutableListOf()
+            messagesSnapshotCache[key] = emptyList()
+            touchChat(key)
+            persistMessagesLocked(projectId, newSession.chatId, emptyList())
+            persistIndexLocked(projectId, state)
+            publishActiveSnapshotLocked(projectId, state, emptyList())
         }
-        val newSession = ProjectChatSession(
-            chatId = candidateId,
-            projectId = projectId,
-            title = cleanTitle,
-            createdAtMillis = nowMillis,
-            updatedAtMillis = nowMillis,
-            messageCount = 0,
-            lastMessagePreview = "",
-        )
-        state.sessions.add(0, newSession)
-        state.activeChatId = newSession.chatId
-        val key = ProjectChatSessionKey(projectId, newSession.chatId)
-        messagesCache[key] = mutableListOf()
-        persistMessagesLocked(projectId, newSession.chatId, emptyList())
-        persistIndexLocked(projectId, state)
-        ProjectChatSnapshot(
-            projectId = projectId,
-            sessions = sortedSessionsLocked(state),
-            activeChatId = newSession.chatId,
-            activeMessages = emptyList(),
-        )
+        evictOverflowLru(keepProjectId = projectId, keepChatId = snapshot.activeChatId)
+        return snapshot
     }
 
-    fun switchChat(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(lock) {
-        val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
-            ?: return@synchronized null
-        val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
-            ?: return@synchronized null
-        state.activeChatId = target.chatId
-        persistIndexLocked(projectId, state)
-        val messages = loadMessagesLocked(projectId, target.chatId).toList()
-        ProjectChatSnapshot(
-            projectId = projectId,
-            sessions = sortedSessionsLocked(state),
-            activeChatId = target.chatId,
-            activeMessages = messages,
-        )
+    fun switchChat(projectId: String, chatId: String): ProjectChatSnapshot? {
+        val snapshot = synchronized(projectLock(projectId)) {
+            val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+                ?: return@synchronized null
+            val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
+                ?: return@synchronized null
+            state.activeChatId = target.chatId
+            persistIndexLocked(projectId, state)
+            val messages = loadMessagesLocked(projectId, target.chatId).toList()
+            publishActiveSnapshotLocked(projectId, state, messages)
+        }
+        if (snapshot != null) {
+            evictOverflowLru(keepProjectId = projectId, keepChatId = snapshot.activeChatId)
+        }
+        return snapshot
     }
 
     fun getActiveChatId(
         projectId: String,
         defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
-    ): String = synchronized(lock) {
+    ): String = synchronized(projectLock(projectId)) {
+        touchProject(projectId)
         loadOrPrepareProjectIndexLocked(projectId, defaultTitle, ProjectChatSession.LEGACY_CHAT_TITLE).activeChatId
     }
 
-    fun listSessions(projectId: String): List<ProjectChatSession> = synchronized(lock) {
+    fun listSessions(projectId: String): List<ProjectChatSession> = synchronized(projectLock(projectId)) {
         val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
             ?: return@synchronized emptyList()
+        touchProject(projectId)
         sortedSessionsLocked(state)
     }
 
-    fun getMessages(projectId: String, chatId: String): List<GroupChatMessage> = synchronized(lock) {
-        val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
-            ?: return@synchronized emptyList()
-        if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
-            return@synchronized emptyList()
+    fun getMessages(projectId: String, chatId: String): List<GroupChatMessage> {
+        val result = synchronized(projectLock(projectId)) {
+            val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+                ?: return@synchronized emptyList()
+            if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
+                return@synchronized emptyList()
+            }
+            touchProject(projectId)
+            loadMessagesLocked(projectId, chatId).toList()
         }
-        loadMessagesLocked(projectId, chatId).toList()
+        evictOverflowLru(keepProjectId = projectId, keepChatId = chatId)
+        return result
     }
 
     /**
@@ -260,46 +328,52 @@ class ProjectChatSessionStore(
         taskId: String,
         chatId: String,
         overwrite: Boolean = false,
-    ): String? = synchronized(lock) {
+    ): String? {
         val cleanProject = projectId.trim()
         val cleanTask = taskId.trim()
         val cleanChat = chatId.trim()
-        if (cleanProject.isBlank() || cleanTask.isBlank() || cleanChat.isBlank()) return@synchronized null
-        val state = loadOrPrepareProjectIndexLocked(
-            cleanProject,
-            ProjectChatSession.DEFAULT_CHAT_TITLE,
-            ProjectChatSession.LEGACY_CHAT_TITLE,
-        )
-        val existing = state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
-        if (existing != null && !overwrite) {
-            return@synchronized existing
+        if (cleanProject.isBlank() || cleanTask.isBlank() || cleanChat.isBlank()) return null
+        return synchronized(projectLock(cleanProject)) {
+            val state = loadOrPrepareProjectIndexLocked(
+                cleanProject,
+                ProjectChatSession.DEFAULT_CHAT_TITLE,
+                ProjectChatSession.LEGACY_CHAT_TITLE,
+            )
+            val existing = state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
+            if (existing != null && !overwrite) {
+                return@synchronized existing
+            }
+            if (existing != cleanChat) {
+                state.taskOwners[cleanTask] = cleanChat
+                persistIndexLocked(cleanProject, state)
+            }
+            cleanChat
         }
-        if (existing != cleanChat) {
-            state.taskOwners[cleanTask] = cleanChat
-            persistIndexLocked(cleanProject, state)
-        }
-        cleanChat
     }
 
-    fun getTaskOwnerChatId(projectId: String, taskId: String?): String? = synchronized(lock) {
+    fun getTaskOwnerChatId(projectId: String, taskId: String?): String? {
         val cleanProject = projectId.trim()
         val cleanTask = taskId?.trim().orEmpty()
-        if (cleanProject.isBlank() || cleanTask.isBlank()) return@synchronized null
-        val state = loadExistingProjectIndexLocked(
-            cleanProject,
-            ProjectChatSession.LEGACY_CHAT_TITLE,
-        ) ?: return@synchronized null
-        state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanProject.isBlank() || cleanTask.isBlank()) return null
+        return synchronized(projectLock(cleanProject)) {
+            val state = loadExistingProjectIndexLocked(
+                cleanProject,
+                ProjectChatSession.LEGACY_CHAT_TITLE,
+            ) ?: return@synchronized null
+            state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
+        }
     }
 
-    fun getTaskOwners(projectId: String): Map<String, String> = synchronized(lock) {
+    fun getTaskOwners(projectId: String): Map<String, String> {
         val cleanProject = projectId.trim()
-        if (cleanProject.isBlank()) return@synchronized emptyMap()
-        val state = loadExistingProjectIndexLocked(
-            cleanProject,
-            ProjectChatSession.LEGACY_CHAT_TITLE,
-        ) ?: return@synchronized emptyMap()
-        LinkedHashMap(state.taskOwners)
+        if (cleanProject.isBlank()) return emptyMap()
+        return synchronized(projectLock(cleanProject)) {
+            val state = loadExistingProjectIndexLocked(
+                cleanProject,
+                ProjectChatSession.LEGACY_CHAT_TITLE,
+            ) ?: return@synchronized emptyMap()
+            LinkedHashMap(state.taskOwners)
+        }
     }
 
     fun appendMessage(
@@ -307,103 +381,128 @@ class ProjectChatSessionStore(
         chatId: String,
         message: GroupChatMessage,
         nowMillis: Long = message.timestamp,
-    ): AppendChatMessageResult = synchronized(lock) {
-        val state = loadOrPrepareProjectIndexLocked(
-            projectId,
-            ProjectChatSession.DEFAULT_CHAT_TITLE,
-            ProjectChatSession.LEGACY_CHAT_TITLE,
-        )
-        val activeWasEphemeral = state.sessions.none { it.chatId == state.activeChatId }
-        val existingIdx = state.sessions.indexOfFirst { it.chatId == chatId && it.projectId == projectId }
-        val currentSession = if (existingIdx >= 0) {
-            state.sessions[existingIdx]
-        } else {
-            val recovered = ProjectChatSession(
-                chatId = chatId,
-                projectId = projectId,
-                title = state.defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
-                createdAtMillis = nowMillis,
-                updatedAtMillis = nowMillis,
+    ): AppendChatMessageResult {
+        val (compactedMessage, _) = ChatHistoryStorageGuard.compactMessage(message, effectiveBudget)
+        return synchronized(projectLock(projectId)) {
+            val state = loadOrPrepareProjectIndexLocked(
+                projectId,
+                ProjectChatSession.DEFAULT_CHAT_TITLE,
+                ProjectChatSession.LEGACY_CHAT_TITLE,
             )
-            state.sessions.add(recovered)
-            recovered
-        }
-        if (activeWasEphemeral) {
-            state.activeChatId = chatId
-        }
+            val activeWasEphemeral = state.sessions.none { it.chatId == state.activeChatId }
+            val existingIdx = state.sessions.indexOfFirst { it.chatId == chatId && it.projectId == projectId }
+            val currentSession = if (existingIdx >= 0) {
+                state.sessions[existingIdx]
+            } else {
+                val recovered = ProjectChatSession(
+                    chatId = chatId,
+                    projectId = projectId,
+                    title = state.defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
+                    createdAtMillis = nowMillis,
+                    updatedAtMillis = nowMillis,
+                )
+                state.sessions.add(recovered)
+                recovered
+            }
+            if (activeWasEphemeral) {
+                state.activeChatId = chatId
+            }
 
-        val list = loadMessagesLocked(projectId, chatId)
-        list.add(message)
-        if (list.size > maxMessagesPerChat) {
-            val trimmed = list.takeLast(maxMessagesPerChat).toMutableList()
-            messagesCache[ProjectChatSessionKey(projectId, chatId)] = trimmed
-        }
-        val finalList = messagesCache[ProjectChatSessionKey(projectId, chatId)] ?: list
+            val key = ProjectChatSessionKey(projectId, chatId)
+            val list = loadMessagesLocked(projectId, chatId)
+            list.add(compactedMessage)
+            if (list.size > effectiveMaxMessages) {
+                val trimmed = list.takeLast(effectiveMaxMessages).toMutableList()
+                messagesCache[key] = trimmed
+            }
+            val finalList = messagesCache[key] ?: list
+            val immutableMessages = finalList.toList()
+            messagesSnapshotCache[key] = immutableMessages
+            touchChat(key)
 
-        val updatedTitle = if (message.isUser && ProjectChatSession.isDefaultTitle(currentSession.title)) {
-            ProjectChatSession.deriveTitleFromUserMessage(message.text, fallback = currentSession.title)
-        } else {
-            currentSession.title
-        }
-        val updatedSession = currentSession.copy(
-            title = updatedTitle,
-            updatedAtMillis = maxOf(currentSession.updatedAtMillis, nowMillis),
-            messageCount = finalList.size,
-            lastMessagePreview = ProjectChatSession.derivePreview(message.text),
-        )
-        val replaceIdx = state.sessions.indexOfFirst { it.chatId == chatId }
-        if (replaceIdx >= 0) {
-            state.sessions[replaceIdx] = updatedSession
-        }
-
-        persistMessagesLocked(projectId, chatId, finalList)
-        persistIndexLocked(projectId, state)
-
-        AppendChatMessageResult(
-            projectId = projectId,
-            chatId = chatId,
-            message = message,
-            updatedChatMessages = finalList.toList(),
-            updatedSessions = sortedSessionsLocked(state),
-            activeChatId = state.activeChatId,
-            belongsToActiveChat = (state.activeChatId == chatId),
-        )
-    }
-
-    fun clearChat(projectId: String, chatId: String, nowMillis: Long = System.currentTimeMillis()): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrPrepareProjectIndexLocked(
-            projectId,
-            ProjectChatSession.DEFAULT_CHAT_TITLE,
-            ProjectChatSession.LEGACY_CHAT_TITLE,
-        )
-        val key = ProjectChatSessionKey(projectId, chatId)
-        messagesCache[key] = mutableListOf()
-        val idx = state.sessions.indexOfFirst { it.chatId == chatId }
-        if (idx >= 0) {
-            persistMessagesLocked(projectId, chatId, emptyList())
-            state.sessions[idx] = state.sessions[idx].copy(
-                messageCount = 0,
-                lastMessagePreview = "",
-                updatedAtMillis = nowMillis,
+            val updatedTitle = if (compactedMessage.isUser && ProjectChatSession.isDefaultTitle(currentSession.title)) {
+                ProjectChatSession.deriveTitleFromUserMessage(compactedMessage.text, fallback = currentSession.title)
+            } else {
+                currentSession.title
+            }
+            val updatedSession = currentSession.copy(
+                title = updatedTitle,
+                updatedAtMillis = maxOf(currentSession.updatedAtMillis, nowMillis),
+                messageCount = immutableMessages.size,
+                lastMessagePreview = ProjectChatSession.derivePreview(compactedMessage.text),
             )
+            val replaceIdx = state.sessions.indexOfFirst { it.chatId == chatId }
+            if (replaceIdx >= 0) {
+                state.sessions[replaceIdx] = updatedSession
+            }
+
+            val sortedSessions = sortedSessionsLocked(state)
+            val belongsToActive = (state.activeChatId == chatId)
+            if (belongsToActive) {
+                snapshotCache[projectId] = ProjectChatSnapshot(
+                    projectId = projectId,
+                    sessions = sortedSessions,
+                    activeChatId = state.activeChatId,
+                    activeMessages = immutableMessages,
+                )
+            } else {
+                snapshotCache[projectId]?.let { existingSnap ->
+                    snapshotCache[projectId] = existingSnap.copy(sessions = sortedSessions)
+                }
+            }
+            touchProject(projectId)
+
+            persistMessagesLocked(projectId, chatId, immutableMessages)
             persistIndexLocked(projectId, state)
+
+            AppendChatMessageResult(
+                projectId = projectId,
+                chatId = chatId,
+                message = compactedMessage,
+                updatedChatMessages = immutableMessages,
+                updatedSessions = sortedSessions,
+                activeChatId = state.activeChatId,
+                belongsToActiveChat = belongsToActive,
+            )
         }
-        val activeMessages = if (state.activeChatId == chatId || state.sessions.none { it.chatId == state.activeChatId }) {
-            emptyList()
-        } else {
-            loadMessagesLocked(projectId, state.activeChatId).toList()
-        }
-        ProjectChatSnapshot(
-            projectId = projectId,
-            sessions = sortedSessionsLocked(state),
-            activeChatId = state.activeChatId,
-            activeMessages = activeMessages,
-        )
     }
 
-    fun deleteProjectData(projectId: String) = synchronized(lock) {
+    fun clearChat(projectId: String, chatId: String, nowMillis: Long = System.currentTimeMillis()): ProjectChatSnapshot =
+        synchronized(projectLock(projectId)) {
+            val state = loadOrPrepareProjectIndexLocked(
+                projectId,
+                ProjectChatSession.DEFAULT_CHAT_TITLE,
+                ProjectChatSession.LEGACY_CHAT_TITLE,
+            )
+            val key = ProjectChatSessionKey(projectId, chatId)
+            messagesCache[key] = mutableListOf()
+            messagesSnapshotCache[key] = emptyList()
+            touchChat(key)
+            val idx = state.sessions.indexOfFirst { it.chatId == chatId }
+            if (idx >= 0) {
+                persistMessagesLocked(projectId, chatId, emptyList())
+                state.sessions[idx] = state.sessions[idx].copy(
+                    messageCount = 0,
+                    lastMessagePreview = "",
+                    updatedAtMillis = nowMillis,
+                )
+                persistIndexLocked(projectId, state)
+            }
+            val activeMessages = if (state.activeChatId == chatId || state.sessions.none { it.chatId == state.activeChatId }) {
+                emptyList()
+            } else {
+                loadMessagesLocked(projectId, state.activeChatId).toList()
+            }
+            publishActiveSnapshotLocked(projectId, state, activeMessages)
+        }
+
+    fun deleteProjectData(projectId: String) = synchronized(projectLock(projectId)) {
         indexCache.remove(projectId)
+        snapshotCache.remove(projectId)
+        projectLastAccess.remove(projectId)
         messagesCache.keys.removeAll { it.projectId == projectId }
+        messagesSnapshotCache.keys.removeAll { it.projectId == projectId }
+        chatLastAccess.keys.removeAll { it.projectId == projectId }
         val exec = writer
         if (exec != null) {
             synchronized(pendingWriteLock) {
@@ -420,7 +519,7 @@ class ProjectChatSessionStore(
         }
     }
 
-    fun evictInMemoryCache(keepProjectId: String?, keepChatId: String?) = synchronized(lock) {
+    fun evictInMemoryCache(keepProjectId: String?, keepChatId: String?) {
         val dirtyProjects: Set<String>
         val dirtyChatKeys: Set<ProjectChatSessionKey>
         synchronized(pendingWriteLock) {
@@ -428,12 +527,100 @@ class ProjectChatSessionStore(
             dirtyChatKeys = pendingMessageWrites.keys.toSet()
         }
         val inactiveProjects = indexCache.keys.filter { it != keepProjectId && it !in dirtyProjects }
-        inactiveProjects.forEach { indexCache.remove(it) }
+        inactiveProjects.forEach { pid ->
+            synchronized(projectLock(pid)) {
+                val stillDirty = synchronized(pendingWriteLock) {
+                    pid in pendingIndexWrites || pendingMessageWrites.keys.any { it.projectId == pid }
+                }
+                if (!stillDirty) {
+                    indexCache.remove(pid)
+                    snapshotCache.remove(pid)
+                    projectLastAccess.remove(pid)
+                    messagesCache.keys.removeAll { it.projectId == pid }
+                    messagesSnapshotCache.keys.removeAll { it.projectId == pid }
+                    chatLastAccess.keys.removeAll { it.projectId == pid }
+                }
+            }
+        }
         val inactiveKeys = messagesCache.keys.filter { key ->
             key !in dirtyChatKeys &&
                 (key.projectId != keepProjectId || (keepChatId != null && key.chatId != keepChatId))
         }
-        inactiveKeys.forEach { messagesCache.remove(it) }
+        inactiveKeys.forEach { key ->
+            synchronized(projectLock(key.projectId)) {
+                val stillDirty = synchronized(pendingWriteLock) { key in pendingMessageWrites }
+                if (!stillDirty) {
+                    messagesCache.remove(key)
+                    messagesSnapshotCache.remove(key)
+                    chatLastAccess.remove(key)
+                    val activeId = indexCache[key.projectId]?.activeChatId
+                    if (activeId == key.chatId) {
+                        snapshotCache.remove(key.projectId)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evictOverflowLru(keepProjectId: String?, keepChatId: String?) {
+        if (indexCache.size <= effectiveBudget.maxCachedProjects &&
+            messagesCache.size <= effectiveBudget.maxCachedChats
+        ) {
+            return
+        }
+        val dirtyProjects: Set<String>
+        val dirtyChatKeys: Set<ProjectChatSessionKey>
+        synchronized(pendingWriteLock) {
+            dirtyProjects = pendingIndexWrites.keys.toSet() + pendingMessageWrites.keys.map { it.projectId }.toSet()
+            dirtyChatKeys = pendingMessageWrites.keys.toSet()
+        }
+
+        if (indexCache.size > effectiveBudget.maxCachedProjects) {
+            val overflowProjects = indexCache.size - effectiveBudget.maxCachedProjects
+            val victims = indexCache.keys
+                .filter { it != keepProjectId && it !in dirtyProjects }
+                .sortedBy { projectLastAccess[it] ?: 0L }
+                .take(overflowProjects)
+            victims.forEach { pid ->
+                synchronized(projectLock(pid)) {
+                    val stillDirty = synchronized(pendingWriteLock) {
+                        pid in pendingIndexWrites || pendingMessageWrites.keys.any { it.projectId == pid }
+                    }
+                    if (!stillDirty) {
+                        indexCache.remove(pid)
+                        snapshotCache.remove(pid)
+                        projectLastAccess.remove(pid)
+                        messagesCache.keys.removeAll { it.projectId == pid }
+                        messagesSnapshotCache.keys.removeAll { it.projectId == pid }
+                        chatLastAccess.keys.removeAll { it.projectId == pid }
+                    }
+                }
+            }
+        }
+
+        if (messagesCache.size > effectiveBudget.maxCachedChats) {
+            val overflowChats = messagesCache.size - effectiveBudget.maxCachedChats
+            val victims = messagesCache.keys
+                .filter { key ->
+                    key !in dirtyChatKeys &&
+                        !(key.projectId == keepProjectId && (keepChatId == null || key.chatId == keepChatId))
+                }
+                .sortedBy { chatLastAccess[it] ?: 0L }
+                .take(overflowChats)
+            victims.forEach { key ->
+                synchronized(projectLock(key.projectId)) {
+                    val stillDirty = synchronized(pendingWriteLock) { key in pendingMessageWrites }
+                    if (!stillDirty) {
+                        messagesCache.remove(key)
+                        messagesSnapshotCache.remove(key)
+                        chatLastAccess.remove(key)
+                        if (indexCache[key.projectId]?.activeChatId == key.chatId) {
+                            snapshotCache.remove(key.projectId)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun newChatId(): String = "chat-${UUID.randomUUID().toString().take(12)}"
@@ -454,14 +641,20 @@ class ProjectChatSessionStore(
                     parsed.activeChatId = parsed.sessions.first().chatId
                 }
                 indexCache[projectId] = parsed
+                touchProject(projectId)
                 return parsed
             }
         }
 
-        // First initialization for this project: migrate legacy `.orqen_chat.json` only if it contains messages.
+        // First initialization for this project: migrate legacy `.orqen_chat.json` using the
+        // streaming bounded parser so even a multi-megabyte legacy file cannot OOM or stall.
         val legacyFile = runCatching { legacyChatFileProvider(projectId) }.getOrNull()
         val legacyMessages = if (legacyFile != null && legacyFile.isFile) {
-            parseMessagesJson(legacyFile)
+            ChatHistoryStorageGuard.streamParseMessagesFile(
+                file = legacyFile,
+                maxMessages = effectiveMaxMessages,
+                budget = effectiveBudget,
+            ).messages
         } else {
             emptyList()
         }
@@ -490,9 +683,13 @@ class ProjectChatSessionStore(
         )
         indexCache[projectId] = created
         val key = ProjectChatSessionKey(projectId, initialSession.chatId)
-        val trimmedLegacy = legacyMessages.takeLast(maxMessagesPerChat).toMutableList()
+        val trimmedLegacy = legacyMessages.takeLast(effectiveMaxMessages).toMutableList()
+        val immutableLegacy = trimmedLegacy.toList()
         messagesCache[key] = trimmedLegacy
-        persistMessagesLocked(projectId, initialSession.chatId, trimmedLegacy)
+        messagesSnapshotCache[key] = immutableLegacy
+        touchChat(key)
+        publishActiveSnapshotLocked(projectId, created, immutableLegacy)
+        persistMessagesLocked(projectId, initialSession.chatId, immutableLegacy)
         persistIndexLocked(projectId, created)
         return created
     }
@@ -518,15 +715,35 @@ class ProjectChatSessionStore(
             defaultTitle = cleanDefault,
         )
         indexCache[projectId] = fresh
+        touchProject(projectId)
         return fresh
     }
 
     private fun loadMessagesLocked(projectId: String, chatId: String): MutableList<GroupChatMessage> {
         val key = ProjectChatSessionKey(projectId, chatId)
-        messagesCache[key]?.let { return it }
+        messagesCache[key]?.let {
+            touchChat(key)
+            return it
+        }
         val file = messagesFileLocked(projectId, chatId, createDir = false)
-        val loaded = if (file.isFile) parseMessagesJson(file).toMutableList() else mutableListOf()
+        val loadResult = if (file.isFile) {
+            ChatHistoryStorageGuard.streamParseMessagesFile(
+                file = file,
+                maxMessages = effectiveMaxMessages,
+                budget = effectiveBudget,
+            )
+        } else {
+            null
+        }
+        val loaded = loadResult?.messages?.toMutableList() ?: mutableListOf()
+        val immutable = loaded.toList()
         messagesCache[key] = loaded
+        messagesSnapshotCache[key] = immutable
+        touchChat(key)
+        // Automatically shrink bloated/corrupt-tail files on disk so future opens are instant.
+        if (loadResult != null && loadResult.needsDiskCompaction) {
+            persistMessagesLocked(projectId, chatId, immutable)
+        }
         return loaded
     }
 
@@ -584,7 +801,7 @@ class ProjectChatSessionStore(
     }
 
     private fun persistMessagesLocked(projectId: String, chatId: String, messages: List<GroupChatMessage>) {
-        val snapshot = messages.takeLast(maxMessagesPerChat).toList()
+        val snapshot = messages.takeLast(effectiveMaxMessages).toList()
         val exec = writer
         if (exec != null) {
             val key = ProjectChatSessionKey(projectId, chatId)
@@ -745,46 +962,6 @@ class ProjectChatSessionStore(
         }
         ProjectIndexState(activeChatId = resolvedActive, sessions = sessions, taskOwners = taskOwners)
     }.getOrNull()
-
-    private fun parseMessagesJson(file: File): List<GroupChatMessage> = runCatching {
-        val raw = file.readText()
-        if (raw.isBlank()) return emptyList()
-        val arr = JSONArray(raw)
-        val loaded = mutableListOf<GroupChatMessage>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val slotId = obj.optString("senderSlot").takeIf { it.isNotBlank() && it != "null" }
-            val slot = slotId?.let { AgentSlot.fromId(it) }
-            val typeName = obj.optString("messageType", GroupMessageType.NORMAL.name)
-            val msgType = runCatching { GroupMessageType.valueOf(typeName) }.getOrDefault(GroupMessageType.NORMAL)
-            val details = mutableListOf<String>()
-            obj.optJSONArray("workDetails")?.let { dArr ->
-                for (j in 0 until dArr.length()) details += dArr.optString(j)
-            }
-            val imgs = mutableListOf<String>()
-            obj.optJSONArray("imagePaths")?.let { iArr ->
-                for (j in 0 until iArr.length()) imgs += iArr.optString(j)
-            }
-            loaded += GroupChatMessage(
-                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
-                senderSlot = slot,
-                senderName = obj.optString("senderName"),
-                isUser = obj.optBoolean("isUser", slot == null),
-                text = obj.optString("text"),
-                timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
-                messageType = msgType,
-                relatedTaskId = obj.optString("relatedTaskId").takeIf { it.isNotBlank() },
-                relatedFilePath = obj.optString("relatedFilePath").takeIf { it.isNotBlank() },
-                relatedCommitSha = obj.optString("relatedCommitSha").takeIf { it.isNotBlank() },
-                workStatus = obj.optString("workStatus").takeIf { it.isNotBlank() },
-                workDetails = details,
-                imagePaths = imgs,
-                suggestedTaskPrompt = obj.optString("suggestedTaskPrompt").takeIf { it.isNotBlank() },
-                apkFilePath = obj.optString("apkFilePath").takeIf { it.isNotBlank() },
-            )
-        }
-        loaded
-    }.getOrDefault(emptyList())
 
     private fun atomicWriteText(target: File, content: String) {
         target.parentFile?.mkdirs()

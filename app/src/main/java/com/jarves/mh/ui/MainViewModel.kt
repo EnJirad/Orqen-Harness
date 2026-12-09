@@ -564,7 +564,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val soloSupervisor = ContinuousSupervisor()
     val autonomousEngine = AutonomousExecutionEngine(fileLockManager)
     private val teamPrefs = application.getSharedPreferences("orqen_team_agents", Context.MODE_PRIVATE)
-    private val teamChatManager = TeamChatManager(application, "default_team")
+    private val teamChatManagerDelegate = lazy {
+        TeamChatManager(getApplication(), "default_team", asyncPersistence = true)
+    }
+    private val teamChatManager: TeamChatManager by teamChatManagerDelegate
     val gitCoordinator = GitCoordinator(
         File(
             application.filesDir,
@@ -843,6 +846,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 },
+                onLoadFailed = {
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (_state.value.activeTeamProject?.id == projectId) {
+                            _state.update { it.copy(teamChatHistoryLoading = false) }
+                        }
+                    }
+                },
             )
         }
     }
@@ -858,11 +868,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             storageFile = File(getApplication<Application>().filesDir, "orqen_chat_drafts.json"),
             taskStore = orqenTaskStore,
             asyncPersistence = true,
+            asyncLoad = true,
         )
     }
 
     fun loadSingleChatDraft(projectId: String?, chatId: String?): String {
         if (projectId.isNullOrBlank()) return ""
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            chatDraftStore.awaitLoaded(2_000L)
+        }
         return chatDraftStore.getDraftText(chatDraftStore.singleProjectKey(projectId, chatId.orEmpty()))
     }
 
@@ -885,6 +899,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadTeamChatDraft(projectId: String?, conversationId: String? = null): String {
         if (projectId.isNullOrBlank()) return ""
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            chatDraftStore.awaitLoaded(2_000L)
+        }
         val effectiveConv = teamDraftConversationId(projectId, conversationId ?: _state.value.activeTeamChatId)
         return chatDraftStore.getDraftText(chatDraftStore.teamProjectKey(projectId, effectiveConv))
     }
@@ -1458,6 +1475,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val initialProviderProfile: ProviderProfile = preferences.loadProvider(vault, initialAgentKind)
+
     private val _state = MutableStateFlow(
         AppUiState(
             startupMessage = str(R.string.vm_checking_device),
@@ -1466,8 +1485,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             initialLanguageSelected = preferences.initialLanguageSelected,
             agentKind = initialAgentKind,
             primaryAgentKind = initialPrimaryAgentKind,
-            provider = preferences.loadProvider(vault, initialAgentKind),
-            activeApiKeyName = vault.list(preferences.loadProvider(vault, initialAgentKind).kind.name)
+            provider = initialProviderProfile,
+            activeApiKeyName = vault.list(initialProviderProfile.kind.name)
                 .firstOrNull(ApiKeyInfo::isActive)?.name,
             antigravityAuth = AntigravityAuthState(
                 status = if (preferences.antigravitySignedIn) AntigravityAuthStatus.SIGNED_IN else AntigravityAuthStatus.SIGNED_OUT,
@@ -5083,6 +5102,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     teamFileLocks = updatedLocks ?: cur.teamFileLocks,
                                 )
                             }
+                        }
+                    }
+                },
+                onLoadFailed = {
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (_state.value.activeTeamProject?.id == project.id) {
+                            _state.update { cur -> cur.copy(teamChatHistoryLoading = false) }
                         }
                     }
                 },
@@ -13944,6 +13970,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeLiveVoiceSession = null
         stopAndroidLogcat()
         runCatching { projectChatSessionStore.flushPendingWrites() }
+        if (teamChatManagerDelegate.isInitialized()) {
+            runCatching { teamChatManager.flushPendingWrites() }
+        }
         super.onCleared()
     }
 

@@ -8,6 +8,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -16,6 +17,12 @@ import javax.crypto.spec.GCMParameterSpec
 class ApiKeyVault(context: Context) {
     private val preferences = context.getSharedPreferences("pocket_secrets", Context.MODE_PRIVATE)
     private val alias = "pocket-provider-key"
+    // Lock-free O(1) presence cache avoids repeated AndroidKeyStore Binder IPC & AES-GCM decrypts
+    // on hot `contains(providerId)` checks (never stores plaintext secrets).
+    private val presenceCache = ConcurrentHashMap<String, Boolean>()
+    // Cached opaque AndroidKeyStore handle (contains no extractable key bytes in Java heap).
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
 
     @Synchronized
     fun put(providerId: String, secret: String) {
@@ -26,6 +33,7 @@ class ApiKeyVault(context: Context) {
             add(providerId, "Primary", secret)
         } else {
             putEncrypted(secretKey(providerId, active.id), secret)
+            presenceCache[providerId] = true
         }
     }
 
@@ -42,6 +50,7 @@ class ApiKeyVault(context: Context) {
         entries += entry.copy(isActive = false)
         savePool(providerId, entries)
         if (entries.size == 1) setActiveId(providerId, entry.id)
+        presenceCache[providerId] = true
         return entry.copy(isActive = entries.size == 1)
     }
 
@@ -63,6 +72,7 @@ class ApiKeyVault(context: Context) {
     fun activate(providerId: String, keyId: String): Boolean {
         if (ensurePool(providerId).none { it.id == keyId }) return false
         setActiveId(providerId, keyId)
+        presenceCache.remove(providerId)
         return true
     }
 
@@ -75,6 +85,7 @@ class ApiKeyVault(context: Context) {
             preferences.edit().remove(activeKey(providerId)).apply()
             remaining.firstOrNull()?.let { setActiveId(providerId, it.id) }
         }
+        presenceCache.remove(providerId)
     }
 
     /** Decrypted copy of every saved key, grouped by provider, for password-protected backups. */
@@ -104,6 +115,7 @@ class ApiKeyVault(context: Context) {
     @Synchronized
     fun importAll(backup: JSONObject) {
         preferences.edit().clear().commit()
+        presenceCache.clear()
         backup.keys().forEach { providerId ->
             val keys = backup.optJSONArray(providerId) ?: return@forEach
             val entries = mutableListOf<ApiKeyInfo>()
@@ -133,7 +145,17 @@ class ApiKeyVault(context: Context) {
             .apply()
     }
 
-    fun contains(providerId: String): Boolean = get(providerId) != null
+    fun contains(providerId: String): Boolean {
+        presenceCache[providerId]?.let { return it }
+        // Fast negative check before acquiring lock or touching AndroidKeyStore Binder IPC.
+        if (!preferences.contains(poolKey(providerId)) && !preferences.contains("$providerId.value")) {
+            presenceCache[providerId] = false
+            return false
+        }
+        val present = get(providerId) != null
+        presenceCache[providerId] = present
+        return present
+    }
 
     @Synchronized
     fun remove(providerId: String) {
@@ -144,6 +166,7 @@ class ApiKeyVault(context: Context) {
             .remove(poolKey(providerId))
             .remove(activeKey(providerId))
             .apply()
+        presenceCache[providerId] = false
     }
 
     @Synchronized
@@ -152,9 +175,21 @@ class ApiKeyVault(context: Context) {
         return getEncrypted(secretKey(providerId, active.id))
     }
 
-    private fun getEncrypted(storageId: String): String? = runCatching {
-        val iv = Base64.decode(preferences.getString("$storageId.iv", null), Base64.NO_WRAP)
-        val encrypted = Base64.decode(preferences.getString("$storageId.value", null), Base64.NO_WRAP)
+    private fun getEncrypted(storageId: String): String? {
+        val ivRaw = preferences.getString("$storageId.iv", null) ?: return null
+        val encRaw = preferences.getString("$storageId.value", null) ?: return null
+        val attempt = decryptPayload(ivRaw, encRaw)
+        if (attempt != null) return attempt
+        if (cachedSecretKey != null) {
+            cachedSecretKey = null
+            return decryptPayload(ivRaw, encRaw)
+        }
+        return null
+    }
+
+    private fun decryptPayload(ivRaw: String, encRaw: String): String? = runCatching {
+        val iv = Base64.decode(ivRaw, Base64.NO_WRAP)
+        val encrypted = Base64.decode(encRaw, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
         // Also clean on read so keys saved before this fix (e.g. a token wrapped across lines) still work.
@@ -206,17 +241,20 @@ class ApiKeyVault(context: Context) {
     private fun secretKey(providerId: String, id: String) = "$providerId.pool.$id"
 
     private fun getOrCreateKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(
-                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .build(),
-            )
-            generateKey()
-        }
+        val resolved = (keyStore.getKey(alias, null) as? SecretKey)
+            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build(),
+                )
+                generateKey()
+            }
+        cachedSecretKey = resolved
+        return resolved
     }
 }
 

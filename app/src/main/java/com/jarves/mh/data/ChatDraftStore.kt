@@ -6,6 +6,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DraftChatMode {
@@ -53,11 +55,19 @@ class ChatDraftStore(
      * the WAL busy_timeout while agents hold the writer lock (ANR root cause).
      */
     private val asyncPersistence: Boolean = false,
+    /**
+     * When true, initial hydration from SQLite / legacy JSON runs asynchronously on the background
+     * daemon thread instead of blocking the constructor on the Android Main Thread (prevents ANRs
+     * if SQLite is held by WAL busy_timeout when first opening a project or typing).
+     * Live edits and clears made before hydration finishes always take precedence.
+     */
+    private val asyncLoad: Boolean = false,
 ) {
     private val lock = Any()
+    private val diskWriteLock = Any()
     private val pendingOps = java.util.LinkedHashMap<String, ChatDraftRecord?>()
     private val pendingLock = Any()
-    private val writer: java.util.concurrent.ExecutorService? = if (asyncPersistence) {
+    private val writer: java.util.concurrent.ExecutorService? = if (asyncPersistence || asyncLoad) {
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "orqen-draft-writer").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
         }
@@ -65,10 +75,43 @@ class ChatDraftStore(
     private val flushQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     private val revisionCounter = AtomicLong(0L)
     private val drafts = ConcurrentHashMap<String, ChatDraftRecord>()
+    // Tracks keys mutated/cleared before async hydration completes so stale disk rows never overwrite live edits.
+    private val locallyMutatedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val loadedLatch = CountDownLatch(1)
 
     init {
-        loadAll()
+        val exec = writer
+        if (asyncLoad && exec != null) {
+            runCatching {
+                exec.execute {
+                    try {
+                        loadAll()
+                    } finally {
+                        loadedLatch.countDown()
+                    }
+                }
+            }.onFailure {
+                loadedLatch.countDown()
+            }
+        } else {
+            try {
+                loadAll()
+            } finally {
+                loadedLatch.countDown()
+            }
+        }
     }
+
+    /** Returns true once initial disk/SQLite hydration has completed. */
+    fun isLoaded(): Boolean = loadedLatch.count == 0L
+
+    /**
+     * Waits up to [timeoutMs] for initial async hydration to complete.
+     * Call only from background / IO threads (never the Android Main Thread).
+     */
+    fun awaitLoaded(timeoutMs: Long = 5_000L): Boolean =
+        runCatching { loadedLatch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }
+            .getOrDefault(false)
 
     fun singleProjectKey(projectId: String, chatId: String): String =
         "single:${projectId.trim()}:${chatId.trim().ifBlank { "default" }}"
@@ -124,6 +167,7 @@ class ChatDraftStore(
             val cleanAttachments = attachments.map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
             if (text.isEmpty() && cleanAttachments.isEmpty()) {
+                locallyMutatedKeys.add(conversationKey)
                 drafts.remove(conversationKey)
                 persist(conversationKey, null)
                 return true
@@ -145,6 +189,7 @@ class ChatDraftStore(
                 cursorEnd = clampedEnd,
                 attachments = cleanAttachments,
             )
+            locallyMutatedKeys.add(conversationKey)
             drafts[conversationKey] = record
             persist(conversationKey, record)
             return true
@@ -158,6 +203,7 @@ class ChatDraftStore(
     fun clearDraft(conversationKey: String) {
         if (conversationKey.isBlank()) return
         synchronized(lock) {
+            locallyMutatedKeys.add(conversationKey)
             drafts.remove(conversationKey)
             persist(conversationKey, null)
         }
@@ -175,7 +221,7 @@ class ChatDraftStore(
     fun pendingWriteCount(): Int = synchronized(pendingLock) { pendingOps.size }
 
     private fun persist(key: String, record: ChatDraftRecord?) {
-        val w = writer
+        val w = if (asyncPersistence) writer else null
         if (w == null) {
             writeThrough(key, record)
             return
@@ -202,7 +248,9 @@ class ChatDraftStore(
             copy
         }
         if (taskStore == null) {
-            synchronized(lock) { persistToDiskLocked() }
+            // Snapshot in-memory drafts without holding `lock` during JSON serialization & file I/O.
+            val snapshot = synchronized(lock) { LinkedHashMap(drafts) }
+            persistSnapshotToDisk(snapshot)
             return
         }
         batch.forEach { (key, record) -> writeThrough(key, record) }
@@ -211,7 +259,8 @@ class ChatDraftStore(
     private fun writeThrough(key: String, record: ChatDraftRecord?) {
         val store = taskStore
         if (store == null) {
-            persistToDiskLocked()
+            val snapshot = LinkedHashMap(drafts)
+            persistSnapshotToDisk(snapshot)
             return
         }
         runCatching {
@@ -237,94 +286,108 @@ class ChatDraftStore(
     }
 
     private fun loadAll() {
-        synchronized(lock) {
-            var maxRev = 0L
-            // 1. Load from SQLite if attached
-            val store = taskStore
-            if (store != null) {
-                runCatching {
-                    store.listAllChatDrafts().forEach { entity ->
-                        if (entity.draftText.isEmpty() && entity.attachments.isEmpty()) return@forEach
-                        if (entity.revision > maxRev) maxRev = entity.revision
-                        drafts[entity.draftKey] = ChatDraftRecord(
-                            conversationKey = entity.draftKey,
-                            text = entity.draftText,
-                            cursorPosition = entity.cursorEnd.coerceIn(0, entity.draftText.length),
-                            revision = entity.revision,
-                            updatedAtMs = entity.updatedAtMs,
-                            projectId = entity.projectId,
-                            conversationId = entity.conversationId,
-                            mode = entity.mode,
-                            cursorStart = entity.cursorStart.coerceIn(0, entity.draftText.length),
-                            cursorEnd = entity.cursorEnd.coerceIn(0, entity.draftText.length),
-                            attachments = entity.attachments,
-                        )
-                    }
-                }
-            }
+        // Perform all SQLite & disk I/O OUTSIDE `synchronized(lock)` so live Main-Thread
+        // keystrokes (`saveDraft` / `clearDraft`) never stall behind initial hydration.
+        val loadedFromDisk = LinkedHashMap<String, ChatDraftRecord>()
+        var maxRev = 0L
 
-            // 2. Load legacy JSON file (and migrate into SQLite if SQLite is attached)
-            if (storageFile.isFile && storageFile.length() > 0L) {
-                runCatching {
-                    val root = JSONObject(storageFile.readText())
-                    val keys = root.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        if (drafts.containsKey(key)) continue
-                        val obj = root.optJSONObject(key) ?: continue
-                        val text = obj.optString("text", "")
-                        val attachArr = obj.optJSONArray("attachments")
-                        val attachments = buildList {
-                            if (attachArr != null) {
-                                for (i in 0 until attachArr.length()) {
-                                    val s = attachArr.optString(i)
-                                    if (s.isNotBlank()) add(s)
-                                }
-                            }
-                        }
-                        if (text.isEmpty() && attachments.isEmpty()) continue
-                        val rev = obj.optLong("revision", 1L)
-                        if (rev > maxRev) maxRev = rev
-                        val (pId, cId, m) = parseKeyMetadata(key)
-                        val cursorPos = obj.optInt("cursorPosition", text.length).coerceIn(0, text.length)
-                        val record = ChatDraftRecord(
-                            conversationKey = key,
-                            text = text,
-                            cursorPosition = cursorPos,
-                            revision = rev,
-                            updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
-                            projectId = obj.optString("projectId", pId).ifBlank { pId },
-                            conversationId = obj.optString("conversationId", cId).ifBlank { cId },
-                            mode = obj.optString("mode", m).ifBlank { m },
-                            cursorStart = obj.optInt("cursorStart", cursorPos).coerceIn(0, text.length),
-                            cursorEnd = obj.optInt("cursorEnd", cursorPos).coerceIn(0, text.length),
-                            attachments = attachments,
-                        )
-                        drafts[key] = record
-                        taskStore?.let { store ->
-                            runCatching {
-                                store.upsertChatDraft(
-                                    PersistentChatDraftEntity(
-                                        draftKey = record.conversationKey,
-                                        projectId = record.projectId,
-                                        conversationId = record.conversationId,
-                                        mode = record.mode,
-                                        draftText = record.text,
-                                        cursorStart = record.cursorStart,
-                                        cursorEnd = record.cursorEnd,
-                                        attachments = record.attachments,
-                                        revision = record.revision,
-                                        updatedAtMs = record.updatedAtMs,
-                                    ),
-                                )
+        // 1. Load from SQLite if attached
+        val store = taskStore
+        if (store != null) {
+            runCatching {
+                store.listAllChatDrafts().forEach { entity ->
+                    if (entity.draftText.isEmpty() && entity.attachments.isEmpty()) return@forEach
+                    if (entity.revision > maxRev) maxRev = entity.revision
+                    loadedFromDisk[entity.draftKey] = ChatDraftRecord(
+                        conversationKey = entity.draftKey,
+                        text = entity.draftText,
+                        cursorPosition = entity.cursorEnd.coerceIn(0, entity.draftText.length),
+                        revision = entity.revision,
+                        updatedAtMs = entity.updatedAtMs,
+                        projectId = entity.projectId,
+                        conversationId = entity.conversationId,
+                        mode = entity.mode,
+                        cursorStart = entity.cursorStart.coerceIn(0, entity.draftText.length),
+                        cursorEnd = entity.cursorEnd.coerceIn(0, entity.draftText.length),
+                        attachments = entity.attachments,
+                    )
+                }
+            }
+        }
+
+        // 2. Load legacy JSON file (and migrate into SQLite if SQLite is attached)
+        val migratedToSqlite = mutableListOf<ChatDraftRecord>()
+        if (storageFile.isFile && storageFile.length() > 0L) {
+            runCatching {
+                val root = JSONObject(storageFile.readText())
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (loadedFromDisk.containsKey(key)) continue
+                    val obj = root.optJSONObject(key) ?: continue
+                    val text = obj.optString("text", "")
+                    val attachArr = obj.optJSONArray("attachments")
+                    val attachments = buildList {
+                        if (attachArr != null) {
+                            for (i in 0 until attachArr.length()) {
+                                val s = attachArr.optString(i)
+                                if (s.isNotBlank()) add(s)
                             }
                         }
                     }
+                    if (text.isEmpty() && attachments.isEmpty()) continue
+                    val rev = obj.optLong("revision", 1L)
+                    if (rev > maxRev) maxRev = rev
+                    val (pId, cId, m) = parseKeyMetadata(key)
+                    val cursorPos = obj.optInt("cursorPosition", text.length).coerceIn(0, text.length)
+                    val record = ChatDraftRecord(
+                        conversationKey = key,
+                        text = text,
+                        cursorPosition = cursorPos,
+                        revision = rev,
+                        updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
+                        projectId = obj.optString("projectId", pId).ifBlank { pId },
+                        conversationId = obj.optString("conversationId", cId).ifBlank { cId },
+                        mode = obj.optString("mode", m).ifBlank { m },
+                        cursorStart = obj.optInt("cursorStart", cursorPos).coerceIn(0, text.length),
+                        cursorEnd = obj.optInt("cursorEnd", cursorPos).coerceIn(0, text.length),
+                        attachments = attachments,
+                    )
+                    loadedFromDisk[key] = record
+                    migratedToSqlite += record
                 }
             }
-            if (maxRev > revisionCounter.get()) {
-                revisionCounter.set(maxRev)
+        }
+
+        if (store != null && migratedToSqlite.isNotEmpty()) {
+            migratedToSqlite.forEach { record ->
+                if (record.conversationKey in locallyMutatedKeys) return@forEach
+                runCatching {
+                    store.upsertChatDraft(
+                        PersistentChatDraftEntity(
+                            draftKey = record.conversationKey,
+                            projectId = record.projectId,
+                            conversationId = record.conversationId,
+                            mode = record.mode,
+                            draftText = record.text,
+                            cursorStart = record.cursorStart,
+                            cursorEnd = record.cursorEnd,
+                            attachments = record.attachments,
+                            revision = record.revision,
+                            updatedAtMs = record.updatedAtMs,
+                        ),
+                    )
+                }
             }
+        }
+
+        synchronized(lock) {
+            loadedFromDisk.forEach { (key, record) ->
+                if (key !in locallyMutatedKeys && !drafts.containsKey(key)) {
+                    drafts[key] = record
+                }
+            }
+            revisionCounter.accumulateAndGet(maxRev) { cur, loaded -> maxOf(cur, loaded) }
         }
     }
 
@@ -339,32 +402,34 @@ class ChatDraftStore(
         }
     }
 
-    private fun persistToDiskLocked() {
-        runCatching {
-            storageFile.parentFile?.mkdirs()
-            val root = JSONObject()
-            drafts.forEach { (key, rec) ->
-                root.put(
-                    key,
-                    JSONObject().apply {
-                        put("text", rec.text)
-                        put("cursorPosition", rec.cursorPosition)
-                        put("cursorStart", rec.cursorStart)
-                        put("cursorEnd", rec.cursorEnd)
-                        put("projectId", rec.projectId)
-                        put("conversationId", rec.conversationId)
-                        put("mode", rec.mode)
-                        put("attachments", JSONArray(rec.attachments))
-                        put("revision", rec.revision)
-                        put("updatedAtMs", rec.updatedAtMs)
-                    },
-                )
-            }
-            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(root.toString())
-            if (!tmp.renameTo(storageFile)) {
-                storageFile.writeText(root.toString())
-                tmp.delete()
+    private fun persistSnapshotToDisk(snapshot: Map<String, ChatDraftRecord>) {
+        synchronized(diskWriteLock) {
+            runCatching {
+                storageFile.parentFile?.mkdirs()
+                val root = JSONObject()
+                snapshot.forEach { (key, rec) ->
+                    root.put(
+                        key,
+                        JSONObject().apply {
+                            put("text", rec.text)
+                            put("cursorPosition", rec.cursorPosition)
+                            put("cursorStart", rec.cursorStart)
+                            put("cursorEnd", rec.cursorEnd)
+                            put("projectId", rec.projectId)
+                            put("conversationId", rec.conversationId)
+                            put("mode", rec.mode)
+                            put("attachments", JSONArray(rec.attachments))
+                            put("revision", rec.revision)
+                            put("updatedAtMs", rec.updatedAtMs)
+                        },
+                    )
+                }
+                val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
+                tmp.writeText(root.toString())
+                if (!tmp.renameTo(storageFile)) {
+                    storageFile.writeText(root.toString())
+                    tmp.delete()
+                }
             }
         }
     }

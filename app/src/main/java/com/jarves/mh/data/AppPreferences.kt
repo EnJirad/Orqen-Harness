@@ -494,6 +494,7 @@ class AppPreferences(private val context: Context) {
     }
 
     private val chatsDir = File(context.filesDir, "chats").also { it.mkdirs() }
+    private val soloChatLock = Any()
 
     fun saveProjectChats(projectId: String, chats: List<ProjectChat>) {
         val projectDir = File(chatsDir, projectId).also { it.mkdirs() }
@@ -542,46 +543,61 @@ class AppPreferences(private val context: Context) {
         return listOf(chat)
     }
 
-    @Synchronized
     fun saveMessages(projectId: String, chatId: String, messages: List<ChatMessage>) {
-        val arr = JSONArray()
-        messages.forEach { m ->
-            arr.put(JSONObject().apply {
-                put("id", m.id)
-                put("fromUser", m.fromUser)
-                put("text", m.text)
-                put("createdAt", m.createdAt.toString())
-                put("attachments", JSONArray().apply {
-                    m.attachments.forEach { attachment ->
-                        put(JSONObject().apply {
-                            put("id", attachment.id)
-                            put("displayName", attachment.displayName)
-                            put("relativePath", attachment.relativePath)
-                            put("mimeType", attachment.mimeType)
-                            put("sizeBytes", attachment.sizeBytes)
-                        })
-                    }
+        synchronized(soloChatLock) {
+            val bounded = if (messages.size > MAX_SOLO_PERSISTED_MESSAGES) {
+                messages.takeLast(MAX_SOLO_PERSISTED_MESSAGES)
+            } else {
+                messages
+            }
+            val arr = JSONArray()
+            bounded.forEach { m ->
+                val safeText = com.jarves.mh.multiagent.chat.ChatHistoryStorageGuard.boundText(
+                    m.text,
+                    MAX_SOLO_MESSAGE_TEXT_CHARS,
+                )
+                val boundedWorkItems = if (m.workItems.size > MAX_SOLO_WORK_ITEMS_PER_MESSAGE) {
+                    m.workItems.takeLast(MAX_SOLO_WORK_ITEMS_PER_MESSAGE)
+                } else {
+                    m.workItems
+                }
+                arr.put(JSONObject().apply {
+                    put("id", m.id)
+                    put("fromUser", m.fromUser)
+                    put("text", safeText)
+                    put("createdAt", m.createdAt.toString())
+                    put("attachments", JSONArray().apply {
+                        m.attachments.forEach { attachment ->
+                            put(JSONObject().apply {
+                                put("id", attachment.id)
+                                put("displayName", attachment.displayName)
+                                put("relativePath", attachment.relativePath)
+                                put("mimeType", attachment.mimeType)
+                                put("sizeBytes", attachment.sizeBytes)
+                            })
+                        }
+                    })
+                    put("workedMillis", m.workedMillis)
+                    put("workItems", JSONArray().apply {
+                        boundedWorkItems.forEach { item ->
+                            put(JSONObject().apply {
+                                put("title", item.title.take(512))
+                                put("detail", item.detail.take(1_024))
+                                put("isComplete", item.isComplete)
+                                put("isCommand", item.isCommand)
+                            })
+                        }
+                    })
                 })
-                put("workedMillis", m.workedMillis)
-                put("workItems", JSONArray().apply {
-                    m.workItems.forEach { item ->
-                        put(JSONObject().apply {
-                            put("title", item.title)
-                            put("detail", item.detail)
-                            put("isComplete", item.isComplete)
-                            put("isCommand", item.isCommand)
-                        })
-                    }
-                })
-            })
-        }
-        val projectDir = File(chatsDir, projectId).also { it.mkdirs() }
-        val destination = File(projectDir, "$chatId.json")
-        val temporary = File(projectDir, ".$chatId.json.tmp")
-        temporary.writeText(arr.toString())
-        if (!temporary.renameTo(destination)) {
-            temporary.copyTo(destination, overwrite = true)
-            temporary.delete()
+            }
+            val projectDir = File(chatsDir, projectId).also { it.mkdirs() }
+            val destination = File(projectDir, "$chatId.json")
+            val temporary = File(projectDir, ".$chatId.json.tmp")
+            temporary.writeText(arr.toString())
+            if (!temporary.renameTo(destination)) {
+                temporary.copyTo(destination, overwrite = true)
+                temporary.delete()
+            }
         }
     }
 
@@ -648,6 +664,10 @@ class AppPreferences(private val context: Context) {
     }
 
     companion object {
+        const val MAX_SOLO_PERSISTED_MESSAGES = 300
+        const val MAX_SOLO_MESSAGE_TEXT_CHARS = 65_536
+        const val MAX_SOLO_WORK_ITEMS_PER_MESSAGE = 80
+
         /** Install and update state that describes this phone, not the user's work. */
         val DEVICE_ONLY_KEYS = setOf(
             "runtime_setup_complete",

@@ -1,5 +1,6 @@
 package com.jarves.mh.multiagent.chat
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -191,6 +192,11 @@ class ProjectChatLoadCoordinator(
         }
     }
 
+    @Volatile
+    private var lastLoadDurationMs: Long = 0L
+
+    fun lastCompletedLoadDurationMs(): Long = lastLoadDurationMs
+
     /**
      * End-to-end two-phase project entry orchestration:
      * - Warm hit: calls [onSnapshotReady] immediately on the caller thread, then runs
@@ -199,6 +205,8 @@ class ProjectChatLoadCoordinator(
      *   Phase 1 ([loadSnapshotFromDisk] on [ioDispatcher] -> [onSnapshotReady] on [mainDispatcher]
      *   if the load token is still current), and launches Phase 2 ([onBackgroundMaintenance] on
      *   [ioDispatcher]) independently so slow Git/SQLite tasks never delay message presentation.
+     * - Fault isolation: unexpected disk/parse errors invoke [onLoadFailed] on [mainDispatcher]
+     *   instead of leaving the loading spinner stuck forever.
      */
     fun openProject(
         scope: CoroutineScope,
@@ -210,16 +218,33 @@ class ProjectChatLoadCoordinator(
         onSnapshotReady: (ProjectChatSnapshot) -> Unit,
         onDeferredLoadingStarted: (preserveExistingVisibleMessages: Boolean) -> Unit,
         onBackgroundMaintenance: (suspend () -> Unit)? = null,
+        onLoadFailed: ((Throwable) -> Unit)? = null,
     ): ProjectChatLoadPlan {
+        val startNanos = System.nanoTime()
         val plan = beginProjectLoad(projectId = projectId, currentActiveProjectId = currentActiveProjectId)
         when (plan) {
             is ProjectChatLoadPlan.InstantSnapshot -> {
+                lastLoadDurationMs = (System.nanoTime() - startNanos) / 1_000_000L
                 onSnapshotReady(plan.snapshot)
             }
             is ProjectChatLoadPlan.DeferredDiskLoad -> {
                 onDeferredLoadingStarted(plan.preserveExistingVisibleMessages)
                 val historyJob = scope.launch(ioDispatcher) {
-                    val snapshot = loadSnapshotFromDisk()
+                    val snapshot = try {
+                        loadSnapshotFromDisk()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (isCurrent(plan.token)) {
+                            withContext(mainDispatcher) {
+                                if (isCurrent(plan.token)) {
+                                    onLoadFailed?.invoke(t)
+                                }
+                            }
+                        }
+                        return@launch
+                    }
+                    lastLoadDurationMs = (System.nanoTime() - startNanos) / 1_000_000L
                     if (!isCurrent(plan.token)) return@launch
                     withContext(mainDispatcher) {
                         if (isCurrent(plan.token)) {
@@ -234,7 +259,13 @@ class ProjectChatLoadCoordinator(
         if (onBackgroundMaintenance != null) {
             val maintJob = scope.launch(ioDispatcher) {
                 if (!isCurrentProject(projectId)) return@launch
-                onBackgroundMaintenance()
+                try {
+                    onBackgroundMaintenance()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Maintenance failure must never disrupt already-rendered chat history.
+                }
             }
             trackMaintenanceJob(projectId, maintJob)
         }
@@ -255,16 +286,37 @@ class ProjectChatLoadCoordinator(
         onSnapshotReady: (ProjectChatSnapshot) -> Unit,
         onDeferredLoadingStarted: () -> Unit,
         onMissingSession: () -> Unit = {},
+        onLoadFailed: ((Throwable) -> Unit)? = null,
     ): ProjectChatLoadPlan {
+        val startNanos = System.nanoTime()
         val plan = beginChatSwitch(projectId = projectId, chatId = chatId)
         when (plan) {
             is ProjectChatLoadPlan.InstantSnapshot -> {
+                lastLoadDurationMs = (System.nanoTime() - startNanos) / 1_000_000L
                 onSnapshotReady(plan.snapshot)
             }
             is ProjectChatLoadPlan.DeferredDiskLoad -> {
                 onDeferredLoadingStarted()
                 val switchJob = scope.launch(ioDispatcher) {
-                    val snapshot = loadSwitchFromDisk()
+                    val snapshot = try {
+                        loadSwitchFromDisk()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (isCurrent(plan.token)) {
+                            withContext(mainDispatcher) {
+                                if (isCurrent(plan.token)) {
+                                    if (onLoadFailed != null) {
+                                        onLoadFailed.invoke(t)
+                                    } else {
+                                        onMissingSession()
+                                    }
+                                }
+                            }
+                        }
+                        return@launch
+                    }
+                    lastLoadDurationMs = (System.nanoTime() - startNanos) / 1_000_000L
                     if (!isCurrent(plan.token)) return@launch
                     withContext(mainDispatcher) {
                         if (!isCurrent(plan.token)) return@withContext
