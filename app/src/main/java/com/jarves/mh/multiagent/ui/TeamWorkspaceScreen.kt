@@ -330,13 +330,47 @@ fun TeamWorkspaceScreen(
     var pendingFileToOpen by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val canonicalWorkspace = remember(project.id, project.slug) {
-        com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.resolveForProject(
-            appFilesDir = context.filesDir,
-            projectId = project.id,
-            projectSlug = project.slug,
+        val safeId = com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.sanitizeProjectDirId(project.id)
+        val guestSlug = com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.sanitizeGuestSlug(
+            project.slug.ifBlank { safeId },
+        )
+        val hostDir = File(
+            File(context.filesDir, com.jarves.mh.multiagent.workspace.CanonicalWorkspaceResolver.TEAM_WORKSPACES_ROOT_NAME),
+            safeId,
+        )
+        com.jarves.mh.multiagent.workspace.CanonicalWorkspace(
+            projectId = safeId,
+            hostDir = hostDir,
+            guestSlug = guestSlug,
+            guestMountPath = "/workspace/$guestSlug",
         )
     }
     val workspaceDir = canonicalWorkspace.hostDir
+    LaunchedEffect(workspaceDir.path) {
+        withContext(Dispatchers.IO) {
+            runCatching { if (!workspaceDir.exists()) workspaceDir.mkdirs() }
+        }
+    }
+
+    // Resolve encrypted ApiKeyVault lookups off the Main Thread so entering a project or switching
+    // tabs never triggers AndroidKeyStore Binder IPC / AES-GCM decryption during Compose layout.
+    val providerIdsToProbe = remember(providerConfigs, agents) {
+        (providerConfigs.map { it.id } + agents.map { it.config.providerId }).distinct().sorted()
+    }
+    val resolvedApiKeyPresence by produceState<Map<String, Boolean>?>(
+        initialValue = null,
+        key1 = providerIdsToProbe,
+        key2 = hasProviderApiKey,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            providerIdsToProbe.associateWith { id ->
+                runCatching { hasProviderApiKey(id) }.getOrDefault(false)
+            }
+        }
+    }
+    val fastHasProviderApiKey: (String) -> Boolean = remember(resolvedApiKeyPresence) {
+        { id -> resolvedApiKeyPresence?.get(id) == true }
+    }
 
     BackHandler {
         navigateWorkspaceBack()
@@ -570,7 +604,15 @@ fun TeamWorkspaceScreen(
                 )
             } else when (activeTab) {
                 TeamWorkspaceTab.CHAT -> {
-                    val hasDisconnectedAgent = remember(agents, teamAgentAntigravityAuth, defaultAntigravityAuth, providerConfigs, modelVerificationStates) {
+                    val hasDisconnectedAgent = remember(
+                        agents,
+                        teamAgentAntigravityAuth,
+                        defaultAntigravityAuth,
+                        providerConfigs,
+                        modelVerificationStates,
+                        resolvedApiKeyPresence,
+                    ) {
+                        val keyPresence = resolvedApiKeyPresence
                         agents.filter { it.config.isEnabled }.any { agent ->
                             if (modelVerificationStates[agent.config.slot.id]?.phase == ModelVerificationPhase.READY) {
                                 false
@@ -582,7 +624,7 @@ fun TeamWorkspaceScreen(
                                     val eff = if (own != null && own.status != com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT) own else defaultAntigravityAuth
                                     eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.SIGNED_OUT || eff.status == com.jarves.mh.runtime.AntigravityAuthStatus.ERROR
                                 } else {
-                                    !hasProviderApiKey(agent.config.providerId)
+                                    keyPresence != null && keyPresence[agent.config.providerId] != true
                                 }
                             }
                         }
@@ -710,7 +752,7 @@ fun TeamWorkspaceScreen(
                     providerConfigs = providerConfigs,
                     teamAgentAntigravityAuth = teamAgentAntigravityAuth,
                     defaultAntigravityAuth = defaultAntigravityAuth,
-                    hasProviderApiKey = hasProviderApiKey,
+                    hasProviderApiKey = fastHasProviderApiKey,
                     activeSupervisedTaskId = activeSupervisedTaskId,
                     supervisorSnapshots = supervisorSnapshots,
                     queueSnapshot = managerQueueSnapshot,
@@ -781,7 +823,7 @@ fun TeamWorkspaceScreen(
                     providerConfigs = providerConfigs,
                     teamAgentAntigravityAuth = teamAgentAntigravityAuth,
                     defaultAntigravityAuth = defaultAntigravityAuth,
-                    hasProviderApiKey = hasProviderApiKey,
+                    hasProviderApiKey = fastHasProviderApiKey,
                     allProviderQuotas = allProviderQuotas,
                     allProviderEstimated = allProviderEstimated,
                     continuousConfig = continuousConfig,

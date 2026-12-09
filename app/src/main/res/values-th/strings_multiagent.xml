@@ -394,4 +394,5 @@
     <string name="project_chat_active_badge">กำลังใช้งาน</string>
     <string name="project_chat_messages_count_fmt">%1$d ข้อความ</string>
     <string name="project_chat_empty_preview">ยังไม่มีข้อความ</string>
+    <string name="project_chat_load_older_fmt">โหลดข้อความเก่าเพิ่ม (เหลืออีก %1$d ข้อความ)</string>
 </resources>

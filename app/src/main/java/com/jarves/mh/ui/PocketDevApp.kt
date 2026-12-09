@@ -2781,7 +2781,24 @@ private fun RootScreenHost(
                             val activeTeamProj = state.activeTeamProject
                             if (activeTeamProj == null) {
                                 LaunchedEffect(Unit) { viewModel.setTeamScreenMode(TeamScreenMode.PROJECT_LIST) }
-                            } else com.jarves.mh.multiagent.ui.TeamWorkspaceScreen(
+                            } else {
+                                // Load persisted chat draft off the Main Thread so lazy ChatDraftStore
+                                // (SQLite + legacy JSON migration) never freezes project entry.
+                                val dashboardChatDraft by produceState(
+                                    initialValue = "",
+                                    key1 = activeTeamProj.id,
+                                    key2 = state.activeTeamChatId,
+                                ) {
+                                    val cid = state.activeTeamChatId
+                                    value = if (!cid.isNullOrBlank()) {
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            runCatching { viewModel.loadTeamChatDraft(activeTeamProj.id, cid) }.getOrDefault("")
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                com.jarves.mh.multiagent.ui.TeamWorkspaceScreen(
                                 project = activeTeamProj,
                                 projects = state.teamProjects,
                                 soloProjects = state.projects,
@@ -2911,9 +2928,7 @@ private fun RootScreenHost(
                                 onSaveTeamFileCopy = viewModel::saveTeamWorkspaceFileCopy,
                                 onShareTeamFile = viewModel::shareTeamWorkspaceFile,
                                 onDownloadTeamZip = viewModel::downloadTeamWorkspaceZip,
-                                initialChatDraft = state.activeTeamChatId?.let { cid ->
-                                    viewModel.loadTeamChatDraft(activeTeamProj.id, cid)
-                                }.orEmpty(),
+                                initialChatDraft = dashboardChatDraft,
                                 onChatDraftChanged = { draft ->
                                     val cid = state.activeTeamChatId
                                     if (!cid.isNullOrBlank()) {
@@ -2931,6 +2946,7 @@ private fun RootScreenHost(
                                 onCancelThinkingAgent = viewModel::cancelTeamChatAgent,
                                 onOpenLiveVoice = onOpenLiveVoice,
                             )
+                            }
                         }
                         TeamScreenMode.AGENT_DETAIL -> {
                             val slot = state.activePrivateSlot ?: AgentSlot.AGENT_1
@@ -3006,6 +3022,19 @@ private fun RootScreenHost(
                             var standaloneInitialScrollDone by rememberSaveable(standaloneProjId, standaloneChatId) {
                                 mutableStateOf(false)
                             }
+                            val standaloneChatDraft by produceState(
+                                initialValue = "",
+                                key1 = standaloneProjId,
+                                key2 = standaloneChatId,
+                            ) {
+                                value = if (!standaloneProjId.isNullOrBlank() && !standaloneChatId.isNullOrBlank()) {
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        runCatching { viewModel.loadTeamChatDraft(standaloneProjId, standaloneChatId) }.getOrDefault("")
+                                    }
+                                } else {
+                                    ""
+                                }
+                            }
                             CentralGroupChatScreen(
                                 teamName = state.activeTeamProject?.name ?: "ORQEN AI Team",
                                 messages = state.teamGroupMessages,
@@ -3034,9 +3063,7 @@ private fun RootScreenHost(
                                 onNewChat = viewModel::createNewTeamChat,
                                 onSelectChat = viewModel::switchTeamChat,
                                 draftConversationKey = "team:${standaloneProjId.orEmpty()}:${standaloneChatId.orEmpty()}",
-                                initialDraftText = if (!standaloneProjId.isNullOrBlank() && !standaloneChatId.isNullOrBlank()) {
-                                    viewModel.loadTeamChatDraft(standaloneProjId, standaloneChatId)
-                                } else "",
+                                initialDraftText = standaloneChatDraft,
                                 onDraftTextChanged = { draft ->
                                     if (!standaloneProjId.isNullOrBlank() && !standaloneChatId.isNullOrBlank()) {
                                         viewModel.saveTeamChatDraft(standaloneProjId, draft, conversationId = standaloneChatId)

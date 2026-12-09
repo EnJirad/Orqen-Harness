@@ -394,4 +394,5 @@
     <string name="project_chat_active_badge">Active</string>
     <string name="project_chat_messages_count_fmt">%1$d messages</string>
     <string name="project_chat_empty_preview">No messages yet</string>
+    <string name="project_chat_load_older_fmt">Load older messages (%1$d more)</string>
 </resources>

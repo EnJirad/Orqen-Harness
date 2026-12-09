@@ -42,6 +42,14 @@ data class ParsedCompletionSummary(
 private val SUMMARY_REL_PATH_REGEX = Regex(
     """(?<![:/A-Za-z0-9_])((?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_])""",
 )
+private val SUMMARY_NUMBERED_ITEM_REGEX = Regex("""^\d+[.)]\s+.+""")
+private val SUMMARY_NUMBERED_PREFIX_REGEX = Regex("""^\d+[.)]\s+""")
+
+private const val MAX_SUMMARY_RAW_CHARS = 16_000
+private const val MAX_SUMMARY_LINES = 220
+private const val MAX_SUMMARY_TOPICS = 24
+private const val MAX_BULLETS_PER_TOPIC = 20
+private const val MAX_SUMMARY_PATHS = 32
 
 /**
  * Parses a completion report message into structured topic sections and full relative
@@ -51,8 +59,9 @@ fun parseCompletionSummary(
     rawText: String,
     extraPaths: List<String> = emptyList(),
 ): ParsedCompletionSummary {
-    val sanitized = UiDisplaySafety.sanitizeForDisplay(rawText)
-    val lines = sanitized.lines()
+    val boundedRaw = if (rawText.length > MAX_SUMMARY_RAW_CHARS) rawText.take(MAX_SUMMARY_RAW_CHARS) else rawText
+    val sanitized = UiDisplaySafety.sanitizeForDisplay(boundedRaw)
+    val lines = sanitized.lines().take(MAX_SUMMARY_LINES)
     var headline = ""
     val topics = mutableListOf<CompletionSummaryTopic>()
     var currentHeading: String? = null
@@ -60,16 +69,22 @@ fun parseCompletionSummary(
     val foundPaths = linkedSetOf<String>()
 
     extraPaths.forEach { p ->
+        if (foundPaths.size >= MAX_SUMMARY_PATHS) return@forEach
         val clean = p.trim().removePrefix("./").removePrefix("/")
         if (clean.contains('/') && clean.length in 3..180) foundPaths.add(clean)
     }
 
     fun flushTopic() {
+        if (topics.size >= MAX_SUMMARY_TOPICS) {
+            currentHeading = null
+            currentBullets.clear()
+            return
+        }
         val h = currentHeading?.trim().orEmpty()
         if (h.isNotBlank() || currentBullets.isNotEmpty()) {
             topics += CompletionSummaryTopic(
                 heading = h.ifBlank { "รายละเอียดงานที่ดำเนินการ" },
-                bullets = currentBullets.toList(),
+                bullets = currentBullets.take(MAX_BULLETS_PER_TOPIC),
             )
         }
         currentHeading = null
@@ -80,10 +95,13 @@ fun parseCompletionSummary(
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty() || trimmed == "---" || trimmed == "***") continue
 
-        SUMMARY_REL_PATH_REGEX.findAll(trimmed).forEach { m ->
-            val p = m.groupValues[1].trim().removePrefix("./")
-            if (p.length in 3..180 && !p.startsWith("http")) {
-                foundPaths.add(p)
+        if (foundPaths.size < MAX_SUMMARY_PATHS) {
+            SUMMARY_REL_PATH_REGEX.findAll(trimmed).forEach { m ->
+                if (foundPaths.size >= MAX_SUMMARY_PATHS) return@forEach
+                val p = m.groupValues[1].trim().removePrefix("./")
+                if (p.length in 3..180 && !p.startsWith("http")) {
+                    foundPaths.add(p)
+                }
             }
         }
 
@@ -100,15 +118,15 @@ fun parseCompletionSummary(
             }
             trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> {
                 val itemText = cleanedNoTicks.removePrefix("- ").removePrefix("* ").removePrefix("• ").trim()
-                if (itemText.isNotBlank()) {
+                if (itemText.isNotBlank() && currentBullets.size < MAX_BULLETS_PER_TOPIC) {
                     currentBullets += itemText
                 }
             }
-            Regex("""^\d+[.)]\s+.+""").matches(cleanedNoTicks) -> {
-                val itemText = cleanedNoTicks.replaceFirst(Regex("""^\d+[.)]\s+"""), "").trim()
+            SUMMARY_NUMBERED_ITEM_REGEX.matches(cleanedNoTicks) -> {
+                val itemText = cleanedNoTicks.replaceFirst(SUMMARY_NUMBERED_PREFIX_REGEX, "").trim()
                 if (currentHeading == null && currentBullets.isEmpty()) {
                     currentHeading = itemText
-                } else if (itemText.isNotBlank()) {
+                } else if (itemText.isNotBlank() && currentBullets.size < MAX_BULLETS_PER_TOPIC) {
                     currentBullets += itemText
                 }
             }
@@ -119,7 +137,7 @@ fun parseCompletionSummary(
             else -> {
                 if (headline.isBlank() && topics.isEmpty() && currentHeading == null) {
                     headline = cleanedNoTicks
-                } else if (cleanedNoTicks.isNotBlank()) {
+                } else if (cleanedNoTicks.isNotBlank() && currentBullets.size < MAX_BULLETS_PER_TOPIC) {
                     currentBullets += cleanedNoTicks
                 }
             }

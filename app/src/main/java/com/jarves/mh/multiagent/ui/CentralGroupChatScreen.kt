@@ -167,6 +167,15 @@ fun CentralGroupChatScreen(
             ),
         )
     }
+    var userEditedDraft by remember(draftConversationKey) { mutableStateOf(false) }
+    LaunchedEffect(draftConversationKey, initialDraftText) {
+        if (!userEditedDraft && inputValue.text.isEmpty() && initialDraftText.isNotEmpty()) {
+            inputValue = androidx.compose.ui.text.input.TextFieldValue(
+                text = initialDraftText,
+                selection = androidx.compose.ui.text.TextRange(initialDraftText.length),
+            )
+        }
+    }
     var selectedType by remember(draftConversationKey) { mutableStateOf(GroupMessageType.NORMAL) }
     var targetSlot by remember(draftConversationKey) { mutableStateOf<AgentSlot?>(null) }
     var selectedImageUris by remember(draftConversationKey) { mutableStateOf<List<Uri>>(emptyList()) }
@@ -176,17 +185,22 @@ fun CentralGroupChatScreen(
     // the outgoing conversation's own draft and never overwrites it with the incoming chat's draft.
     val conversationDraftTextRef = remember(draftConversationKey) { mutableStateOf(initialDraftText) }
     conversationDraftTextRef.value = inputValue.text
+    val conversationDraftEditedRef = remember(draftConversationKey) { mutableStateOf(false) }
+    conversationDraftEditedRef.value = userEditedDraft
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    LaunchedEffect(draftConversationKey, inputValue.text) {
+    LaunchedEffect(draftConversationKey, inputValue.text, userEditedDraft) {
+        if (!userEditedDraft) return@LaunchedEffect
         delay(220L)
         onDraftTextChanged(inputValue.text)
     }
     DisposableEffect(draftConversationKey, lifecycleOwner) {
         val saveDraftForConversation = onDraftTextChanged
         val draftRefForConversation = conversationDraftTextRef
+        val editedRefForConversation = conversationDraftEditedRef
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
-                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            if ((event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                    event == androidx.lifecycle.Lifecycle.Event.ON_STOP) &&
+                editedRefForConversation.value
             ) {
                 saveDraftForConversation(draftRefForConversation.value)
             }
@@ -194,7 +208,9 @@ fun CentralGroupChatScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            saveDraftForConversation(draftRefForConversation.value)
+            if (editedRefForConversation.value) {
+                saveDraftForConversation(draftRefForConversation.value)
+            }
         }
     }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -222,10 +238,24 @@ fun CentralGroupChatScreen(
     }
     val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
     val displayOwner = ownerName.trim().ifBlank { "You" }
-    val participantSummary = remember(agents, displayOwner) {
-        if (agents.isEmpty()) "$displayOwner · Agent 01 · Agent 02"
-        else "$displayOwner · " + agents.joinToString(" · ") { it.config.name }
+    val agentMentionIdentities = remember(agents) {
+        ChatRenderPerformance.agentMentionIdentities(agents)
     }
+    val participantSummary = remember(agentMentionIdentities, displayOwner) {
+        if (agentMentionIdentities.isEmpty()) "$displayOwner · Agent 01 · Agent 02"
+        else "$displayOwner · " + agentMentionIdentities.joinToString(" · ") { it.name }
+    }
+    val formattedMessageCache = remember { FormattedMessageCache() }
+    var visibleMessageLimit by remember(draftConversationKey) {
+        mutableIntStateOf(ChatRenderPerformance.INITIAL_VISIBLE_MESSAGES)
+    }
+    val chatWindow = remember(messages, visibleMessageLimit) {
+        ChatRenderPerformance.computeChatMessageWindow(
+            messages = messages,
+            requestedVisibleCount = visibleMessageLimit,
+        )
+    }
+    val visibleMessages = chatWindow.visibleMessages
 
     val effectiveTypingAgents = remember(typingAgents, typingAgentSlot, typingAgentName) {
         if (typingAgents.isNotEmpty()) {
@@ -265,7 +295,8 @@ fun CentralGroupChatScreen(
             nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
         )
     }
-    val totalItems = messages.size + workingAgents.size + (if (hasStreaming) 1 else 0) + visibleThinkingAgents.size
+    val loadMoreHeaderCount = if (chatWindow.canLoadMore) 1 else 0
+    val totalItems = loadMoreHeaderCount + visibleMessages.size + workingAgents.size + (if (hasStreaming) 1 else 0) + visibleThinkingAgents.size
     var prevTotalCount by remember(draftConversationKey) { mutableIntStateOf(totalItems) }
 
     val followDistancePx = with(LocalDensity.current) { 48.dp.roundToPx() }
@@ -280,12 +311,15 @@ fun CentralGroupChatScreen(
     }
 
     // Smart Auto-Scroll & Push-Up:
-    // - First visit to this project's chat: jump INSTANTLY to bottom
+    // - First visit to this project's chat: jump INSTANTLY to bottom once history is ready
     // - New message or new streaming line arrives: push chat up smoothly ONLY if user is pinned near bottom or just sent a message
     // - User can freely scroll up at any time to read earlier messages without being yanked back!
-    LaunchedEffect(totalItems) {
+    LaunchedEffect(totalItems, isHistoryLoading) {
         if (totalItems == 0) {
             prevTotalCount = 0
+            return@LaunchedEffect
+        }
+        if (isHistoryLoading && messages.isEmpty()) {
             return@LaunchedEffect
         }
         if (!initialScrollDone) {
@@ -671,26 +705,47 @@ fun CentralGroupChatScreen(
             val showBanner = agents.isNotEmpty() || isTeamRunning || teamBannerHealth != TeamBannerHealth.RUNNING
             if (showBanner) {
                 var bannerExpanded by remember { mutableStateOf(false) }
-                val activeWorkingAgents = agents.filter { it.isWorking && it.config.slot != typingAgentSlot }
-                val isAnyTyping = typingAgentSlot != null && agents.any { it.config.slot == typingAgentSlot }
+                val activeWorkingAgents = remember(agents, typingAgentSlot) {
+                    agents.filter { it.isWorking && it.config.slot != typingAgentSlot }
+                }
+                val isAnyTyping = remember(typingAgentSlot, agents) {
+                    typingAgentSlot != null && agents.any { it.config.slot == typingAgentSlot }
+                }
                 val leadWorking = activeWorkingAgents.firstOrNull()
                 val leadActivityLabel = leadWorking?.let { stringResource(it.activityState.activity.labelRes) }
-                val resolvedBanner = ModelHealthUiResolver.resolveChatBannerState(
-                    agents = agents,
-                    isTeamRunning = isTeamRunning,
-                    teamBannerHealth = teamBannerHealth,
-                    teamBannerMessage = teamBannerMessage,
-                    teamBannerDetail = teamBannerDetail,
-                    activeWorkingCount = activeWorkingAgents.size,
-                    leadWorkingName = leadWorking?.config?.name,
-                    leadWorkingActivityLabel = leadActivityLabel,
-                    isAnyTyping = isAnyTyping,
-                    typingAgentName = typingAgentName,
-                    hasStreaming = hasStreaming,
-                    awaitingStartConfirmation = awaitingStartConfirmation,
-                    pendingDirectivesCount = pendingDirectivesCount,
-                    verificationStates = modelVerificationStates,
-                )
+                val resolvedBanner = remember(
+                    agents,
+                    isTeamRunning,
+                    teamBannerHealth,
+                    teamBannerMessage,
+                    teamBannerDetail,
+                    activeWorkingAgents.size,
+                    leadWorking?.config?.name,
+                    leadActivityLabel,
+                    isAnyTyping,
+                    typingAgentName,
+                    hasStreaming,
+                    awaitingStartConfirmation,
+                    pendingDirectivesCount,
+                    modelVerificationStates,
+                ) {
+                    ModelHealthUiResolver.resolveChatBannerState(
+                        agents = agents,
+                        isTeamRunning = isTeamRunning,
+                        teamBannerHealth = teamBannerHealth,
+                        teamBannerMessage = teamBannerMessage,
+                        teamBannerDetail = teamBannerDetail,
+                        activeWorkingCount = activeWorkingAgents.size,
+                        leadWorkingName = leadWorking?.config?.name,
+                        leadWorkingActivityLabel = leadActivityLabel,
+                        isAnyTyping = isAnyTyping,
+                        typingAgentName = typingAgentName,
+                        hasStreaming = hasStreaming,
+                        awaitingStartConfirmation = awaitingStartConfirmation,
+                        pendingDirectivesCount = pendingDirectivesCount,
+                        verificationStates = modelVerificationStates,
+                    )
+                }
                 val (bannerBg, bannerFg) = when (resolvedBanner.kind) {
                     ChatBannerVisualKind.CONNECTED_RECOVERED_GREEN,
                     ChatBannerVisualKind.ACTIVE_WORKING_GREEN,
@@ -1023,12 +1078,44 @@ fun CentralGroupChatScreen(
                         }
                     }
                 }
-                items(messages, key = { it.id }) { msg ->
-                    val senderAgent = msg.senderSlot?.let { slot -> agents.firstOrNull { it.config.slot == slot } }
+                if (chatWindow.canLoadMore) {
+                    item(key = "chat-load-older-messages") {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OutlinedButton(
+                                onClick = { visibleMessageLimit = chatWindow.nextVisibleCount },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.project_chat_load_older_fmt, chatWindow.hiddenCount),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+                items(visibleMessages, key = { it.id }) { msg ->
+                    val senderIcon = remember(msg.senderSlot, agents) {
+                        msg.senderSlot?.let { slot ->
+                            agents.firstOrNull { it.config.slot == slot }?.let { AgentIconCatalog.iconFor(it.config) }
+                        }
+                    }
                     GroupChatBubble(
                         message = msg,
                         agents = agents,
-                        senderIcon = senderAgent?.let { AgentIconCatalog.iconFor(it.config) },
+                        agentMentionIdentities = agentMentionIdentities,
+                        formattedMessageCache = formattedMessageCache,
+                        senderIcon = senderIcon,
                         onOpenFile = onOpenFile,
                         onInstallApk = onInstallApk,
                         onDownloadApk = onDownloadApk,
@@ -1107,6 +1194,7 @@ fun CentralGroupChatScreen(
                                 val mentionPrefix = "@$agentName "
                                 val curText = inputValue.text
                                 if (!curText.contains("@$agentName")) {
+                                    userEditedDraft = true
                                     val newText = if (curText.isBlank()) mentionPrefix else "$mentionPrefix$curText"
                                     // Place cursor '|' immediately AFTER "@AgentName " so user types naturally!
                                     inputValue = androidx.compose.ui.text.input.TextFieldValue(
@@ -1382,16 +1470,16 @@ fun CentralGroupChatScreen(
                         )
                     }
 
-                    val mentionVisualTransformation = remember(agents) {
+                    val mentionVisualTransformation = remember(agentMentionIdentities) {
                         androidx.compose.ui.text.input.VisualTransformation { text ->
                             val highlighted = buildAnnotatedString {
                                 append(text.text)
                                 val rawStr = text.text
                                 val lowerStr = rawStr.lowercase()
-                                val sortedAgents = agents.sortedByDescending { it.config.name.length }
+                                val sortedAgents = agentMentionIdentities.sortedByDescending { it.name.length }
                                 sortedAgents.forEach { ag ->
-                                    val color = agentAccentColor(ag.config.slot)
-                                    val tokens = listOf("@${ag.config.name}", "@${ag.config.slot.defaultName}", "@${ag.config.slot.id}")
+                                    val color = agentAccentColor(ag.slot)
+                                    val tokens = listOf("@${ag.name}", "@${ag.slot.defaultName}", "@${ag.slot.id}")
                                         .distinct()
                                     tokens.forEach { tok ->
                                         val lowerTok = tok.lowercase()
@@ -1444,7 +1532,10 @@ fun CentralGroupChatScreen(
                                 }
                                 BasicTextField(
                                     value = inputValue,
-                                    onValueChange = { inputValue = it },
+                                    onValueChange = {
+                                        userEditedDraft = true
+                                        inputValue = it
+                                    },
                                     maxLines = CHAT_INPUT_MAX_LINES,
                                     visualTransformation = mentionVisualTransformation,
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(
@@ -1543,6 +1634,7 @@ fun CentralGroupChatScreen(
                                                         true
                                                     }.getOrDefault(false)
                                                     if (sendOk) {
+                                                        userEditedDraft = true
                                                         inputValue = androidx.compose.ui.text.input.TextFieldValue("")
                                                         onDraftTextChanged("")
                                                         selectedImageUris = emptyList()
@@ -2259,6 +2351,10 @@ private fun LiveAgentWorkingBubble(
 fun GroupChatBubble(
     message: GroupChatMessage,
     agents: List<AgentState> = emptyList(),
+    agentMentionIdentities: List<AgentMentionIdentity> = remember(agents) {
+        ChatRenderPerformance.agentMentionIdentities(agents)
+    },
+    formattedMessageCache: FormattedMessageCache? = null,
     senderIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
     onOpenFile: ((String) -> Unit)? = null,
     onInstallApk: ((String) -> Unit)? = null,
@@ -2284,19 +2380,38 @@ fun GroupChatBubble(
         extractMentionedFiles(message)
     }
     val formattedTime = remember(message.id, message.timestamp) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
+        ChatRenderPerformance.formatChatTimeHHmm(message.timestamp)
     }
     val safeWorkDetails = remember(message.id, message.workDetails) {
         UiDisplaySafety.boundLogWindow(message.workDetails, maxLines = 40, maxCharsPerLine = 600)
     }
     val omittedWorkDetailsCount = (message.workDetails.size - safeWorkDetails.size).coerceAtLeast(0)
-    val formattedText = remember(message.id, visibleRawText, isUser, agentColor, agents) {
-        buildOrqenFormattedMessage(
-            raw = UiDisplaySafety.sanitizeForDisplay(visibleRawText),
-            mintColor = agentColor,
-            isUser = isUser,
-            agents = agents,
-        )
+    val formattedText = remember(message.id, visibleRawText, isUser, agentColor, agentMentionIdentities) {
+        val compute = {
+            buildOrqenFormattedMessage(
+                raw = UiDisplaySafety.sanitizeForDisplay(
+                    ChatRenderPerformance.boundDisplayTextForFormatting(visibleRawText),
+                ),
+                mintColor = agentColor,
+                isUser = isUser,
+                mentionIdentities = agentMentionIdentities,
+            )
+        }
+        if (formattedMessageCache != null) {
+            formattedMessageCache.getOrPut(
+                FormattedMessageCache.CacheKey(
+                    messageId = message.id,
+                    textLength = visibleRawText.length,
+                    textHash = visibleRawText.hashCode(),
+                    isUser = isUser,
+                    accentColorArgb = agentColor.value.toLong(),
+                    mentionIdentities = agentMentionIdentities,
+                ),
+                compute,
+            )
+        } else {
+            compute()
+        }
     }
 
     LaunchedEffect(copied) {
@@ -2791,30 +2906,8 @@ fun GroupChatBubble(
     }
 }
 
-private val FILE_PATH_REGEX = Regex(
-    """(?<![A-Za-z0-9_])([A-Za-z0-9_\-./]+\.(?:kt|java|xml|html|css|js|ts|tsx|jsx|json|py|md|gradle|kts|yml|yaml|txt|sh|sql|vue|svelte|dart|swift|c|cpp|h|go|rs))(?![A-Za-z0-9_])""",
-    RegexOption.IGNORE_CASE,
-)
-
-private fun extractMentionedFiles(message: GroupChatMessage): List<String> {
-    val found = linkedSetOf<String>()
-    message.relatedFilePath?.takeIf { it.isNotBlank() }?.let { found.add(it.trim()) }
-    FILE_PATH_REGEX.findAll(message.text).forEach { m ->
-        val path = m.groupValues[1].trim().removePrefix("./")
-        if (path.length in 3..120 && !path.startsWith("http")) {
-            found.add(path)
-        }
-    }
-    message.workDetails.forEach { detail ->
-        FILE_PATH_REGEX.findAll(detail).forEach { m ->
-            val path = m.groupValues[1].trim().removePrefix("./")
-            if (path.length in 3..120 && !path.startsWith("http")) {
-                found.add(path)
-            }
-        }
-    }
-    return found.take(8)
-}
+private fun extractMentionedFiles(message: GroupChatMessage): List<String> =
+    ChatRenderPerformance.extractMentionedFilesBounded(message)
 
 internal fun stripMarkdownAndLinksForHumans(raw: String): Pair<String, Map<String, String>> {
     // Track display path -> real relative path so tapping ANY highlighted path opens the exact file!
@@ -2822,29 +2915,33 @@ internal fun stripMarkdownAndLinksForHumans(raw: String): Pair<String, Map<Strin
 
     // 1. Replace markdown file links like [ReviewProtocol.kt](file:///workspace/<id>/app/src/.../ReviewProtocol.kt)
     //    or bare (file:///workspace/...) with clean relative folder/folder/file paths!
-    val mdFileLinkRegex = Regex("""\[([^\]]+)\]\(file:///[^)]+\)""")
-    var text = mdFileLinkRegex.replace(raw) { match ->
+    var text = ChatFormattingRegexes.MD_FILE_LINK.replace(raw) { match ->
         val fullMatch = match.value
         val pathPart = fullMatch.substringAfter("file:///").substringBefore(")").substringBefore("#")
         val cleanRel = pathPart.removePrefix("workspace/").substringAfter("/", pathPart).trimStart('/')
         val display = cleanRel.ifBlank { match.groupValues[1].trim() }
-        if (display.isNotBlank()) fileTargetMap[display] = cleanRel.ifBlank { display }
+        if (display.isNotBlank() && fileTargetMap.size < ChatRenderPerformance.MAX_FILE_LINK_SPANS) {
+            fileTargetMap[display] = cleanRel.ifBlank { display }
+        }
         display
     }
-    val bareFileUriRegex = Regex("""\(?file:///([^\s)]+)\)?""")
-    text = bareFileUriRegex.replace(text) { match ->
+    text = ChatFormattingRegexes.BARE_FILE_URI.replace(text) { match ->
         val rawPath = match.groupValues[1].substringBefore("#")
         val cleanRel = rawPath.removePrefix("workspace/").substringAfter("/", rawPath).trimStart('/')
         val display = cleanRel.ifBlank { rawPath.substringAfterLast('/').trim() }
-        if (display.isNotBlank()) fileTargetMap[display] = cleanRel.ifBlank { display }
+        if (display.isNotBlank() && fileTargetMap.size < ChatRenderPerformance.MAX_FILE_LINK_SPANS) {
+            fileTargetMap[display] = cleanRel.ifBlank { display }
+        }
         display
     }
 
     // 2. Preserve relative folder/folder/file paths intact so the Owner always sees exact file locations
-    val relPathRegex = Regex("""(?<![:/\w])((?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})""")
-    relPathRegex.findAll(text).forEach { match ->
-        val full = match.groupValues[1]
-        fileTargetMap.putIfAbsent(full, full)
+    if (fileTargetMap.size < ChatRenderPerformance.MAX_FILE_LINK_SPANS) {
+        for (match in ChatFormattingRegexes.REL_PATH.findAll(text)) {
+            val full = match.groupValues[1]
+            fileTargetMap.putIfAbsent(full, full)
+            if (fileTargetMap.size >= ChatRenderPerformance.MAX_FILE_LINK_SPANS) break
+        }
     }
 
     // 3. Remove distracting raw markdown symbols (###, ##, #, ***, **, backticks, horizontal rules ---)
@@ -2860,7 +2957,7 @@ internal fun stripMarkdownAndLinksForHumans(raw: String): Pair<String, Map<Strin
         .replace("***", "")
         .replace("**", "")
         .replace("`", "")
-        .replace(Regex("\n{3,}"), "\n\n")
+        .replace(ChatFormattingRegexes.MULTI_NEWLINE, "\n\n")
         .trim()
 
     return cleaned to fileTargetMap
@@ -2870,7 +2967,7 @@ private fun buildOrqenFormattedMessage(
     raw: String,
     mintColor: Color,
     isUser: Boolean,
-    agents: List<AgentState> = emptyList(),
+    mentionIdentities: List<AgentMentionIdentity> = emptyList(),
 ): AnnotatedString = buildAnnotatedString {
     val (cleaned, fileTargets) = if (isUser) {
         raw.replace("**", "").replace("`", "") to emptyMap()
@@ -2881,67 +2978,84 @@ private fun buildOrqenFormattedMessage(
 
     // Highlight headings (lines that originally started with #) & bold spans (**...**) cleanly without raw symbols
     var searchStart = 0
-    val boldRegex = Regex("""\*\*([^*]+)\*\*""")
-    boldRegex.findAll(raw).forEach { match ->
-        val inner = match.groupValues[1].replace("`", "").trim()
-        if (inner.isNotBlank()) {
-            val idx = cleaned.indexOf(inner, startIndex = searchStart)
-            if (idx >= 0) {
-                addStyle(
-                    SpanStyle(
-                        fontWeight = FontWeight.Bold,
-                        color = if (isUser) Color.Unspecified else mintColor,
-                    ),
-                    idx,
-                    idx + inner.length,
-                )
-                searchStart = idx + inner.length
+    var boldCount = 0
+    if (raw.contains("**")) {
+        for (match in ChatFormattingRegexes.BOLD_SPAN.findAll(raw)) {
+            if (boldCount >= ChatRenderPerformance.MAX_BOLD_SPANS) break
+            val inner = match.groupValues[1].replace("`", "").trim()
+            if (inner.isNotBlank()) {
+                val idx = cleaned.indexOf(inner, startIndex = searchStart)
+                if (idx >= 0) {
+                    addStyle(
+                        SpanStyle(
+                            fontWeight = FontWeight.Bold,
+                            color = if (isUser) Color.Unspecified else mintColor,
+                        ),
+                        idx,
+                        idx + inner.length,
+                    )
+                    searchStart = idx + inner.length
+                    boldCount++
+                }
             }
         }
     }
-    raw.lines().filter { it.trim().startsWith("#") }.forEach { headingLine ->
-        val cleanHeading = headingLine.trim().trimStart('#').trim().replace("**", "").replace("`", "")
-        if (cleanHeading.isNotBlank()) {
-            val idx = cleaned.indexOf(cleanHeading)
-            if (idx >= 0) {
-                addStyle(
-                    SpanStyle(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.5.sp,
-                        color = if (isUser) Color.Unspecified else mintColor,
-                    ),
-                    idx,
-                    idx + cleanHeading.length,
-                )
+    if (raw.contains('#')) {
+        var headingCount = 0
+        for (headingLine in raw.lines()) {
+            if (headingCount >= 24) break
+            val trimmedHeading = headingLine.trim()
+            if (!trimmedHeading.startsWith("#")) continue
+            val cleanHeading = trimmedHeading.trimStart('#').trim().replace("**", "").replace("`", "")
+            if (cleanHeading.isNotBlank()) {
+                val idx = cleaned.indexOf(cleanHeading)
+                if (idx >= 0) {
+                    addStyle(
+                        SpanStyle(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            color = if (isUser) Color.Unspecified else mintColor,
+                        ),
+                        idx,
+                        idx + cleanHeading.length,
+                    )
+                    headingCount++
+                }
             }
         }
     }
 
-    // Highlight & make ALL filenames clickable to open directly in the file viewer!
-    FILE_PATH_REGEX.findAll(cleaned).forEach { match ->
-        val token = match.value
-        val targetPath = fileTargets[token] ?: token
-        addStyle(
-            SpanStyle(
-                color = mintColor,
-                fontWeight = FontWeight.SemiBold,
-                background = mintColor.copy(alpha = 0.12f),
-                textDecoration = TextDecoration.Underline,
-            ),
-            match.range.first,
-            match.range.last + 1,
-        )
-        addStringAnnotation(
-            tag = "FILE_LINK",
-            annotation = targetPath,
-            start = match.range.first,
-            end = match.range.last + 1,
-        )
+    // Highlight & make filenames clickable to open directly in the file viewer (bounded for smooth layout)
+    var fileSpanCount = 0
+    if (cleaned.contains('.')) {
+        for (match in ChatFormattingRegexes.FILE_PATH.findAll(cleaned)) {
+            if (fileSpanCount >= ChatRenderPerformance.MAX_FILE_LINK_SPANS) break
+            val token = match.value
+            val targetPath = fileTargets[token] ?: token
+            addStyle(
+                SpanStyle(
+                    color = mintColor,
+                    fontWeight = FontWeight.SemiBold,
+                    background = mintColor.copy(alpha = 0.12f),
+                    textDecoration = TextDecoration.Underline,
+                ),
+                match.range.first,
+                match.range.last + 1,
+            )
+            addStringAnnotation(
+                tag = "FILE_LINK",
+                annotation = targetPath,
+                start = match.range.first,
+                end = match.range.last + 1,
+            )
+            fileSpanCount++
+        }
     }
-    // Also annotate any mapped basenames from markdown links
-    fileTargets.forEach { (displayBase, targetPath) ->
+    // Also annotate any mapped basenames from markdown links (bounded)
+    for ((displayBase, targetPath) in fileTargets) {
+        if (fileSpanCount >= ChatRenderPerformance.MAX_FILE_LINK_SPANS) break
         var idx = cleaned.indexOf(displayBase)
-        while (idx >= 0) {
+        while (idx >= 0 && fileSpanCount < ChatRenderPerformance.MAX_FILE_LINK_SPANS) {
             addStyle(
                 SpanStyle(
                     color = mintColor,
@@ -2958,48 +3072,55 @@ private fun buildOrqenFormattedMessage(
                 start = idx,
                 end = idx + displayBase.length,
             )
+            fileSpanCount++
             idx = cleaned.indexOf(displayBase, startIndex = idx + displayBase.length)
         }
     }
 
-    // Highlight @mentions with EACH mentioned agent's own distinct accent color!
-    val lowerCleaned = cleaned.lowercase()
-    val mentionRegex = Regex("""@(?:เจ้าของบริษัท|Agent\s*\d+|[^\s,:;()]+)""")
-    mentionRegex.findAll(cleaned).forEach { match ->
-        val matchedText = match.value.lowercase()
-        val matchedAgent = agents.firstOrNull { ag ->
-            val nameTok = "@${ag.config.name.lowercase()}"
-            val defaultTok = "@${ag.config.slot.defaultName.lowercase()}"
-            val idTok = "@${ag.config.slot.id.lowercase()}"
-            matchedText == nameTok || matchedText == defaultTok || matchedText == idTok
-        }
-        val color = matchedAgent?.let { agentAccentColor(it.config.slot) } ?: mintColor
-        addStyle(
-            SpanStyle(
-                color = color,
-                fontWeight = FontWeight.ExtraBold,
-                background = color.copy(alpha = 0.14f),
-            ),
-            match.range.first,
-            match.range.last + 1,
-        )
-    }
-    // Also match multi-word custom agent names (e.g. "@Agent 01", "@QA Engineer")
-    agents.forEach { ag ->
-        val token = "@${ag.config.name}".lowercase()
-        val color = agentAccentColor(ag.config.slot)
-        var idx = lowerCleaned.indexOf(token)
-        while (idx >= 0) {
+    // Highlight @mentions with EACH mentioned agent's own distinct accent color (fast-path skip when no '@')
+    if (cleaned.contains('@')) {
+        var mentionCount = 0
+        val lowerCleaned = cleaned.lowercase()
+        for (match in ChatFormattingRegexes.MENTION_TOKEN.findAll(cleaned)) {
+            if (mentionCount >= ChatRenderPerformance.MAX_MENTION_SPANS) break
+            val matchedText = match.value.lowercase()
+            val matchedAgent = mentionIdentities.firstOrNull { ag ->
+                val nameTok = "@${ag.name.lowercase()}"
+                val defaultTok = "@${ag.slot.defaultName.lowercase()}"
+                val idTok = "@${ag.slot.id.lowercase()}"
+                matchedText == nameTok || matchedText == defaultTok || matchedText == idTok
+            }
+            val color = matchedAgent?.let { agentAccentColor(it.slot) } ?: mintColor
             addStyle(
                 SpanStyle(
                     color = color,
                     fontWeight = FontWeight.ExtraBold,
                     background = color.copy(alpha = 0.14f),
                 ),
-                idx,
-                idx + token.length,
+                match.range.first,
+                match.range.last + 1,
             )
-            idx = lowerCleaned.indexOf(token, startIndex = idx + token.length)
+            mentionCount++
+        }
+        // Also match multi-word custom agent names (e.g. "@Agent 01", "@QA Engineer")
+        for (ag in mentionIdentities) {
+            if (mentionCount >= ChatRenderPerformance.MAX_MENTION_SPANS) break
+            val token = "@${ag.name}".lowercase()
+            val color = agentAccentColor(ag.slot)
+            var idx = lowerCleaned.indexOf(token)
+            while (idx >= 0 && mentionCount < ChatRenderPerformance.MAX_MENTION_SPANS) {
+                addStyle(
+                    SpanStyle(
+                        color = color,
+                        fontWeight = FontWeight.ExtraBold,
+                        background = color.copy(alpha = 0.14f),
+                    ),
+                    idx,
+                    idx + token.length,
+                )
+                mentionCount++
+                idx = lowerCleaned.indexOf(token, startIndex = idx + token.length)
+            }
         }
     }
 

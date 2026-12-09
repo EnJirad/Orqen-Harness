@@ -19,11 +19,16 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.LayoutDirection.Ltr
 import androidx.compose.ui.unit.LayoutDirection.Rtl
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.jarves.mh.ui.AppStrings
 import com.jarves.mh.ui.LocaleHelper
 import com.jarves.mh.ui.MainViewModel
 import com.jarves.mh.ui.PocketDevApp
 import com.jarves.mh.ui.theme.PocketTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var appliedLanguageCode: String? = null
@@ -41,13 +46,20 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val vm = mainViewModel
-            val state by vm.state.collectAsStateWithLifecycle()
-            LaunchedEffect(state.languageCode) {
-                if (state.languageCode != appliedLanguageCode) recreate()
+            // Observe ONLY languageCode and themeMode at the Activity root so streaming chat text,
+            // agent telemetry, and quota ticks never recompose CompositionLocalProvider or PocketTheme.
+            val languageCode by remember(vm) {
+                vm.state.map { it.languageCode }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = vm.state.value.languageCode)
+            val themeMode by remember(vm) {
+                vm.state.map { it.themeMode }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = vm.state.value.themeMode)
+            LaunchedEffect(languageCode) {
+                if (languageCode != appliedLanguageCode) recreate()
             }
             val context = LocalContext.current
-            val localizedContext = remember(state.languageCode, context) {
-                LocaleHelper.applyLanguage(context, state.languageCode)
+            val localizedContext = remember(languageCode, context) {
+                LocaleHelper.applyLanguage(context, languageCode)
             }
             val localizedConfiguration = localizedContext.resources.configuration
             val layoutDirection: LayoutDirection =
@@ -58,7 +70,7 @@ class MainActivity : ComponentActivity() {
                 LocalLayoutDirection provides layoutDirection,
                 LocalActivityResultRegistryOwner provides this,
             ) {
-                PocketTheme(themeMode = state.themeMode) {
+                PocketTheme(themeMode = themeMode) {
                     PocketDevApp(vm)
                 }
             }
@@ -71,9 +83,11 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 com.jarves.mh.runtime.RuntimeExecutionService.ensureKeepAliveIfEnabled(applicationContext)
             }
-            // A backgrounded process can lose MCP sessions silently. Probe them the moment the
-            // app is visible again instead of making the user press Connect.
-            runCatching { mainViewModel.mcpConnectionManager.pokeAutoReconnectNow() }
+            // Offload lazy McpConnectionManager (SQLite + Vault init) & reconnect probe to Dispatchers.IO
+            // so app launch / resume never stalls the Android Main Thread.
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { mainViewModel.mcpConnectionManager.pokeAutoReconnectNow() }
+            }
         }
     }
 
