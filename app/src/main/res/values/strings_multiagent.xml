@@ -386,7 +386,10 @@
     <string name="project_chat_new_btn">New Chat</string>
     <string name="project_chat_history_btn">Chat History</string>
     <string name="project_chat_history_title">Project Chats</string>
-    <string name="project_chat_history_subtitle">Each chat keeps its own clean AI context while sharing this project.</string>
+    <string name="project_chat_history_subtitle">Recent conversations in this project</string>
+    <string name="project_chat_history_empty">No conversations yet.</string>
+    <string name="project_chat_collapse_message">Collapse message</string>
+    <string name="project_chat_expand_message">Expand message</string>
     <string name="project_chat_active_badge">Active</string>
     <string name="project_chat_messages_count_fmt">%1$d messages</string>
     <string name="project_chat_empty_preview">No messages yet</string>

@@ -197,7 +197,7 @@ fun CentralGroupChatScreen(
         }
     }
     var showClearConfirm by remember { mutableStateOf(false) }
-    var showChatHistorySheet by remember { mutableStateOf(false) }
+    var showChatHistorySheet by remember(draftConversationKey) { mutableStateOf(false) }
     var showUploadSheet by remember { mutableStateOf(false) }
     var uploadTabIndex by remember { mutableIntStateOf(0) }
     var showGitPushDialog by remember { mutableStateOf(false) }
@@ -318,7 +318,7 @@ fun CentralGroupChatScreen(
         prevImeBottom = imeBottom
     }
 
-    if (showChatHistorySheet && onSelectChat != null) {
+    if (showChatHistorySheet && (onSelectChat != null || onNewChat != null)) {
         ModalBottomSheet(
             onDismissRequest = { showChatHistorySheet = false },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -349,7 +349,7 @@ fun CentralGroupChatScreen(
                     }
                     if (onNewChat != null) {
                         Spacer(Modifier.width(8.dp))
-                        FilledTonalButton(
+                        Button(
                             onClick = {
                                 showChatHistorySheet = false
                                 onNewChat()
@@ -371,6 +371,15 @@ fun CentralGroupChatScreen(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                val selectableSessions = if (onSelectChat != null) chatSessions else emptyList()
+                if (selectableSessions.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.project_chat_history_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                }
                 val timeFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
                 LazyColumn(
                     modifier = Modifier
@@ -378,7 +387,7 @@ fun CentralGroupChatScreen(
                         .heightIn(max = 360.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(chatSessions, key = { it.chatId }) { session ->
+                    items(selectableSessions, key = { it.chatId }) { session ->
                         val isActive = session.chatId == activeChatId
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -399,7 +408,7 @@ fun CentralGroupChatScreen(
                                 .fillMaxWidth()
                                 .clickable {
                                     showChatHistorySheet = false
-                                    onSelectChat(session.chatId)
+                                    onSelectChat?.invoke(session.chatId)
                                 },
                         ) {
                             Column(
@@ -590,27 +599,15 @@ fun CentralGroupChatScreen(
                     }
                 },
                 actions = {
-                    // New Chat button: starts a clean context-saving conversation in the same project
-                    if (onNewChat != null) {
-                        IconButton(onClick = onNewChat) {
+                    if (onSelectChat != null || onNewChat != null) {
+                        IconButton(onClick = { showChatHistorySheet = true }) {
                             Icon(
-                                Icons.Default.AddComment,
-                                contentDescription = stringResource(R.string.project_chat_new_btn),
+                                Icons.Default.Forum,
+                                contentDescription = stringResource(R.string.project_chat_history_btn),
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
-                    // Chat History selector: reopen any previous conversation without losing history
-                    if (onSelectChat != null && chatSessions.isNotEmpty()) {
-                        IconButton(onClick = { showChatHistorySheet = true }) {
-                            Icon(
-                                Icons.Default.History,
-                                contentDescription = stringResource(R.string.project_chat_history_btn),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    // Trash button
                     if (onClearChat != null && messages.isNotEmpty()) {
                         IconButton(onClick = { showClearConfirm = true }) {
                             Icon(
@@ -2256,9 +2253,6 @@ fun GroupChatBubble(
     val visibleRawText = remember(message.id, message.text, isLongMessage, messageExpanded) {
         if (isLongMessage && !messageExpanded) compactPreviewText(message.text) else message.text
     }
-    val hiddenLineCount = remember(message.id, message.text) {
-        (message.text.lines().size - CHAT_COLLAPSED_PREVIEW_LINES).coerceAtLeast(0)
-    }
     val mentionedFiles = remember(message.id, message.text, message.relatedFilePath, message.workDetails) {
         extractMentionedFiles(message)
     }
@@ -2564,41 +2558,6 @@ fun GroupChatBubble(
                     onOpenFile = onOpenFile,
                 )
             } else {
-                // Top collapse control when a long message is expanded so user never has to scroll past hundreds of lines to collapse it
-                if (isLongMessage && messageExpanded) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = scheme.surfaceContainer,
-                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button) { messageExpanded = false },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowUp,
-                                contentDescription = "ย่อข้อความ",
-                                tint = if (isUser) scheme.onSurfaceVariant else agentColor,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "ย่อข้อความ",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isUser) scheme.onSurfaceVariant else agentColor,
-                            )
-                        }
-                    }
-                }
-
                 SelectionContainer {
                     Text(
                         text = formattedText,
@@ -2610,44 +2569,20 @@ fun GroupChatBubble(
                     )
                 }
 
-                // Auto-collapse expand/collapse bar for long messages (48dp minimum touch target)
                 if (isLongMessage) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = scheme.surfaceContainer,
-                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button) { messageExpanded = !messageExpanded },
+                    IconButton(
+                        onClick = { messageExpanded = !messageExpanded },
+                        modifier = Modifier.align(Alignment.End).size(48.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                contentDescription = if (messageExpanded) "ย่อข้อความ" else "ดูเพิ่มเติม",
-                                tint = if (isUser) scheme.onSurfaceVariant else agentColor,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (messageExpanded) {
-                                    "ย่อข้อความ"
-                                } else if (hiddenLineCount > 0) {
-                                    "ดูเพิ่มเติม (+$hiddenLineCount บรรทัด)"
-                                } else {
-                                    "ดูข้อความเต็ม (${message.text.length} ตัวอักษร)"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isUser) scheme.onSurfaceVariant else agentColor,
-                            )
-                        }
+                        Icon(
+                            imageVector = if (messageExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = stringResource(
+                                if (messageExpanded) R.string.project_chat_collapse_message
+                                else R.string.project_chat_expand_message,
+                            ),
+                            tint = if (isUser) scheme.onSurfaceVariant else agentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

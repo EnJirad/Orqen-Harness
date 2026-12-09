@@ -612,9 +612,18 @@ class ProjectChatSessionAndNavigationTest {
         assertTrue(pocketDevApp.contains("chatId = state.activeTeamChatId"))
 
         // CentralGroupChatScreen exposes New Chat + Chat History UI and isolates draft flush per conversation key
-        assertTrue(groupChatScreen.contains("Icons.Default.AddComment"))
-        assertTrue(groupChatScreen.contains("Icons.Default.History"))
-        assertTrue(groupChatScreen.contains("showChatHistorySheet"))
+        val historySheet = groupChatScreen.substringAfter("if (showChatHistorySheet &&")
+            .substringBefore("val timeFmt")
+        assertTrue(historySheet.contains("onNewChat()"))
+        assertTrue(historySheet.contains("R.string.project_chat_history_empty"))
+        assertTrue(groupChatScreen.contains("IconButton(onClick = { showChatHistorySheet = true })"))
+        assertFalse(groupChatScreen.contains("IconButton(onClick = onNewChat)"))
+        val messageControls = groupChatScreen.substringAfter("val visibleRawText")
+            .substringBefore("// 1-tap")
+        assertEquals(1, "messageExpanded = !messageExpanded".toRegex().findAll(messageControls).count())
+        assertFalse(messageControls.contains("messageExpanded = false"))
+        assertTrue(messageControls.contains("if (isLongMessage) {\n                    IconButton("))
+        assertTrue(messageControls.contains("R.string.project_chat_collapse_message"))
         assertTrue(groupChatScreen.contains("conversationDraftTextRef"))
     }
 
