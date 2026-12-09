@@ -122,6 +122,7 @@ fun CentralGroupChatScreen(
     onClearChat: (() -> Unit)? = null,
     chatSessions: List<ProjectChatSession> = emptyList(),
     activeChatId: String? = null,
+    isHistoryLoading: Boolean = false,
     onNewChat: (() -> Unit)? = null,
     onSelectChat: ((String) -> Unit)? = null,
     hasGitRemote: Boolean = false,
@@ -948,7 +949,33 @@ fun CentralGroupChatScreen(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (messages.isEmpty() && workingAgents.isEmpty() && !hasStreaming && typingAgentName.isNullOrBlank()) {
+                if (messages.isEmpty() && isHistoryLoading) {
+                    item(key = "chat-history-loading") {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.project_chat_history_loading),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else if (messages.isEmpty() && workingAgents.isEmpty() && !hasStreaming && typingAgentName.isNullOrBlank()) {
                     item(key = "chat-welcome-guide") {
                         Surface(
                             shape = RoundedCornerShape(18.dp),

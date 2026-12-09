@@ -496,6 +496,7 @@ data class AppUiState(
     val teamGroupMessages: List<GroupChatMessage> = emptyList(),
     val teamChatSessions: List<com.jarves.mh.multiagent.chat.ProjectChatSession> = emptyList(),
     val activeTeamChatId: String? = null,
+    val teamChatHistoryLoading: Boolean = false,
     val teamApkDeliveryState: com.jarves.mh.multiagent.ui.ApkDeliveryUiState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(),
     val managerTaskQueueSnapshot: com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot = com.jarves.mh.multiagent.engine.ManagerTaskQueueSnapshot(),
     val providerConfigs: List<ProviderConfig> = emptyList(),
@@ -605,9 +606,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var consecutiveAutoResumeCount: Int = 0
     @Volatile private var hasEnteredProjectThisSession: Boolean = false
     @Volatile private var sawNetworkLost: Boolean = false
-    private val activeTeamChatJobs = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, kotlinx.coroutines.Job>()
+    @Volatile private var resumeLookupInFlight: Boolean = false
     private val projectChatTypingTracker = com.jarves.mh.multiagent.chat.ProjectChatTypingTracker()
     private val projectTeamChatRouter = com.jarves.mh.multiagent.chat.ProjectTeamChatRouter()
+    private val teamExecutionStopCoordinator = com.jarves.mh.multiagent.chat.TeamExecutionStopCoordinator(
+        typingTracker = projectChatTypingTracker,
+        chatRouter = projectTeamChatRouter,
+    )
     private val teamProjectTerminals = mutableMapOf<String, String>()
 
     private fun projectChatFile(projectId: String): File =
@@ -617,7 +622,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         com.jarves.mh.multiagent.chat.ProjectChatSessionStore(
             sessionsRootDir = File(getApplication<Application>().filesDir, "team_chat_sessions"),
             legacyChatFileProvider = { projectId -> projectChatFile(projectId) },
+            asyncPersistence = true,
         )
+    }
+
+    private val projectChatLoadCoordinator by lazy {
+        com.jarves.mh.multiagent.chat.ProjectChatLoadCoordinator(projectChatSessionStore)
     }
 
     private fun defaultTeamChatTitle(): String =
@@ -633,6 +643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.activeTeamProject?.id == projectId && !st.activeTeamChatId.isNullOrBlank()) {
             return st.activeTeamChatId
         }
+        projectChatSessionStore.peekCachedActiveChatId(projectId)?.takeIf { it.isNotBlank() }?.let { return it }
         return projectChatSessionStore.ensureInitialized(
             projectId = projectId,
             defaultTitle = defaultTeamChatTitle(),
@@ -723,58 +734,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createNewTeamChat() {
         val projectId = _state.value.activeTeamProject?.id ?: return
-        val snapshot = projectChatSessionStore.createNewChat(
-            projectId = projectId,
-            title = defaultTeamChatTitle(),
-        )
-        val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
-        val awaitingInNewChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
-        _state.update {
-            it.copy(
-                teamChatSessions = snapshot.sessions,
-                activeTeamChatId = snapshot.activeChatId,
-                teamGroupMessages = snapshot.activeMessages,
-                teamAwaitingStartConfirmation = awaitingInNewChat,
-                teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
-                    null
-                } else {
-                    it.teamBannerMessage
-                },
-                teamTypingAgents = typingSnap.typingAgents,
-                teamTypingAgentName = typingSnap.typingAgentName,
-                teamTypingAgentSlot = typingSnap.typingAgentSlot,
-                teamStreamingAgentName = typingSnap.streamingAgentName,
-                teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
-                teamStreamingText = typingSnap.streamingText,
+        val mutationToken = projectChatLoadCoordinator.invalidatePendingLoad(projectId)
+        val newTitle = defaultTeamChatTitle()
+        fun applyCreatedSnapshot(snapshot: com.jarves.mh.multiagent.chat.ProjectChatSnapshot) {
+            if (_state.value.activeTeamProject?.id != projectId) return
+            val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+            val awaitingInNewChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
+            _state.update {
+                it.copy(
+                    teamChatSessions = snapshot.sessions,
+                    activeTeamChatId = snapshot.activeChatId,
+                    teamGroupMessages = snapshot.activeMessages,
+                    teamChatHistoryLoading = false,
+                    teamAwaitingStartConfirmation = awaitingInNewChat,
+                    teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                        null
+                    } else {
+                        it.teamBannerMessage
+                    },
+                    teamTypingAgents = typingSnap.typingAgents,
+                    teamTypingAgentName = typingSnap.typingAgentName,
+                    teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                    teamStreamingAgentName = typingSnap.streamingAgentName,
+                    teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                    teamStreamingText = typingSnap.streamingText,
+                )
+            }
+        }
+        if (projectChatSessionStore.hasCachedProject(projectId)) {
+            val snapshot = projectChatSessionStore.createNewChat(projectId = projectId, title = newTitle)
+            applyCreatedSnapshot(snapshot)
+        } else {
+            _state.update { it.copy(teamChatHistoryLoading = true) }
+            val token = com.jarves.mh.multiagent.chat.ProjectChatLoadToken(
+                generation = mutationToken,
+                projectId = projectId,
             )
+            val job = viewModelScope.launch(Dispatchers.IO) {
+                val snapshot = projectChatSessionStore.createNewChat(projectId = projectId, title = newTitle)
+                if (!projectChatLoadCoordinator.isCurrent(token)) return@launch
+                withContext(Dispatchers.Main.immediate) {
+                    if (projectChatLoadCoordinator.isCurrent(token)) {
+                        applyCreatedSnapshot(snapshot)
+                    }
+                }
+            }
+            projectChatLoadCoordinator.trackHistoryLoadJob(token, job)
         }
     }
 
     fun switchTeamChat(chatId: String) {
         val projectId = _state.value.activeTeamProject?.id ?: return
         if (chatId.isBlank() || _state.value.activeTeamChatId == chatId) return
-        val snapshot = projectChatSessionStore.switchChat(projectId, chatId) ?: return
-        val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
-        val awaitingInTargetChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
-        _state.update {
-            it.copy(
-                teamChatSessions = snapshot.sessions,
-                activeTeamChatId = snapshot.activeChatId,
-                teamGroupMessages = snapshot.activeMessages,
-                teamAwaitingStartConfirmation = awaitingInTargetChat,
-                teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
-                    if (awaitingInTargetChat) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else null
-                } else {
-                    it.teamBannerMessage
-                },
-                teamTypingAgents = typingSnap.typingAgents,
-                teamTypingAgentName = typingSnap.typingAgentName,
-                teamTypingAgentSlot = typingSnap.typingAgentSlot,
-                teamStreamingAgentName = typingSnap.streamingAgentName,
-                teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
-                teamStreamingText = typingSnap.streamingText,
-            )
-        }
+        projectChatLoadCoordinator.switchChat(
+            scope = viewModelScope,
+            projectId = projectId,
+            chatId = chatId,
+            loadSwitchFromDisk = { projectChatSessionStore.switchChat(projectId, chatId) },
+            onDeferredLoadingStarted = {
+                _state.update { it.copy(teamChatHistoryLoading = true) }
+            },
+            onSnapshotReady = { snapshot ->
+                if (_state.value.activeTeamProject?.id != projectId) return@switchChat
+                val typingSnap = projectChatTypingTracker.snapshotFor(projectId, snapshot.activeChatId)
+                val awaitingInTargetChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snapshot.activeChatId)
+                _state.update {
+                    it.copy(
+                        teamChatSessions = snapshot.sessions,
+                        activeTeamChatId = snapshot.activeChatId,
+                        teamGroupMessages = snapshot.activeMessages,
+                        teamChatHistoryLoading = false,
+                        teamAwaitingStartConfirmation = awaitingInTargetChat,
+                        teamBannerMessage = if (it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                            if (awaitingInTargetChat) "รอเจ้าของบริษัทยืนยันการทำงานต่อในแชทกลุ่ม" else null
+                        } else {
+                            it.teamBannerMessage
+                        },
+                        teamTypingAgents = typingSnap.typingAgents,
+                        teamTypingAgentName = typingSnap.typingAgentName,
+                        teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                        teamStreamingAgentName = typingSnap.streamingAgentName,
+                        teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                        teamStreamingText = typingSnap.streamingText,
+                    )
+                }
+            },
+            onMissingSession = {
+                if (_state.value.activeTeamProject?.id == projectId) {
+                    _state.update { it.copy(teamChatHistoryLoading = false) }
+                }
+            },
+        )
     }
 
     private fun teamDraftConversationId(projectId: String, chatId: String?): String =
@@ -4827,8 +4877,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTeamProject(project: Project) {
+        val previousProjectId = _state.value.activeTeamProject?.id
         // Save outgoing project's terminal output so each project keeps its own isolated state
-        _state.value.activeTeamProject?.id?.let { prevId ->
+        previousProjectId?.let { prevId ->
             if (prevId != project.id) {
                 teamProjectTerminals[prevId] = _state.value.teamTerminalOutput
             }
@@ -4838,67 +4889,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val projectRunning = _state.value.runningTeamProjectId == project.id && _state.value.teamIsRunning
         val projectActiveTaskId = if (projectRunning) activeSupervisedTaskId else null
         val projectDirectiveCount = projectTeamChatRouter.pendingDirectiveCount(project.id)
-        _state.update {
-            it.copy(
-                activeTeamProject = project,
-                teamGroupMessages = emptyList(),
-                teamChatSessions = emptyList(),
-                activeTeamChatId = null,
-                teamTerminalOutput = projectTerminal,
-                teamAgentLiveLogs = if (projectRunning) it.teamAgentLiveLogs else emptyMap(),
-                teamTypingAgents = emptyMap(),
-                teamTypingAgentName = null,
-                teamTypingAgentSlot = null,
-                teamStreamingAgentName = null,
-                teamStreamingAgentSlot = null,
-                teamStreamingText = "",
-                teamAwaitingStartConfirmation = false,
-                teamPriorityDirectivesCount = projectDirectiveCount,
-                activeSupervisedTaskId = projectActiveTaskId,
-            )
-        }
-        // Load uncached disk chat history, git remote, & sweep stalled tasks off the Main Thread to guarantee zero ANR!
-        viewModelScope.launch(Dispatchers.IO) {
-            val chatSnapshot = projectChatSessionStore.ensureInitialized(
+
+        fun applyChatSnapshot(chatSnapshot: com.jarves.mh.multiagent.chat.ProjectChatSnapshot) {
+            if (_state.value.activeTeamProject?.id != project.id) return
+            val typingSnap = projectChatTypingTracker.snapshotFor(project.id, chatSnapshot.activeChatId)
+            val awaitingInActiveChat = projectTeamChatRouter.isAwaitingStartConfirmation(
                 projectId = project.id,
-                defaultTitle = defaultTeamChatTitle(),
-                legacyTitle = legacyTeamChatTitle(),
+                chatId = chatSnapshot.activeChatId,
             )
-            val hasRemote = detectTeamProjectGitRemote(project.id)
-            val recoveredCount = runCatching {
-                autonomousSupervisorEngine.sweepStalledAndOrphanedTasks(project.id)
-            }.getOrDefault(0)
-            val updatedLocks = if (recoveredCount > 0) {
-                fileLockManager.cleanExpiredLocks()
-                fileLockManager.getActiveLocks()
-            } else null
-            withContext(Dispatchers.Main) {
-                if (_state.value.activeTeamProject?.id == project.id) {
-                    val typingSnap = projectChatTypingTracker.snapshotFor(project.id, chatSnapshot.activeChatId)
-                    val awaitingInActiveChat = projectTeamChatRouter.isAwaitingStartConfirmation(
-                        projectId = project.id,
-                        chatId = chatSnapshot.activeChatId,
-                    )
-                    _state.update { cur ->
-                        cur.copy(
-                            teamChatSessions = chatSnapshot.sessions,
-                            activeTeamChatId = chatSnapshot.activeChatId,
-                            teamGroupMessages = chatSnapshot.activeMessages,
-                            teamAwaitingStartConfirmation = awaitingInActiveChat,
-                            teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id),
-                            teamTypingAgents = typingSnap.typingAgents,
-                            teamTypingAgentName = typingSnap.typingAgentName,
-                            teamTypingAgentSlot = typingSnap.typingAgentSlot,
-                            teamStreamingAgentName = typingSnap.streamingAgentName,
-                            teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
-                            teamStreamingText = typingSnap.streamingText,
-                            teamActiveProjectHasGitRemote = hasRemote,
-                            teamFileLocks = updatedLocks ?: cur.teamFileLocks,
-                        )
-                    }
-                }
+            _state.update { cur ->
+                cur.copy(
+                    activeTeamProject = project,
+                    teamChatSessions = chatSnapshot.sessions,
+                    activeTeamChatId = chatSnapshot.activeChatId,
+                    teamGroupMessages = chatSnapshot.activeMessages,
+                    teamChatHistoryLoading = false,
+                    teamTerminalOutput = projectTerminal,
+                    teamAgentLiveLogs = if (projectRunning) cur.teamAgentLiveLogs else emptyMap(),
+                    teamAwaitingStartConfirmation = awaitingInActiveChat,
+                    teamPriorityDirectivesCount = projectTeamChatRouter.pendingDirectiveCount(project.id),
+                    activeSupervisedTaskId = projectActiveTaskId,
+                    teamTypingAgents = typingSnap.typingAgents,
+                    teamTypingAgentName = typingSnap.typingAgentName,
+                    teamTypingAgentSlot = typingSnap.typingAgentSlot,
+                    teamStreamingAgentName = typingSnap.streamingAgentName,
+                    teamStreamingAgentSlot = typingSnap.streamingAgentSlot,
+                    teamStreamingText = typingSnap.streamingText,
+                )
             }
         }
+
+        // Two-phase non-blocking project load:
+        // - Warm cache hit (exiting & re-entering a project): renders full old history on frame 0
+        //   with zero empty-chat flash and zero disk I/O.
+        // - Cold cache miss: Phase 1 loads ONLY ProjectChatSessionStore on Dispatchers.IO and
+        //   publishes immediately; Phase 2 (git remote + SQLite stalled-task sweep) runs
+        //   independently in the background so slow I/O NEVER delays old messages!
+        projectChatLoadCoordinator.openProject(
+            scope = viewModelScope,
+            projectId = project.id,
+            currentActiveProjectId = previousProjectId,
+            loadSnapshotFromDisk = {
+                projectChatSessionStore.ensureInitialized(
+                    projectId = project.id,
+                    defaultTitle = defaultTeamChatTitle(),
+                    legacyTitle = legacyTeamChatTitle(),
+                )
+            },
+            onSnapshotReady = { snapshot ->
+                _state.update { cur ->
+                    if (cur.activeTeamProject?.id == project.id) cur
+                    else cur.copy(activeTeamProject = project)
+                }
+                applyChatSnapshot(snapshot)
+            },
+            onDeferredLoadingStarted = { preserveExistingVisibleMessages ->
+                _state.update {
+                    it.copy(
+                        activeTeamProject = project,
+                        teamGroupMessages = if (preserveExistingVisibleMessages) it.teamGroupMessages else emptyList(),
+                        teamChatSessions = if (preserveExistingVisibleMessages) it.teamChatSessions else emptyList(),
+                        activeTeamChatId = if (preserveExistingVisibleMessages) it.activeTeamChatId else null,
+                        teamChatHistoryLoading = true,
+                        teamTerminalOutput = projectTerminal,
+                        teamAgentLiveLogs = if (projectRunning) it.teamAgentLiveLogs else emptyMap(),
+                        teamTypingAgents = emptyMap(),
+                        teamTypingAgentName = null,
+                        teamTypingAgentSlot = null,
+                        teamStreamingAgentName = null,
+                        teamStreamingAgentSlot = null,
+                        teamStreamingText = "",
+                        teamAwaitingStartConfirmation = false,
+                        teamPriorityDirectivesCount = projectDirectiveCount,
+                        activeSupervisedTaskId = projectActiveTaskId,
+                    )
+                }
+            },
+            onBackgroundMaintenance = {
+                val hasRemote = detectTeamProjectGitRemote(project.id)
+                val recoveredCount = runCatching {
+                    autonomousSupervisorEngine.sweepStalledAndOrphanedTasks(project.id)
+                }.getOrDefault(0)
+                val updatedLocks = if (recoveredCount > 0) {
+                    fileLockManager.cleanExpiredLocks()
+                    fileLockManager.getActiveLocks()
+                } else null
+                withContext(Dispatchers.Main.immediate) {
+                    if (_state.value.activeTeamProject?.id == project.id) {
+                        _state.update { cur ->
+                            cur.copy(
+                                teamActiveProjectHasGitRemote = hasRemote,
+                                teamFileLocks = updatedLocks ?: cur.teamFileLocks,
+                            )
+                        }
+                    }
+                }
+            },
+        )
     }
 
     fun openTeamProject(project: Project) {
@@ -8721,37 +8808,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     fun pauseTeamWork() {
-        autoResumeJob?.cancel()
-        autoResumeJob = null
-        consecutiveAutoResumeCount = 0
-        teamCycleJob?.cancel()
-        teamCycleJob = null
-        _state.value.activeTeamProject?.id?.let { projId ->
-            projectTeamChatRouter.cancelStartInspectionsForProject(projId)
-            projectTeamChatRouter.clearPendingStartConfirmation(projId)
-        }
-        activeSupervisedTaskId?.let { tid ->
-            orqenTaskStore.getTask(tid)?.let { task ->
-                orqenTaskStore.upsertTask(
-                    task.copy(
-                        pauseRequested = true,
-                        status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
-                        updatedAt = System.currentTimeMillis(),
-                    ),
-                )
-            }
-        }
-        _state.update {
-            it.copy(
-                teamIsRunning = false,
-                teamIsPaused = true,
-                teamAwaitingStartConfirmation = false,
-                runningTeamProjectId = null,
-            )
-        }
-        continuousSupervisor.pauseContinuous("User paused team")
-        stopTeamForegroundService()
-        updateAgentActivities(ActivityType.PAUSED)
+        val activeProjId = _state.value.activeTeamProject?.id
+        val pausedTaskId = activeSupervisedTaskId
+        teamExecutionStopCoordinator.dispatchNonBlockingTeamStopOrPause(
+            scope = viewModelScope,
+            activeProjectId = activeProjId,
+            clearDirectives = false,
+            onImmediateStateReset = {
+                autoResumeJob?.cancel()
+                autoResumeJob = null
+                consecutiveAutoResumeCount = 0
+                teamCycleJob?.cancel()
+                teamCycleJob = null
+                _state.update {
+                    it.copy(
+                        teamIsRunning = false,
+                        teamIsPaused = true,
+                        teamAwaitingStartConfirmation = false,
+                        runningTeamProjectId = null,
+                    )
+                }
+                continuousSupervisor.pauseContinuous("User paused team")
+                stopTeamForegroundService()
+                updateAgentActivities(ActivityType.PAUSED)
+                syncActiveChatTypingUiState()
+            },
+            onAsyncIoCleanup = {
+                pausedTaskId?.let { tid ->
+                    teamAgentRunner.cancelTaskProcessesAsync(tid, reason = "Task paused by owner")
+                    orqenTaskStore.getTask(tid)?.let { task ->
+                        orqenTaskStore.upsertTask(
+                            task.copy(
+                                pauseRequested = true,
+                                status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.PAUSED,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
+            },
+        )
     }
 
     private fun isTeamExecutionBusy(state: AppUiState = _state.value): Boolean =
@@ -9006,57 +9102,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val tid = activeProj?.let { findResumableTaskIdForProject(it.id) }
-        if (tid != null && activeProj != null) {
-            // Preserve the resumed task's originating chat binding when resuming from another chat;
-            // only fall back to originChatId if the task/project has no bound originating chat yet.
-            val targetChatId = resolveTaskChatIdOrActive(
-                projectId = activeProj.id,
-                taskId = tid,
-                explicitChatId = null,
-                fallbackChatId = originChatId,
-            )
-            projectTeamChatRouter.tryLaunchTeamExecution(
-                scope = viewModelScope,
-                projectId = activeProj.id,
-                chatId = targetChatId,
-                taskId = tid,
-                preserveExistingTaskChat = true,
-                teamIsRunning = currentState.teamIsRunning,
-                runningProjectId = currentState.runningTeamProjectId,
-                externalActiveJob = teamCycleJob,
-                onClaimed = { _, resumedJob ->
-                    autoResumeJob?.cancel()
-                    autoResumeJob = null
-                    activeSupervisedTaskId = tid
-                    teamCycleJob = resumedJob
-                    _state.update {
-                        it.copy(
-                            teamIsRunning = true,
-                            teamIsPaused = false,
-                            runningTeamProjectId = activeProj.id,
-                            activeSupervisedTaskId = tid,
-                            teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
-                            teamBannerMessage = null,
-                            teamBannerDetail = null,
-                        )
-                    }
-                },
-            ) { claimedChatId ->
-                executeResumedTaskCycle(
-                    activeProj = activeProj,
-                    tid = tid,
-                    targetChatId = claimedChatId ?: targetChatId,
-                    allowFallbackToStartTeamWork = true,
-                )
-            }
+        if (activeProj == null) {
+            autoResumeJob?.cancel()
+            autoResumeJob = null
+            _state.update { it.copy(teamIsPaused = false) }
+            startTeamWork(originChatId = originChatId)
             return
         }
-        autoResumeJob?.cancel()
-        autoResumeJob = null
-        val fallbackOriginChatId = activeProj?.let { resolveTargetTeamChatId(it.id, originChatId) }
-        _state.update { it.copy(teamIsPaused = false) }
-        startTeamWork(originChatId = fallbackOriginChatId)
+        if (resumeLookupInFlight) return
+        resumeLookupInFlight = true
+        viewModelScope.launch {
+            try {
+                val (tid, resolvedTargetChatId) = withContext(Dispatchers.IO) {
+                    val foundTid = findResumableTaskIdForProject(activeProj.id)
+                    val targetChat = if (foundTid != null) {
+                        resolveTaskChatIdOrActive(
+                            projectId = activeProj.id,
+                            taskId = foundTid,
+                            explicitChatId = null,
+                            fallbackChatId = originChatId,
+                        )
+                    } else {
+                        resolveTargetTeamChatId(activeProj.id, originChatId)
+                    }
+                    foundTid to targetChat
+                }
+                val latestState = _state.value
+                if (latestState.activeTeamProject?.id != activeProj.id || isTeamExecutionBusy(latestState)) {
+                    return@launch
+                }
+                if (tid != null) {
+                    projectTeamChatRouter.tryLaunchTeamExecution(
+                        scope = viewModelScope,
+                        projectId = activeProj.id,
+                        chatId = resolvedTargetChatId,
+                        taskId = tid,
+                        preserveExistingTaskChat = true,
+                        teamIsRunning = latestState.teamIsRunning,
+                        runningProjectId = latestState.runningTeamProjectId,
+                        externalActiveJob = teamCycleJob,
+                        onClaimed = { _, resumedJob ->
+                            autoResumeJob?.cancel()
+                            autoResumeJob = null
+                            activeSupervisedTaskId = tid
+                            teamCycleJob = resumedJob
+                            _state.update {
+                                it.copy(
+                                    teamIsRunning = true,
+                                    teamIsPaused = false,
+                                    runningTeamProjectId = activeProj.id,
+                                    activeSupervisedTaskId = tid,
+                                    teamBannerHealth = com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING,
+                                    teamBannerMessage = null,
+                                    teamBannerDetail = null,
+                                )
+                            }
+                        },
+                    ) { claimedChatId ->
+                        executeResumedTaskCycle(
+                            activeProj = activeProj,
+                            tid = tid,
+                            targetChatId = claimedChatId ?: resolvedTargetChatId,
+                            allowFallbackToStartTeamWork = true,
+                        )
+                    }
+                    return@launch
+                }
+                autoResumeJob?.cancel()
+                autoResumeJob = null
+                _state.update { it.copy(teamIsPaused = false) }
+                startTeamWork(originChatId = resolvedTargetChatId)
+            } finally {
+                resumeLookupInFlight = false
+            }
+        }
     }
 
     /**
@@ -9145,55 +9264,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopTeamWork() {
-        autoResumeJob?.cancel()
-        autoResumeJob = null
-        consecutiveAutoResumeCount = 0
-        teamCycleJob?.cancel()
-        teamCycleJob = null
         val activeProjId = _state.value.activeTeamProject?.id
-        activeProjId?.let { projId ->
-            projectTeamChatRouter.cancelStartInspectionsForProject(projId)
-            projectTeamChatRouter.clearPendingStartConfirmation(projId)
-        }
-        projectTeamChatRouter.clearDirectives(activeProjId)
-        activeSupervisedTaskId?.let { tid ->
-            orqenTaskStore.getTask(tid)?.let { task ->
-                orqenTaskStore.upsertTask(
-                    task.copy(
-                        ownerStopRequested = true,
-                        pauseRequested = false,
-                        status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED,
-                        executionLeaseOwner = null,
-                        updatedAt = System.currentTimeMillis(),
-                    ),
-                )
-            }
-            com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), tid)
-            mcpConnectionManager.authEngine.revokeGrantsForTask(
-                taskId = tid,
-                reason = "Task stopped by owner",
-            )
-            mcpConnectionManager.refreshStateFlows()
-        }
-        activeSupervisedTaskId = null
-        _state.value.activeTeamProject?.id?.let { projId ->
-            com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), projId)
-        }
-        _state.update {
-            it.copy(
-                teamIsRunning = false,
-                teamIsPaused = false,
-                teamAwaitingStartConfirmation = false,
-                runningTeamProjectId = null,
-                teamPriorityDirectivesCount = 0,
-                managerTaskQueueSnapshot = managerTaskQueueTracker.stopAll(),
-            )
-        }
-        continuousSupervisor.stopContinuous("User stopped team")
-        stopTeamForegroundService()
-        AgentSlot.entries.forEach { fileLockManager.releaseAllForAgent(it) }
-        updateAgentActivities(ActivityType.WAITING)
-        _state.update { it.copy(teamFileLocks = fileLockManager.getActiveLocks()) }
+        val runningProjId = _state.value.runningTeamProjectId
+        val stoppedTaskId = activeSupervisedTaskId
+        teamExecutionStopCoordinator.dispatchNonBlockingTeamStopOrPause(
+            scope = viewModelScope,
+            activeProjectId = activeProjId ?: runningProjId,
+            clearDirectives = true,
+            onImmediateStateReset = {
+                autoResumeJob?.cancel()
+                autoResumeJob = null
+                consecutiveAutoResumeCount = 0
+                teamCycleJob?.cancel()
+                teamCycleJob = null
+                if (!runningProjId.isNullOrBlank() && runningProjId != activeProjId) {
+                    projectTeamChatRouter.cancelStartInspectionsForProject(runningProjId)
+                    projectTeamChatRouter.clearPendingStartConfirmation(runningProjId)
+                    projectTeamChatRouter.clearDirectives(runningProjId)
+                }
+                activeSupervisedTaskId = null
+                _state.update {
+                    it.copy(
+                        teamIsRunning = false,
+                        teamIsPaused = false,
+                        teamAwaitingStartConfirmation = false,
+                        runningTeamProjectId = null,
+                        activeSupervisedTaskId = null,
+                        teamPriorityDirectivesCount = 0,
+                        managerTaskQueueSnapshot = managerTaskQueueTracker.stopAll(),
+                    )
+                }
+                continuousSupervisor.stopContinuous("User stopped team")
+                stopTeamForegroundService()
+                AgentSlot.entries.forEach { fileLockManager.releaseAllForAgent(it) }
+                updateAgentActivities(ActivityType.WAITING)
+                syncActiveChatTypingUiState()
+                _state.update { it.copy(teamFileLocks = fileLockManager.getActiveLocks()) }
+            },
+            onAsyncIoCleanup = {
+                stoppedTaskId?.let { tid ->
+                    teamAgentRunner.cancelTaskProcessesAsync(tid, reason = "Task stopped by owner")
+                    orqenTaskStore.getTask(tid)?.let { task ->
+                        orqenTaskStore.upsertTask(
+                            task.copy(
+                                ownerStopRequested = true,
+                                pauseRequested = false,
+                                status = com.jarves.mh.multiagent.persistence.PersistentTaskStatus.CANCELLED,
+                                executionLeaseOwner = null,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    runCatching {
+                        com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), tid)
+                    }
+                    runCatching {
+                        mcpConnectionManager.authEngine.revokeGrantsForTask(
+                            taskId = tid,
+                            reason = "Task stopped by owner",
+                        )
+                        mcpConnectionManager.refreshStateFlows()
+                    }
+                }
+                listOfNotNull(activeProjId, runningProjId).distinct().forEach { projId ->
+                    runCatching {
+                        com.jarves.mh.runtime.TaskRecoveryJobService.cancelTaskRecovery(getApplication(), projId)
+                    }
+                }
+            },
+        )
     }
 
     private fun ensureSupervisorSnapshotCollector() {
@@ -9719,28 +9858,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearTeamChat() {
         val projectId = _state.value.activeTeamProject?.id
         if (projectId != null) {
-            val chatId = resolveTargetTeamChatId(projectId)
-            projectTeamChatRouter.cancelStartInspection(projectId, chatId)
-            projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)
-            val snap = projectChatSessionStore.clearChat(projectId, chatId)
-            val awaitingInChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snap.activeChatId)
-            _state.update {
-                it.copy(
-                    teamChatSessions = snap.sessions,
-                    activeTeamChatId = snap.activeChatId,
-                    teamGroupMessages = snap.activeMessages,
-                    teamAwaitingStartConfirmation = awaitingInChat,
-                    teamBannerMessage = if (!awaitingInChat && it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
-                        null
-                    } else {
-                        it.teamBannerMessage
-                    },
+            val mutationGen = projectChatLoadCoordinator.invalidatePendingLoad(projectId)
+            val cachedChatId = _state.value.activeTeamChatId ?: projectChatSessionStore.peekCachedActiveChatId(projectId)
+            fun applyClearedSnapshot(snap: com.jarves.mh.multiagent.chat.ProjectChatSnapshot) {
+                if (_state.value.activeTeamProject?.id != projectId) return
+                val awaitingInChat = projectTeamChatRouter.isAwaitingStartConfirmation(projectId, snap.activeChatId)
+                _state.update {
+                    it.copy(
+                        teamChatSessions = snap.sessions,
+                        activeTeamChatId = snap.activeChatId,
+                        teamGroupMessages = snap.activeMessages,
+                        teamChatHistoryLoading = false,
+                        teamAwaitingStartConfirmation = awaitingInChat,
+                        teamBannerMessage = if (!awaitingInChat && it.teamBannerHealth == com.jarves.mh.multiagent.ui.TeamBannerHealth.RUNNING) {
+                            null
+                        } else {
+                            it.teamBannerMessage
+                        },
+                    )
+                }
+            }
+            if (cachedChatId != null && projectChatSessionStore.hasCachedProject(projectId)) {
+                projectTeamChatRouter.cancelStartInspection(projectId, cachedChatId)
+                projectTeamChatRouter.clearPendingStartConfirmation(projectId, cachedChatId)
+                applyClearedSnapshot(projectChatSessionStore.clearChat(projectId, cachedChatId))
+            } else {
+                val token = com.jarves.mh.multiagent.chat.ProjectChatLoadToken(
+                    generation = mutationGen,
+                    projectId = projectId,
                 )
+                val job = viewModelScope.launch(Dispatchers.IO) {
+                    val chatId = resolveTargetTeamChatId(projectId)
+                    projectTeamChatRouter.cancelStartInspection(projectId, chatId)
+                    projectTeamChatRouter.clearPendingStartConfirmation(projectId, chatId)
+                    val snap = projectChatSessionStore.clearChat(projectId, chatId)
+                    if (!projectChatLoadCoordinator.isCurrent(token)) return@launch
+                    withContext(Dispatchers.Main.immediate) {
+                        if (projectChatLoadCoordinator.isCurrent(token)) {
+                            applyClearedSnapshot(snap)
+                        }
+                    }
+                }
+                projectChatLoadCoordinator.trackHistoryLoadJob(token, job)
             }
         } else {
             _state.update {
                 it.copy(
                     teamGroupMessages = emptyList(),
+                    teamChatHistoryLoading = false,
                     teamAwaitingStartConfirmation = false,
                 )
             }
@@ -9805,7 +9970,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncTeamForegroundNotification(projectName: String? = null, overrideDetail: String? = null) {
         val state = _state.value
-        val hasActiveChat = projectChatTypingTracker.hasAnyActiveTyping() || state.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()
+        val hasActiveChat = projectChatTypingTracker.hasAnyActiveTyping() || state.teamTypingAgents.isNotEmpty() || teamExecutionStopCoordinator.hasAnyActiveChatJobs()
         val hasActiveWork = state.teamIsRunning
         val projName = projectName ?: state.activeTeamProject?.name ?: "ORQEN"
         if (!hasActiveChat && !hasActiveWork) {
@@ -9843,7 +10008,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         teamForegroundServiceActive = true
         com.jarves.mh.runtime.RuntimeTaskController.stopAction = {
-            activeTeamChatJobs.keys.toList().forEach { cancelTeamChatTurn(it) }
+            teamExecutionStopCoordinator.cancelAllChatTurns(
+                scope = viewModelScope,
+                onCancelRequestIo = { reqId -> teamAgentRunner.cancelRequestAsync(reqId) },
+                onImmediateUiSync = {
+                    syncActiveChatTypingUiState()
+                    syncTeamForegroundNotification()
+                },
+            )
             if (_state.value.teamIsRunning) stopTeamWork()
         }
         com.jarves.mh.runtime.RuntimeTaskController.pauseAction = { pauseTeamWork() }
@@ -10135,7 +10307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun stopTeamForegroundService() {
         // Keep the foreground service alive if a normal Team Chat reply is still running!
-        if (projectChatTypingTracker.hasAnyActiveTyping() || _state.value.teamTypingAgents.isNotEmpty() || activeTeamChatJobs.isNotEmpty()) {
+        if (projectChatTypingTracker.hasAnyActiveTyping() || _state.value.teamTypingAgents.isNotEmpty() || teamExecutionStopCoordinator.hasAnyActiveChatJobs()) {
             syncTeamForegroundNotification()
             return
         }
@@ -10193,6 +10365,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 chatId = targetChatId,
                 message = msg,
             )
+            if (_state.value.activeTeamProject?.id == projectId) {
+                // Prevent any older cold-cache load from overwriting a freshly appended message.
+                projectChatLoadCoordinator.invalidatePendingLoad(projectId)
+            }
             _state.update { st ->
                 if (st.activeTeamProject?.id != projectId) {
                     st
@@ -10202,6 +10378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     st.copy(
                         teamChatSessions = result.updatedSessions,
                         activeTeamChatId = st.activeTeamChatId ?: result.activeChatId,
+                        teamChatHistoryLoading = false,
                         teamGroupMessages = if (shouldUpdateVisibleMessages) {
                             result.updatedChatMessages
                         } else {
@@ -11574,14 +11751,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     submitAutonomousTeamObjective(finalizedObjective, attachmentPaths = savedPaths, originChatId = targetChatId)
                 } else {
                     _state.value.activeTeamProject?.let { proj ->
-                        val team = syncTeamProfilesForProject(proj)
-                        autonomousSupervisorEngine.preparePlan(
-                            proj.id,
-                            team,
-                            finalizedObjective,
-                            attachmentPaths = savedPaths,
-                            parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
-                        )
+                        val parallelEnabled = _state.value.teamParallelSwarmEnabled
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val team = syncTeamProfilesForProject(proj)
+                            autonomousSupervisorEngine.preparePlan(
+                                proj.id,
+                                team,
+                                finalizedObjective,
+                                attachmentPaths = savedPaths,
+                                parallelSwarmEnabled = parallelEnabled,
+                            )
+                        }
                     }
                 }
             }
@@ -11911,42 +12091,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private val activeTeamChatRequestIds = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, String>()
-    private val activeTeamChatContinuationJobs = java.util.concurrent.ConcurrentHashMap<com.jarves.mh.multiagent.chat.ProjectChatTurnTarget, Job>()
-
     private fun cancelTeamChatTurn(target: com.jarves.mh.multiagent.chat.ProjectChatTurnTarget) {
-        activeTeamChatContinuationJobs.remove(target)?.cancel()
-        activeTeamChatJobs.remove(target)?.cancel()
-        activeTeamChatRequestIds.remove(target)?.let { reqId ->
-            teamAgentRunner.cancelRequest(reqId)
-        }
-        projectChatTypingTracker.clearTyping(target)
-        syncActiveChatTypingUiState()
-        syncTeamForegroundNotification()
+        teamExecutionStopCoordinator.cancelChatTurn(
+            scope = viewModelScope,
+            target = target,
+            onCancelRequestIo = { reqId -> teamAgentRunner.cancelRequestAsync(reqId) },
+            onImmediateUiSync = {
+                syncActiveChatTypingUiState()
+                syncTeamForegroundNotification()
+            },
+        )
     }
 
     fun cancelTeamChatAgent(slot: AgentSlot) {
         val activeProjId = _state.value.activeTeamProject?.id
         val activeChatId = _state.value.activeTeamChatId
-        if (!activeProjId.isNullOrBlank() && !activeChatId.isNullOrBlank()) {
-            val activeTarget = com.jarves.mh.multiagent.chat.ProjectChatTurnTarget(activeProjId, activeChatId, slot)
-            if (activeTeamChatJobs.containsKey(activeTarget) ||
-                activeTeamChatRequestIds.containsKey(activeTarget) ||
-                activeTeamChatContinuationJobs.containsKey(activeTarget)
-            ) {
-                cancelTeamChatTurn(activeTarget)
-                return
-            }
-        }
-        val matchingTargets = (activeTeamChatJobs.keys + activeTeamChatRequestIds.keys + activeTeamChatContinuationJobs.keys)
-            .distinct()
-            .filter { it.agentSlot == slot && (activeProjId == null || it.projectId == activeProjId) }
-        if (matchingTargets.isNotEmpty()) {
-            matchingTargets.forEach { cancelTeamChatTurn(it) }
-        } else {
-            syncActiveChatTypingUiState()
-            syncTeamForegroundNotification()
-        }
+        teamExecutionStopCoordinator.cancelChatAgent(
+            scope = viewModelScope,
+            slot = slot,
+            activeProjectId = activeProjId,
+            activeChatId = activeChatId,
+            onCancelRequestIo = { reqId -> teamAgentRunner.cancelRequestAsync(reqId) },
+            onImmediateUiSync = {
+                syncActiveChatTypingUiState()
+                syncTeamForegroundNotification()
+            },
+        )
     }
 
     private fun launchConcurrentAgentChatTurn(
@@ -11968,16 +12138,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             chatId = chatId,
             agentSlot = responder.config.slot,
         )
-        val job = viewModelScope.launch {
+        val chatReqId = "chat-${project.id.take(8)}-${chatId.take(12)}-${responder.config.slot.id}-${System.nanoTime()}"
+        lateinit var job: kotlinx.coroutines.Job
+        job = viewModelScope.launch {
+            teamExecutionStopCoordinator.registerRequestId(turnTarget, chatReqId)
             projectChatTypingTracker.markTyping(turnTarget, responder.config.name)
             syncActiveChatTypingUiState()
             syncTeamForegroundNotification(project.name)
             try {
-                val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
-                val workspaceDir = canonicalWorkspace.hostDir
-                // Strictly load ONLY messages belonging to (project.id, chatId) so new chats never leak old history!
-                val scopedChatMessages = withContext(Dispatchers.IO) {
-                    projectChatSessionStore.getMessages(project.id, chatId)
+                // Keep ALL filesystem canonicalization, workspace walkTopDown(), and disk chat reads
+                // strictly off the Main Thread so tapping Send or Stop NEVER stalls UI input!
+                val (workspaceDir, scopedChatMessages, workspaceSummary) = withContext(Dispatchers.IO) {
+                    val canonicalWorkspace = resolveTeamCanonicalWorkspace(project)
+                    val wsDir = canonicalWorkspace.hostDir
+                    val msgs = projectChatSessionStore.getMessages(project.id, chatId)
+                    val summary = workspaceFileListingSummary(wsDir)
+                    Triple(wsDir, msgs, summary)
+                }
+                if (coroutineContext[kotlinx.coroutines.Job]?.isActive != true ||
+                    !teamExecutionStopCoordinator.isActiveRequest(turnTarget, chatReqId)
+                ) {
+                    return@launch
                 }
                 val settingsContext = com.jarves.mh.skills.AppSettingsActionDispatcher.buildReadOnlySettingsContext(
                     themeMode = _state.value.themeMode,
@@ -12000,13 +12181,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isBusyWorker = isBusyWorker,
                     relayContextFromAgent = relayContextFromAgent,
                     settingsContext = settingsContext,
-                    workspaceFilesSummary = workspaceFileListingSummary(workspaceDir),
+                    workspaceFilesSummary = workspaceSummary,
                     continuationAttempt = continuationAttempt,
                     continuationHint = continuationHint,
                 )
                 val providerCfg = _state.value.providerConfigs.firstOrNull { it.id == responder.config.providerId }
-                val chatReqId = "chat-${project.id.take(8)}-${chatId.take(12)}-${responder.config.slot.id}-${System.nanoTime()}"
-                activeTeamChatRequestIds[turnTarget] = chatReqId
                 val isolatedSessionId = com.jarves.mh.multiagent.chat.ProjectChatContextAssembler.buildIsolatedAiSessionId(
                     projectId = project.id,
                     chatId = chatId,
@@ -12027,7 +12206,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     projectId = project.id,
                     sessionId = isolatedSessionId,
                     onProgress = { chunk ->
-                        if (activeTeamChatRequestIds[turnTarget] != chatReqId) return@executeTurn
+                        if (!teamExecutionStopCoordinator.isActiveRequest(turnTarget, chatReqId)) return@executeTurn
                         val cleanedChunk = chunk.trim()
                         if (cleanedChunk.isNotBlank() && !cleanedChunk.startsWith("Cache hit")) {
                             appendAgentLiveLog(responder.config.slot, cleanedChunk)
@@ -12037,7 +12216,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Hard Stop Guard: if the user tapped Stop while this AI was thinking/responding,
                 // immediately abort without posting any fallback message or triggering follow-ups!
                 if (coroutineContext[kotlinx.coroutines.Job]?.isActive != true ||
-                    activeTeamChatRequestIds[turnTarget] != chatReqId
+                    !teamExecutionStopCoordinator.isActiveRequest(turnTarget, chatReqId)
                 ) {
                     return@launch
                 }
@@ -12103,7 +12282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // waiting for the Owner to ask again.
                 if (continuationAttempt < ChatContinuationPolicy.MAX_CONTINUATIONS &&
                     ChatContinuationPolicy.promisesOnly(finalReply) &&
-                    activeTeamChatRequestIds[turnTarget] == chatReqId) {
+                    teamExecutionStopCoordinator.isActiveRequest(turnTarget, chatReqId)) {
                     val contJob = viewModelScope.launch {
                         delay(700L)
                         launchConcurrentAgentChatTurn(
@@ -12119,17 +12298,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             continuationHint = finalReply,
                         )
                     }
-                    activeTeamChatContinuationJobs[turnTarget] = contJob
+                    teamExecutionStopCoordinator.registerContinuationJob(turnTarget, contJob)
                 }
             } finally {
-                activeTeamChatJobs.remove(turnTarget)
-                activeTeamChatRequestIds.remove(turnTarget)
+                teamExecutionStopCoordinator.clearChatTurnRegistration(
+                    target = turnTarget,
+                    expectedJob = job,
+                    expectedRequestId = chatReqId,
+                )
                 projectChatTypingTracker.clearTyping(turnTarget)
                 syncActiveChatTypingUiState()
                 syncTeamForegroundNotification(project.name)
             }
         }
-        activeTeamChatJobs[turnTarget] = job
+        teamExecutionStopCoordinator.registerChatJob(turnTarget, job)
     }
 
     private fun tryConfirmPendingStartTeamWork(
@@ -12319,7 +12501,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Explicit TASK_EXECUTION transition: synthesize finalized requirements ONLY from this (projectId, targetChatId)
         // chat session so a newly created chat never pulls stale messages from older chats!
         val scopedDiscussionMessages = if (projectId != null && targetChatId != null) {
-            projectChatSessionStore.getMessages(projectId, targetChatId)
+            projectChatSessionStore.peekCachedMessages(projectId, targetChatId)
+                ?: _state.value.teamGroupMessages
         } else {
             _state.value.teamGroupMessages
         }
@@ -12391,22 +12574,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             submitAutonomousTeamObjective(finalizedObjective, originChatId = targetChatId)
         } else if (_state.value.teamIsRunning && runningId == projectId) {
             _state.value.activeTeamProject?.let { proj ->
-                val team = syncTeamProfilesForProject(proj)
-                val queuedTask = autonomousSupervisorEngine.preparePlan(
-                    proj.id,
-                    team,
-                    finalizedObjective,
-                    parallelSwarmEnabled = _state.value.teamParallelSwarmEnabled,
-                )
-                if (queuedTask != null) {
-                    val qSnap = managerTaskQueueTracker.enqueueCommand(
-                        taskId = queuedTask.taskId,
-                        projectId = proj.id,
-                        title = text.trim().take(100).ifBlank { queuedTask.title },
-                        summary = queuedTask.description.take(180),
-                        priority = queuedTask.priority,
+                val parallelEnabled = _state.value.teamParallelSwarmEnabled
+                val trimmedTitle = text.trim().take(100)
+                viewModelScope.launch(Dispatchers.IO) {
+                    val team = syncTeamProfilesForProject(proj)
+                    val queuedTask = autonomousSupervisorEngine.preparePlan(
+                        proj.id,
+                        team,
+                        finalizedObjective,
+                        parallelSwarmEnabled = parallelEnabled,
                     )
-                    _state.update { it.copy(managerTaskQueueSnapshot = qSnap) }
+                    if (queuedTask != null) {
+                        val qSnap = managerTaskQueueTracker.enqueueCommand(
+                            taskId = queuedTask.taskId,
+                            projectId = proj.id,
+                            title = trimmedTitle.ifBlank { queuedTask.title },
+                            summary = queuedTask.description.take(180),
+                            priority = queuedTask.priority,
+                        )
+                        withContext(Dispatchers.Main.immediate) {
+                            _state.update { it.copy(managerTaskQueueSnapshot = qSnap) }
+                        }
+                    }
                 }
             }
             val ceoName = agentNameFor(AgentSlot.AGENT_1)
@@ -12489,12 +12678,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     },
                 )
             }
-            // Instant hot-swap: re-register updated profile in AutonomousSupervisorEngine & clear response cache
-            // so the new model, provider, or agent is used immediately on the very next turn in the SAME chat!
-            runCatching {
-                autonomousSupervisorEngine.registry.register(
-                    com.jarves.mh.multiagent.collab.AgentProfileMapper.fromAgentConfig(config),
-                )
+            // Instant hot-swap: re-register updated profile in AutonomousSupervisorEngine off Main Thread
+            // so SQLite WAL contention never stalls the Settings Save button!
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    autonomousSupervisorEngine.registry.register(
+                        com.jarves.mh.multiagent.collab.AgentProfileMapper.fromAgentConfig(config),
+                    )
+                }
             }
             teamAgentRunner.clearResponseCache()
             recordCollaborationEvent(
@@ -13546,6 +13737,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeLiveVoiceSession?.destroy()
         activeLiveVoiceSession = null
         stopAndroidLogcat()
+        runCatching { projectChatSessionStore.flushPendingWrites() }
         super.onCleared()
     }
 

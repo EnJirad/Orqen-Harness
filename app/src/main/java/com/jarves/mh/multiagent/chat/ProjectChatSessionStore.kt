@@ -5,6 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pure-Kotlin, crash-safe persistent store managing multiple isolated chat sessions per Team Project.
@@ -28,6 +31,13 @@ class ProjectChatSessionStore(
     private val sessionsRootDir: File,
     private val legacyChatFileProvider: (projectId: String) -> File? = { null },
     private val maxMessagesPerChat: Int = DEFAULT_MAX_MESSAGES_PER_CHAT,
+    /**
+     * When true, durable disk writes run on a single coalescing background daemon thread while
+     * in-memory caches stay immediately consistent. Enabling this in the Android app eliminates
+     * main-thread JSON serialization / atomic file-write stalls when sending messages, switching
+     * chats, or clearing chats while background coroutines read/write chat files.
+     */
+    private val asyncPersistence: Boolean = false,
 ) {
     private data class ProjectIndexState(
         var activeChatId: String,
@@ -36,9 +46,115 @@ class ProjectChatSessionStore(
         var defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
     )
 
+    private data class IndexWriteSnapshot(
+        val projectId: String,
+        val activeChatId: String,
+        val sessions: List<ProjectChatSession>,
+        val taskOwners: Map<String, String>,
+    )
+
     private val lock = Any()
     private val indexCache = mutableMapOf<String, ProjectIndexState>()
     private val messagesCache = mutableMapOf<ProjectChatSessionKey, MutableList<GroupChatMessage>>()
+
+    private val pendingWriteLock = Any()
+    private val pendingIndexWrites = LinkedHashMap<String, IndexWriteSnapshot>()
+    private val pendingMessageWrites = LinkedHashMap<ProjectChatSessionKey, List<GroupChatMessage>>()
+    private val pendingProjectDeletes = LinkedHashSet<String>()
+    private val flushQueued = AtomicBoolean(false)
+    private val writer: ExecutorService? = if (asyncPersistence) {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "orqen-chat-session-writer").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+    } else {
+        null
+    }
+
+    /**
+     * Pure in-memory O(1) check whether [projectId] is already warm in RAM.
+     * Never performs disk I/O.
+     */
+    fun hasCachedProject(projectId: String): Boolean = synchronized(lock) {
+        indexCache.containsKey(projectId)
+    }
+
+    /**
+     * Pure in-memory fast-path for instant project re-entry: returns the active [ProjectChatSnapshot]
+     * if [projectId]'s index and active chat messages are already cached in RAM, or `null` if disk
+     * loading is required. Never performs disk I/O, so it is safe to call synchronously on the
+     * Android Main Thread to prevent empty-chat flashes when exiting and re-entering a project.
+     */
+    fun peekCachedSnapshot(projectId: String): ProjectChatSnapshot? = synchronized(lock) {
+        val state = indexCache[projectId] ?: return@synchronized null
+        val activeSessionExists = state.sessions.any { it.chatId == state.activeChatId }
+        val activeMessages = if (activeSessionExists) {
+            messagesCache[ProjectChatSessionKey(projectId, state.activeChatId)]?.toList()
+                ?: return@synchronized null
+        } else {
+            emptyList()
+        }
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = state.activeChatId,
+            activeMessages = activeMessages,
+        )
+    }
+
+    /**
+     * Pure in-memory fast-path for switching to [chatId] when its messages are already cached.
+     * Updates `activeChatId` in memory (and schedules async index persistence if enabled) without
+     * blocking on disk reads; returns `null` if [projectId] or [chatId] must be loaded from disk.
+     */
+    fun peekCachedChatSnapshot(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(lock) {
+        val state = indexCache[projectId] ?: return@synchronized null
+        val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
+            ?: return@synchronized null
+        val cachedMessages = messagesCache[ProjectChatSessionKey(projectId, target.chatId)]?.toList()
+            ?: return@synchronized null
+        if (state.activeChatId != target.chatId) {
+            state.activeChatId = target.chatId
+            persistIndexLocked(projectId, state)
+        }
+        ProjectChatSnapshot(
+            projectId = projectId,
+            sessions = sortedSessionsLocked(state),
+            activeChatId = target.chatId,
+            activeMessages = cachedMessages,
+        )
+    }
+
+    /**
+     * Pure in-memory lookup of cached messages for `(projectId, chatId)`.
+     * Returns `null` on cache miss so callers can load on `Dispatchers.IO`.
+     */
+    fun peekCachedMessages(projectId: String, chatId: String): List<GroupChatMessage>? = synchronized(lock) {
+        val state = indexCache[projectId] ?: return@synchronized null
+        if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
+            return@synchronized emptyList()
+        }
+        messagesCache[ProjectChatSessionKey(projectId, chatId)]?.toList()
+    }
+
+    /**
+     * Pure in-memory lookup of the cached active chat ID for [projectId], or `null` if not loaded.
+     */
+    fun peekCachedActiveChatId(projectId: String): String? = synchronized(lock) {
+        indexCache[projectId]?.activeChatId
+    }
+
+    /**
+     * Blocks until all queued background writes (when [asyncPersistence] is enabled) have finished
+     * hitting disk. Useful for deterministic tests and clean ViewModel shutdown.
+     */
+    fun flushPendingWrites() {
+        val exec = writer ?: return
+        drainPendingWritesAsync(exec)
+        runCatching { exec.submit {}.get() }
+    }
 
     fun ensureInitialized(
         projectId: String,
@@ -288,17 +404,34 @@ class ProjectChatSessionStore(
     fun deleteProjectData(projectId: String) = synchronized(lock) {
         indexCache.remove(projectId)
         messagesCache.keys.removeAll { it.projectId == projectId }
-        runCatching {
-            val dir = safeProjectDirLocked(projectId, create = false)
-            if (dir.exists()) dir.deleteRecursively()
+        val exec = writer
+        if (exec != null) {
+            synchronized(pendingWriteLock) {
+                pendingIndexWrites.remove(projectId)
+                pendingMessageWrites.keys.removeAll { it.projectId == projectId }
+                pendingProjectDeletes.add(projectId)
+            }
+            scheduleBackgroundFlushLocked(exec)
+        } else {
+            runCatching {
+                val dir = safeProjectDirLocked(projectId, create = false)
+                if (dir.exists()) dir.deleteRecursively()
+            }
         }
     }
 
     fun evictInMemoryCache(keepProjectId: String?, keepChatId: String?) = synchronized(lock) {
-        val inactiveProjects = indexCache.keys.filter { it != keepProjectId }
+        val dirtyProjects: Set<String>
+        val dirtyChatKeys: Set<ProjectChatSessionKey>
+        synchronized(pendingWriteLock) {
+            dirtyProjects = pendingIndexWrites.keys.toSet() + pendingMessageWrites.keys.map { it.projectId }.toSet()
+            dirtyChatKeys = pendingMessageWrites.keys.toSet()
+        }
+        val inactiveProjects = indexCache.keys.filter { it != keepProjectId && it !in dirtyProjects }
         inactiveProjects.forEach { indexCache.remove(it) }
         val inactiveKeys = messagesCache.keys.filter { key ->
-            key.projectId != keepProjectId || (keepChatId != null && key.chatId != keepChatId)
+            key !in dirtyChatKeys &&
+                (key.projectId != keepProjectId || (keepChatId != null && key.chatId != keepChatId))
         }
         inactiveKeys.forEach { messagesCache.remove(it) }
     }
@@ -310,6 +443,8 @@ class ProjectChatSessionStore(
         legacyTitle: String,
     ): ProjectIndexState? {
         indexCache[projectId]?.let { return it }
+        val isPendingDelete = synchronized(pendingWriteLock) { projectId in pendingProjectDeletes }
+        if (isPendingDelete) return null
 
         val indexFile = indexFileLocked(projectId, createDir = false)
         if (indexFile.isFile) {
@@ -430,10 +565,91 @@ class ProjectChatSessionStore(
     }
 
     private fun persistIndexLocked(projectId: String, state: ProjectIndexState) {
+        val snapshot = IndexWriteSnapshot(
+            projectId = projectId,
+            activeChatId = state.activeChatId,
+            sessions = sortedSessionsLocked(state),
+            taskOwners = LinkedHashMap(state.taskOwners),
+        )
+        val exec = writer
+        if (exec != null) {
+            synchronized(pendingWriteLock) {
+                pendingProjectDeletes.remove(projectId)
+                pendingIndexWrites[projectId] = snapshot
+            }
+            scheduleBackgroundFlushLocked(exec)
+        } else {
+            writeIndexSnapshotToDisk(snapshot)
+        }
+    }
+
+    private fun persistMessagesLocked(projectId: String, chatId: String, messages: List<GroupChatMessage>) {
+        val snapshot = messages.takeLast(maxMessagesPerChat).toList()
+        val exec = writer
+        if (exec != null) {
+            val key = ProjectChatSessionKey(projectId, chatId)
+            synchronized(pendingWriteLock) {
+                pendingProjectDeletes.remove(projectId)
+                pendingMessageWrites[key] = snapshot
+            }
+            scheduleBackgroundFlushLocked(exec)
+        } else {
+            writeMessagesSnapshotToDisk(projectId, chatId, snapshot)
+        }
+    }
+
+    private fun scheduleBackgroundFlushLocked(exec: ExecutorService) {
+        if (flushQueued.compareAndSet(false, true)) {
+            drainPendingWritesAsync(exec)
+        }
+    }
+
+    private fun drainPendingWritesAsync(exec: ExecutorService) {
         runCatching {
-            val file = indexFileLocked(projectId, createDir = true)
+            exec.execute {
+                while (true) {
+                    val deletes: List<String>
+                    val messageBatch: List<Pair<ProjectChatSessionKey, List<GroupChatMessage>>>
+                    val indexBatch: List<IndexWriteSnapshot>
+                    synchronized(pendingWriteLock) {
+                        flushQueued.set(false)
+                        if (pendingProjectDeletes.isEmpty() && pendingMessageWrites.isEmpty() && pendingIndexWrites.isEmpty()) {
+                            return@execute
+                        }
+                        deletes = pendingProjectDeletes.toList()
+                        pendingProjectDeletes.clear()
+                        messageBatch = pendingMessageWrites.entries.map { it.key to it.value }
+                        pendingMessageWrites.clear()
+                        indexBatch = pendingIndexWrites.values.toList()
+                        pendingIndexWrites.clear()
+                    }
+                    deletes.forEach { projId ->
+                        runCatching {
+                            val dir = safeProjectDirLocked(projId, create = false)
+                            if (dir.exists()) dir.deleteRecursively()
+                        }
+                    }
+                    messageBatch.forEach { (key, msgs) ->
+                        writeMessagesSnapshotToDisk(key.projectId, key.chatId, msgs)
+                    }
+                    indexBatch.forEach { idxSnap ->
+                        writeIndexSnapshotToDisk(idxSnap)
+                    }
+                    synchronized(pendingWriteLock) {
+                        if (pendingProjectDeletes.isEmpty() && pendingMessageWrites.isEmpty() && pendingIndexWrites.isEmpty()) {
+                            return@execute
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun writeIndexSnapshotToDisk(snapshot: IndexWriteSnapshot) {
+        runCatching {
+            val file = indexFileLocked(snapshot.projectId, createDir = true)
             val arr = JSONArray()
-            sortedSessionsLocked(state).forEach { s ->
+            snapshot.sessions.forEach { s ->
                 arr.put(
                     JSONObject()
                         .put("chatId", s.chatId)
@@ -446,25 +662,24 @@ class ProjectChatSessionStore(
                 )
             }
             val taskOwnersObj = JSONObject()
-            state.taskOwners.forEach { (tid, cid) ->
+            snapshot.taskOwners.forEach { (tid, cid) ->
                 if (tid.isNotBlank() && cid.isNotBlank()) {
                     taskOwnersObj.put(tid, cid)
                 }
             }
             val root = JSONObject()
                 .put("version", 1)
-                .put("projectId", projectId)
-                .put("activeChatId", state.activeChatId)
+                .put("projectId", snapshot.projectId)
+                .put("activeChatId", snapshot.activeChatId)
                 .put("sessions", arr)
                 .put("taskOwners", taskOwnersObj)
             atomicWriteText(file, root.toString())
         }
     }
 
-    private fun persistMessagesLocked(projectId: String, chatId: String, messages: List<GroupChatMessage>) {
+    private fun writeMessagesSnapshotToDisk(projectId: String, chatId: String, snapshot: List<GroupChatMessage>) {
         runCatching {
             val file = messagesFileLocked(projectId, chatId, createDir = true)
-            val snapshot = messages.takeLast(maxMessagesPerChat)
             val arr = JSONArray()
             snapshot.forEach { msg ->
                 arr.put(

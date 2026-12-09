@@ -388,6 +388,7 @@
     <string name="project_chat_history_title">Project Chats</string>
     <string name="project_chat_history_subtitle">Recent conversations in this project</string>
     <string name="project_chat_history_empty">No conversations yet.</string>
+    <string name="project_chat_history_loading">Loading previous messages…</string>
     <string name="project_chat_collapse_message">Collapse message</string>
     <string name="project_chat_expand_message">Expand message</string>
     <string name="project_chat_active_badge">Active</string>

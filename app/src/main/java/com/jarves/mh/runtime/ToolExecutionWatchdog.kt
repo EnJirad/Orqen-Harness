@@ -2,7 +2,11 @@ package com.jarves.mh.runtime
 
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -362,8 +366,94 @@ class ProcessLifecycleManager(
         return confirmedDead
     }
 
+    /**
+     * Non-blocking counterpart to [terminateAndConfirm] safe to invoke from the Android Main Thread
+     * (e.g. Stop AI buttons and foreground notification Stop actions).
+     *
+     * Immediately transitions the record to [ManagedProcessStatus.TERMINATING] and dispatches the
+     * blocking `destroy` -> `waitFor` -> `SIGKILL` -> confirm sequence onto a dedicated daemon
+     * background executor so UI input dispatch NEVER stalls or hits Android's 5-second ANR timeout.
+     */
+    fun terminateAsync(
+        executionId: String,
+        process: Process? = activeProcesses[executionId],
+        reasonStatus: ManagedProcessStatus = ManagedProcessStatus.CANCELLED,
+        terminationReason: String? = null,
+        graceMs: Long = 1_000L,
+        confirmMs: Long = 4_000L,
+        executor: ExecutorService = defaultTerminationExecutor,
+    ): Future<Boolean> {
+        records.computeIfPresent(executionId) { _, old ->
+            if (old.status == ManagedProcessStatus.RUNNING) {
+                old.copy(status = ManagedProcessStatus.TERMINATING, lastActivityAtMs = clock())
+            } else {
+                old
+            }
+        }
+        val proc = process ?: activeProcesses[executionId]
+        if (proc == null) {
+            markFinished(executionId, reasonStatus, terminationReason)
+            return CompletableFuture.completedFuture(true)
+        }
+        if (!proc.isAlive) {
+            markFinished(executionId, ManagedProcessStatus.EXITED, terminationReason)
+            return CompletableFuture.completedFuture(true)
+        }
+        return runCatching {
+            executor.submit<Boolean> {
+                terminateAndConfirm(
+                    executionId = executionId,
+                    process = proc,
+                    reasonStatus = reasonStatus,
+                    terminationReason = terminationReason,
+                    graceMs = graceMs,
+                    confirmMs = confirmMs,
+                )
+            }
+        }.getOrElse {
+            CompletableFuture.completedFuture(false)
+        }
+    }
+
+    /**
+     * Asynchronously terminates every active execution associated with [taskId] without blocking
+     * the caller thread. Returns the number of matching active executions scheduled for termination.
+     */
+    fun terminateAllForTaskAsync(
+        taskId: String,
+        reasonStatus: ManagedProcessStatus = ManagedProcessStatus.CANCELLED,
+        terminationReason: String? = "Task stopped by owner",
+        graceMs: Long = 1_000L,
+        confirmMs: Long = 4_000L,
+        executor: ExecutorService = defaultTerminationExecutor,
+    ): Int {
+        val cleanTaskId = taskId.trim()
+        if (cleanTaskId.isBlank()) return 0
+        val matching = listActiveExecutions().filter { it.taskId == cleanTaskId }
+        matching.forEach { record ->
+            terminateAsync(
+                executionId = record.executionId,
+                process = activeProcesses[record.executionId],
+                reasonStatus = reasonStatus,
+                terminationReason = terminationReason,
+                graceMs = graceMs,
+                confirmMs = confirmMs,
+                executor = executor,
+            )
+        }
+        return matching.size
+    }
+
     companion object {
         val shared = ProcessLifecycleManager()
+
+        private val terminatorThreadCounter = AtomicInteger(0)
+
+        internal val defaultTerminationExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "orqen-proc-terminator-${terminatorThreadCounter.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        }
 
         fun extractPid(process: Process): Long {
             // Java 9+ Process.pid() via reflection, falling back to private `pid` field (e.g. NativeSpawnProcess / UNIXProcess)

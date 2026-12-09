@@ -388,6 +388,7 @@
     <string name="project_chat_history_title">แชทในโปรเจกต์</string>
     <string name="project_chat_history_subtitle">บทสนทนาล่าสุดในโปรเจกต์นี้</string>
     <string name="project_chat_history_empty">ยังไม่มีบทสนทนา</string>
+    <string name="project_chat_history_loading">กำลังโหลดข้อความเดิม…</string>
     <string name="project_chat_collapse_message">ย่อข้อความ</string>
     <string name="project_chat_expand_message">ขยายข้อความ</string>
     <string name="project_chat_active_badge">กำลังใช้งาน</string>

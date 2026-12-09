@@ -510,6 +510,64 @@ class TeamAgentRunner(
     }
 
     /**
+     * Non-blocking request cancellation safe to call from the UI / Main Thread.
+     * Immediately removes the request from [activeProcesses] and terminates the underlying OS
+     * process asynchronously via [ProcessLifecycleManager.terminateAsync] so the UI never freezes.
+     */
+    fun cancelRequestAsync(requestId: String): Boolean {
+        val cleanId = requestId.trim()
+        if (cleanId.isBlank()) return false
+        val proc = activeProcesses.remove(cleanId)
+        val hasManaged = proc != null || ProcessLifecycleManager.shared.getRecord(cleanId)?.let {
+            it.status == ManagedProcessStatus.RUNNING || it.status == ManagedProcessStatus.TERMINATING
+        } == true
+        if (!hasManaged) return false
+        ProcessLifecycleManager.shared.terminateAsync(
+            executionId = cleanId,
+            process = proc,
+            reasonStatus = ManagedProcessStatus.CANCELLED,
+            terminationReason = "Cancelled by user",
+        )
+        return true
+    }
+
+    /**
+     * Non-blocking cancellation of every active managed subprocess belonging to [taskId].
+     */
+    fun cancelTaskProcessesAsync(taskId: String, reason: String = "Task stopped by owner"): Int {
+        val cleanTaskId = taskId.trim()
+        if (cleanTaskId.isBlank()) return 0
+        val matchingIds = ProcessLifecycleManager.shared.listActiveExecutions()
+            .filter { it.taskId == cleanTaskId }
+            .map { it.executionId }
+        matchingIds.forEach { activeProcesses.remove(it) }
+        return ProcessLifecycleManager.shared.terminateAllForTaskAsync(
+            taskId = cleanTaskId,
+            reasonStatus = ManagedProcessStatus.CANCELLED,
+            terminationReason = reason,
+        )
+    }
+
+    /**
+     * Non-blocking cancellation of all currently tracked active requests in this runner.
+     */
+    fun cancelAllActiveRequestsAsync(reason: String = "Stopped by user"): Int {
+        val keys = activeProcesses.keys.toList()
+        var cancelled = 0
+        keys.forEach { reqId ->
+            val proc = activeProcesses.remove(reqId) ?: return@forEach
+            ProcessLifecycleManager.shared.terminateAsync(
+                executionId = reqId,
+                process = proc,
+                reasonStatus = ManagedProcessStatus.CANCELLED,
+                terminationReason = reason,
+            )
+            cancelled++
+        }
+        return cancelled
+    }
+
+    /**
      * Ensures the host workspace directory is a real, readable, writable directory inside app storage
      * (self-healing legacy empty/root paths like File("") -> "/" that cause PRoot EACCES / Permission denied)
      * and returns a sanitized guest slug valid for RuntimeInstaller.process().

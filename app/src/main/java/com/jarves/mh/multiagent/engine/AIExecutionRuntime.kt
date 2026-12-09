@@ -173,7 +173,7 @@ class TeamAgentRunnerRuntimeAdapter(
         )
     }
 
-    override fun cancel(requestId: String): Boolean = runner.cancelRequest(requestId)
+    override fun cancel(requestId: String): Boolean = runner.cancelRequestAsync(requestId)
 
     override fun getProviderCapabilities(providerId: String): RuntimeCapabilities {
         val isCli = providerId == "preset-antigravity"
