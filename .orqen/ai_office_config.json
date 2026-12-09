@@ -1,15 +1,14 @@
 {
   "version": 1,
-  "lastViewMode": "OFFICE",
+  "lastViewMode": "GALAXY",
   "lastCameraMode": "INTERACTIVE_3D",
   "lastSelectedRoomId": "room_developer",
-  "cameraZoom": 1,
+  "cameraZoom": 0.9911999106407166,
   "cameraYawRad": 0.7853981852531433,
-  "cameraPitchRad": 0.5799999833106995,
+  "cameraPitchRad": 0.5199999809265137,
   "workspaceAssignments": {
     "agent-01": "desk_room_planning_1",
-    "agent-02": "desk_room_developer_2",
-    "agent-03": "desk_room_research_3"
+    "agent-02": "desk_room_developer_2"
   },
   "preferredRoomsByAgent": {},
   "agentAppearances": {},

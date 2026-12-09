@@ -1,14 +1,14 @@
 {
-  "planId": "plan-87b531ff",
+  "planId": "plan-b275b22b",
   "version": 1,
-  "stage": "PLAN_APPROVED",
-  "currentPartId": "part-1",
+  "stage": "EXECUTING",
+  "currentPartId": "part-2",
   "currentStepId": null,
   "activeDelegationPartId": null,
   "lastCheckpointId": null,
-  "failureReason": null,
-  "recoveryState": null,
-  "updatedAtMs": 1796290542484,
+  "failureReason": "Automated tests did not pass (exitCode=null): No test command recorded",
+  "recoveryState": "RETRY_OR_REMEDIATE",
+  "updatedAtMs": 1796828794816,
   "completedAtMs": null,
   "completionSummary": null
 }

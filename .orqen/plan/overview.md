@@ -1,24 +1,20 @@
 # ORQEN Master Execution Plan (v1)
 
-- **Plan ID:** `plan-87b531ff`
-- **Task ID:** `T-7551CAD2`
-- **Stage:** `PLAN_PERSISTING`
-- **Objective:** ## Normalized Task Brief
-**Primary Objective:** คือผมอยากจะบอกว่าตอนนี้บน https://github.com/EnJirad/Orqen-Harness.git
-
-คือล่าสุดเพราะฉะนั้นน่ะคุณช่วยอัพเดท project ในเครื่องให้เป็นล่าสุดตามบน GitHub ด้วย ให้ทำการอัพเดทก่อนแล้วค่อยทำการปรับแก้ไขใหม่ก็คือให้อัพเดทก่อนแล้วค่อยแล้วเช็คใหม่ทั้งหมดแล้วก็อันไหนที่มันยังไม่มีแล้วค่อยทำอันนั้นพอ
-- **Progress:** 0/3 Parts Completed
+- **Plan ID:** `plan-b275b22b`
+- **Task ID:** `T-3EA56C99`
+- **Stage:** `EXECUTING`
+- **Objective:** ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพอเรากดเข้ามาในแอปใช่ไหมคือมันไม่ลื่นน่ะเข้าใจไหมคือมันไม่ลื่นพอเรากดเข้ามาใน app ปุ๊บสิ่งที่เกิดขึ้นก็คือ เรากดเข้าโปรเจคหรือว่าเรากดอะไรก็ตามอย่างเช่นผมกดเข้า project อันนี้เน้นเลยผมกดเข้า project ปุ๊บใช่ไหมผมกดไปโปรเจคที่ 1 ปุ๊บมันค้างเลยพอมันค้างปุ๊บมันก็เด้งออกเลยก็คือมันค้างไปแป๊บนึงแล้วมันเด้งออกแล้วมันขึ้นว่า app ไม่ตอบสนองแล้วก็ผมก็เลยเข้าใหม่อีกรอบนึงรอแป๊บนึงผมก็กดเข้าไปอีกโปรเจคนึงที่ข้อมูลมันไม่เยอะแล้วมันก็ขึ้นว่ากำลังโหลดข้อความเก่าใช่ไหมพอมันขึ้นโหลดข้อความเก่าและทีเนี้ยมันก็ค้างมันขึ้นหมุนๆแล้วก็ค้างพอมันค้างสักแป๊บนึงมันก็เด้งออกแล้วมันบอกแอ๊บไม่ตอบสนองเหมือนเดิมแล้วพอทีนี้ผมก็กลับเข้ามาใหม่เปิดแอปเข้ามาใหม่พอผมกดเข้าไปที่ project project เดิมที่แบบเป็นโปรเจคที่แบบมีข้อความอยู่แล้วอ่ะมันก็ค้างแล้วก็เด้งมันก็ค้างแล้วก็เด้งแบบนี้อยู่หลายรอบมากแล้วสักพักนึงผมก็กดใหม่แล้วเข้าได้แล้วมันก็ปกติอะไรแบบนี้คือผมอยากรู้ว่ามันเกิดจากอะไรแล้วเราจะแก้ยังไงช่วยวางแผนแล้วแก้ให้ผมหน่อยคือผมต้องการให้ app มันลื่นที่สุดอ่ะแบบลื่นมากอ่ะคือแบบไม่มีแหล่งไม่มีค้างไม่มีกระตุกอ่ะคือเราสามารถทำได้ไหมถ้าทำได้ก็ช่วยแก้ให้ผมด้วย
+- **Progress:** 0/2 Parts Completed
 
 ## Sequential Execution Parts
-- [ ] **Part 1: Core Logic & Domain Models** (`part-1` · `READY`)
-  - Spec: `.orqen/plan/part_1_core-logic-domain-models.md` | Report: `.orqen/reports/part_1_report.md`
+- [!] **Part 1: Core Logic, Models & State** (`part-1` · `FAILED`)
+  - Spec: `.orqen/plan/part_1_core-logic-models-state.md` | Report: `.orqen/reports/part_1_report.md`
   - Agent: `agent-02` | Dependencies: `none`
-- [ ] **Part 2: UI Components & Screens** (`part-2` · `READY`)
-  - Spec: `.orqen/plan/part_2_ui-components-screens.md` | Report: `.orqen/reports/part_2_report.md`
-  - Agent: `agent-03` | Dependencies: `none`
-- [ ] **Part 3: Integration, Tests & APK Build** (`part-3` · `PENDING`)
-  - Spec: `.orqen/plan/part_3_integration-tests-apk-build.md` | Report: `.orqen/reports/part_3_report.md`
-  - Agent: `agent-01` | Dependencies: `part-1, part-2`
+  - Verification: Review=`REVIEW_APPROVED`, Tests exit=`N/A`
+- [ ] **Part 2: UI Screens, Wiring & APK Build** (`part-2` · `READY`)
+  - Spec: `.orqen/plan/part_2_ui-screens-wiring-apk-build.md` | Report: `.orqen/reports/part_2_report.md`
+  - Agent: `agent-01` | Dependencies: `none`
+  - Verification: Review=`null`, Tests exit=`N/A`
 
 ## Plan Revisions
 - v1: Initial SPV multi-part master plan

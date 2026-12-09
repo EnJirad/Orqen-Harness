@@ -1,74 +1,66 @@
-# Part 2 Verification Report: UI Components & Screens (`plan-377b91ee`)
+# Part 2 Implementation & Verification Report: UI Screens, Wiring & APK Build
 
-- **Assignment ID:** `asgn-dcc5b8ce-e`
-- **Task ID:** `T-EDA88385`
-- **Plan ID:** `plan-377b91ee` (v1)
+- **Plan ID:** `plan-b275b22b` (v1)
+- **Task ID:** `T-8D445B56`
 - **Part ID:** `part-2`
-- **Step ID:** `step-part-2-impl-05c8d0`
-- **Assigned Agent:** `agent-03`
-- **Scope:** UI Components & Screens for Model Retest, Immediate Reconnect, and Green Recovery Status Display (disjoint from Part 1 core engine files and Part 3 MainViewModel/PocketDevApp wiring)
+- **Step ID:** `step-part-2-impl-388053`
+- **Assignment ID:** `asgn-d0667134-e`
+- **Assigned Agent:** `agent-01`
+- **Commit SHA:** `52393e27dc45d9c72761443659d4e3e91280c84c` (`origin/main`)
+- **GitHub Actions Run:** [48308623757](https://github.com/EnJirad/Orqen-Harness/actions/runs/48308623757) (`status=completed`, `conclusion=success`)
+- **Build Policy:** GitHub-only CI respected (zero local `gradle` / `./gradlew` commands executed)
+- **Build Verified:** `true`
+- **Build Artifacts:** `app/build/outputs/apk/debug/part2-app-online-debug.apk` & `app/build/outputs/apk/debug/app-debug.apk`
 
----
+## Root Causes Eliminated (Startup Jank, Project-Tap Freeze & ANR, History-Load Hang)
 
-## 1. Summary of UI Changes Implemented
+1. **Main-thread startup SQLite/filesystem/chat-load stalls (`MainViewModel.kt`, `MainActivity.kt`):**
+   - `initMultiAgentTeam()` previously launched on `Dispatchers.Main.immediate`, ran `loadSavedTeamAgents()`, inserted 4 brand-new UUID placeholder `TeamTask` rows into SQLite on **every** app launch (`defaultTasks.forEach { taskManager.addTask(it) }` causing unbounded table growth + 5 full table reads on the Main Thread), synchronously parsed the active project's chat history (`projectChatSessionStore.ensureInitialized`), and checked `.git/config`.
+   - `MainViewModel.init {}` synchronously walked every `QUICK_PROJECT`'s workspace directory (`walkTopDown()`) and read all chat transcripts on the Main Thread.
+   - `refreshAllQuotas()` ran its periodic loop on `Dispatchers.Main.immediate`.
+   - `MainActivity.onCreate()` observed the entire `AppUiState` at the root (recomposing `CompositionLocalProvider` + `PocketTheme` on every streaming/log/quota tick), and `onResume()` lazily initialized `mcpConnectionManager` (SQLite + Vault) on the Main Thread.
+2. **Main-thread lock contention & synchronous I/O when tapping ANY project (`MainViewModel.kt`, `PocketDevApp.kt`, `TeamWorkspaceScreen.kt`):**
+   - Tapping a project triggered lazy `ChatDraftStore.init { loadAll() }` (SQLite query + JSON migration) synchronously during Compose composition via `viewModel.loadTeamChatDraft(...)`.
+   - `TeamWorkspaceScreen` invoked `CanonicalWorkspaceResolver.resolveForProject(..., ensureCreated = true)` (`mkdirs()` + `canonicalFile`) and `hasProviderApiKey(...)` (`AndroidKeyStore` Binder IPC + AES-GCM decryption) synchronously during composition.
+   - `selectTeamProject`, `createNewTeamChat`, `switchTeamChat`, `clearTeamChat`, and team project creation touched `ProjectChatSessionStore`'s `synchronized(lock)` monitor on the Main Thread, blocking even small projects whenever another project's large JSON history was being parsed on IO.
+   - Solo `openProject` and `closeProject` synchronously performed terminal JSON parsing, `walkTopDown()`, message reads, and Android build record reads on the Main Thread.
+3. **Heavy chat-history rendering & recomposition storms (`ChatRenderPerformance.kt`, `CentralGroupChatScreen.kt`, `TaskCompletionSummaryUi.kt`):**
+   - Opening a project with many or oversized messages laid out the entire history at once, recompiled 6+ `Regex` objects per bubble and 2 `Regex` objects per line inside `parseCompletionSummary`, scanned unbounded `workDetails` on the Main Thread, allocated `SimpleDateFormat` per bubble, and keyed `formattedText` on the volatile `agents: List<AgentState>` (invalidating every bubble's formatting on every agent activity tick).
 
-1. **`app/src/main/java/com/jarves/mh/multiagent/ui/OrqenDesignSystem.kt`**
-   - Added crisp semantic status tokens: `ConnectedGreen` (`#16A34A`), `ConnectedGreenBright` (`#22C55E`), `TestingAmber` (`#D97706`), and `AlertRed` (`#DC2626`).
-   - Updated `OrqenStatusBadge` to tint its background, border, and text using the passed `color` token.
+## Changed Files
 
-2. **`app/src/main/java/com/jarves/mh/multiagent/ui/ModelHealthUiResolver.kt`** *(created)*
-   - Implemented pure-Kotlin `ModelHealthUiResolver` with `resolveAgentStatus`, `resolveChatBannerState`, and `resolveManagerOverviewStatus`.
-   - Ensures `ModelVerificationPhase.READY` and active chat work immediately clear stale error/warning/blocked indicators and transition all status badges, borders, and banners to green.
-   - Surfaces one-tap re-test targets (`canRetestModel`, `slotsNeedingTest`) whenever an agent is `UNUSABLE`, errored, paused, timed out, rate-limited, or disconnected.
-   - Sanitizes all surfaced error/detail strings through `UiDisplaySafety.sanitizeForDisplay` and stays completely emoji-free.
+- `app/src/main/java/com/jarves/mh/MainActivity.kt` — Narrowed root state observation to `languageCode`/`themeMode` (`distinctUntilChanged()`); offloaded `mcpConnectionManager.pokeAutoReconnectNow()` in `onResume()` to `lifecycleScope.launch(Dispatchers.IO)`.
+- `app/src/main/java/com/jarves/mh/ui/PocketDevApp.kt` — Loaded `dashboardChatDraft` and `standaloneChatDraft` off the Main Thread via `produceState` on `Dispatchers.IO`.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt` — Removed synchronous `CanonicalWorkspaceResolver.resolveForProject` (`mkdirs()`/`canonicalFile`) from composition (deferred directory creation to `LaunchedEffect` on `Dispatchers.IO`); resolved `hasProviderApiKey` asynchronously via `produceState` on `Dispatchers.IO` and passed O(1) `fastHasProviderApiKey` to chat banner, `ManagerWorkspaceScreen`, and `TeamDashboardScreen`.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/ChatRenderPerformance.kt` *(new)* — Added pure-Kotlin `AgentMentionIdentity`, progressive `ChatMessageWindow` (`INITIAL_VISIBLE_MESSAGES = 40`, `LOAD_MORE_STEP = 40`), precompiled `ChatFormattingRegexes`, bounded `extractMentionedFilesBounded`, `boundDisplayTextForFormatting`, thread-local `formatChatTimeHHmm`, and bounded LRU `FormattedMessageCache`.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt` — Wired progressive chat windowing with one-tap "Load older messages" pill (`Icons.Default.History`), stable `AgentMentionIdentity` keys, `FormattedMessageCache`, precompiled regexes, bounded span caps, memoized status banner, thread-local time formatting, async-loaded draft reconciliation, and loading-aware `initialScrollDone`.
+- `app/src/main/java/com/jarves/mh/multiagent/ui/TaskCompletionSummaryUi.kt` — Precompiled numbered-list regexes and bounded input/lines/topics/bullets/paths in `parseCompletionSummary`.
+- `app/src/main/java/com/jarves/mh/ui/MainViewModel.kt` — Added lock-free `uiChatSnapshotCache` (`ConcurrentHashMap`) so `selectTeamProject` renders warm hits in 0ms and cold misses transition immediately while running `ProjectChatLoadCoordinator` on `Dispatchers.IO`; offloaded `initMultiAgentTeam()` (with one-time `defaultTasks` guard), `QUICK_PROJECT` startup cleanup, `refreshAllQuotas()`, `createNewTeamChat()`, `switchTeamChat()`, `clearTeamChat()`, team project creation, `importZipToTeamProject` session init, and solo `openProject()`/`closeProject()` to `Dispatchers.IO`.
+- `app/src/main/res/values/strings_multiagent.xml` & `app/src/main/res/values-th/strings_multiagent.xml` — Added localized `project_chat_load_older_fmt` strings (EN & TH).
+- `app/src/test/java/com/jarves/mh/multiagent/ui/ChatSmoothnessAndUiPerformanceTest.kt` *(new)* — Added 6 focused JVM regression tests covering progressive chat windowing, stable mention identities, LRU cache eviction, bounded massive-message parsing performance, time formatting, and Main-Thread non-blocking UI/ViewModel wiring contracts.
 
-3. **`app/src/main/java/com/jarves/mh/multiagent/ui/ModelVerificationBanner.kt`**
-   - Updated `ModelVerificationStatusBanner` and `ModelVerificationStatusChip` to use crisp green/amber/red semantic tokens and added optional `onRetestModel` retry actions for `UNUSABLE` models.
-   - Added reusable `ModelRetestActionButton` (vector icon `Icons.Default.NetworkCheck` + progress indicator while testing) for inline re-testing across screens.
+## Remote CI Verification & Artifact Evidence
 
-4. **`app/src/main/java/com/jarves/mh/multiagent/ui/AgentDetailScreen.kt`**
-   - Added optional `onRetestModel: (() -> Unit)? = null` callback.
-   - Added full-width **"ทดสอบโมเดลและเชื่อมต่อใหม่ทันที"** (`R.string.model_test_and_resume_btn`) button inside the Provider & Model card (supports both Antigravity and API providers).
-   - Updated the Lifecycle State card to transition immediately to crisp green `"CONNECTED"` (`R.string.model_connected_resumed_detail`) when `modelVerificationState.phase == ModelVerificationPhase.READY`.
+- **Git parity:** `HEAD == origin/main == 52393e27dc45d9c72761443659d4e3e91280c84c`; zero uncommitted changes under `app/` or `.github/`.
+- **GitHub Actions workflow `.github/workflows/android-build.yml`:**
+  - Run `48308623757` (`head_sha=52393e27dc45d9c72761443659d4e3e91280c84c`): `status=completed`, `conclusion=success`.
+  - Job `Build + unit tests` (`148319518840`): `Unit tests` (`./gradlew testOnlineDebugUnitTest`), `Assemble debug APK` (`./gradlew assembleOnlineDebug`), `Upload APK`, and `Upload test reports` all `completed / success`.
+- **Verified JUnit XML Test Reports (`unit-test-reports`, artifact `16288485987`):**
+  - Saved to `app/build/outputs/apk/debug/.part2-tests.zip` (340,176 bytes; SHA-256 `b6493ec058de05fe96454281dbdc458fab5f6cc3296174977a1e2b00a321db6b`, matches GitHub API digest).
+  - Parsed **122 JUnit XML suites: 1,044 tests, 0 failures, 0 errors, 0 skipped**.
+  - Key suites verified:
+    - `com.jarves.mh.multiagent.ui.ChatSmoothnessAndUiPerformanceTest`: **6/6 passed**
+    - `com.jarves.mh.startup.AppStartupTest`: **2/2 passed**
+    - `com.jarves.mh.multiagent.chat.ProjectChatSessionAndNavigationTest`: **27/27 passed**
+    - `com.jarves.mh.multiagent.chat.StopResponsivenessAndHistoryLoadTest`: **10/10 passed**
+- **Verified Debug APK (`orqen-online-debug-apk`, artifact `16287022527`):**
+  - Archive SHA-256 `3648d62c695cb727bae7b9de97571a06dd5db432de89a045f3a827e455e0674d` (22,985,197 bytes, matches GitHub API digest).
+  - Unpacked to `app/build/outputs/apk/debug/part2-app-online-debug.apk` and `app/build/outputs/apk/debug/app-debug.apk`:
+    - Size: **78,632,752 bytes**
+    - SHA-256: `c333807f7d4afb9e582c4664f28e37cc23e9f27f3fe1cf34c27d70367edf6d2b`
+    - Integrity: 294 ZIP entries, 18 `.dex` files, `AndroidManifest.xml` present, ZIP CRC check `OK`.
 
-5. **`app/src/main/java/com/jarves/mh/multiagent/ui/TeamDashboardScreen.kt`**
-   - Added optional `onRetestAgentModel: ((AgentSlot) -> Unit)? = null` on `TeamDashboardScreen` and `healthRecord` + `onRetestModel` on `AgentCard`.
-   - Wired `ModelHealthUiResolver.resolveAgentStatus` into `AgentCard` so verified/working agents show green connection & activity status, while errored/degraded/paused agents expose an inline `ModelRetestActionButton`.
+## Handoff Note for Independent Review (`step-part-2-verify`)
 
-6. **`app/src/main/java/com/jarves/mh/multiagent/ui/TeamLiveLogsScreen.kt`**
-   - Added optional `onRetestAgentModel: ((AgentSlot) -> Unit)? = null` on `TeamLiveLogsScreen` and `onRetestModel` on `AgentLiveLogCard`.
-   - Suppressed stale `degradedHealth` error boxes when `ModelHealthUiResolver` resolves `READY` or active healthy execution, flipped the live status pill to green (`ConnectedGreenBright`), and added inline `ModelRetestActionButton` on degraded/errored cards.
-
-7. **`app/src/main/java/com/jarves/mh/multiagent/ui/ManagerWorkspaceScreen.kt`**
-   - Added optional `modelVerificationStates` and `onRetestAgentModel` parameters to `ManagerWorkspaceScreen` and `ManagerStatusTab`.
-   - Wired `ModelHealthUiResolver.resolveManagerOverviewStatus` for the Manager overview card and `ModelHealthUiResolver.resolveAgentStatus` for every member card so recovered models switch to green (`ConnectedGreen`) borders, badges, and footer status, and failing/paused members show an inline re-test button.
-
-8. **`app/src/main/java/com/jarves/mh/multiagent/ui/CentralGroupChatScreen.kt`**
-   - Added optional `modelVerificationStates` and `onRetestAgentModel` parameters.
-   - Upgraded the Unified Expandable AI Team Status Bar using `ModelHealthUiResolver.resolveChatBannerState`: clears stale warning/error banners and `teamBannerDetail` once verified `READY` or actively working, turns the banner crisp green (`ConnectedGreen`), adds a collapsed `"ทดสอบโมเดล"` action when any slot needs testing, and shows per-agent green `"ต่อโมเดลสำเร็จ"` badges or inline re-test buttons in the expanded agent list.
-
-9. **`app/src/main/java/com/jarves/mh/multiagent/ui/TeamWorkspaceScreen.kt`**
-   - Added optional `onRetestAgentModel: ((AgentSlot) -> Unit)? = null` and forwarded `modelVerificationStates` + `onRetestAgentModel` to `TeamLiveLogsScreen`, `CentralGroupChatScreen`, `ManagerWorkspaceScreen`, and `TeamDashboardScreen`.
-   - Excluded `ModelVerificationPhase.READY` agents from `hasDisconnectedAgent` in the Chat tab so verified models never trigger false red disconnect banners.
-
-10. **`app/src/main/res/values/strings_multiagent.xml` & `app/src/main/res/values-th/strings_multiagent.xml`**
-    - Added localized English and Thai strings (`model_test_btn`, `model_retest_btn`, `model_testing_short`, `model_test_and_resume_btn`, `model_connected_green_badge`, `model_connected_resumed_detail`) and updated `model_verify_ready_label`.
-
-11. **`app/src/test/java/com/jarves/mh/multiagent/ui/ModelHealthUiResolverTest.kt`** *(created)*
-    - Added 9 JUnit 4 unit tests verifying `READY` override of stale errors, active-chat green clearing, `CHECKING` amber locking, `UNUSABLE`/degraded secret redaction and re-test exposure, Chat banner recovery, Manager overview recovery, and emoji-free Thai/English labels.
-
----
-
-## 2. Remote CI Verification Status
-
-- **Local Gradle Executed:** No (strictly compliant with GitHub-only CI policy).
-- **Pending Commit & CI Run:** Staging and pushing Part 2 files to `origin/main` to verify `testOnlineDebugUnitTest` and `assembleOnlineDebug` on GitHub Actions.
-
-## Current assignment verification (plan-9917efea v1)
-
-- Assignment `asgn-8d2f07df-0` · Part `part-2` · Step `step-part-2-impl-6771a3`.
-- The existing Part 2 implementation is already on `main`: `667e827` wires project-chat history to one toolbar action in `CentralGroupChatScreen.kt` with English and Thai strings; `2ee0027` adds empty-session behavior and regression coverage in `ProjectChatSessionAndNavigationTest.kt`. No additional Android source changes were required.
-- [GitHub Actions run 48210256438](https://github.com/EnJirad/Orqen-Harness/actions/runs/48210256438) completed successfully for `2ee0027f0eed7eb4e68b4e096197af1326b86dd6`. The unit-test, APK assembly, and both upload steps succeeded. All tests and assembly ran on GitHub Actions.
-- Downloaded and verified test artifact `16239894102` against its published digest: 1,027 tests in 120 JUnit suites, zero failures, errors, or skips. `ProjectChatSessionAndNavigationTest` accounted for 27 tests.
-- Downloaded APK artifact `16240218612`, verified its archive SHA-256 against the Actions API, and checked the extracted APK contents. Workspace deliverable: `app/build/outputs/apk/debug/part2-app-online-debug.apk` (78,409,618 bytes; SHA-256 `b0c589556845625f6b57cc869e8a69577f75aef9566f2eef069ed2e42b18c639`). No device install or UI instrumentation was performed.
-- The outgoing local `main` history contains credential-like data in a tracked chat log. Do not publish that history as-is. Rotate the exposed credential and sanitize the unpublished history separately. Only the report is eligible for a clean fast-forward push; Android source and build inputs match the already published commit.
+- When querying `https://api.github.com/...` from Python in this container, set `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (or use `curl -fsSL`).
+- Do NOT run local `gradle`/`./gradlew` on device; verify against GitHub Actions run `48308623757` (`52393e27dc45d9c72761443659d4e3e91280c84c`), `app/build/outputs/apk/debug/.part2-tests.zip`, and `app/build/outputs/apk/debug/part2-app-online-debug.apk`.
