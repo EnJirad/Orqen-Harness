@@ -152,6 +152,7 @@ object ChatHistoryStorageGuard {
         file: File,
         maxMessages: Int = ChatStorageBudget.DEFAULT_MAX_MESSAGES_PER_CHAT,
         budget: ChatStorageBudget = ChatStorageBudget(maxMessagesPerChat = maxMessages),
+        checkCancelled: () -> Unit = {},
     ): ChatMessageLoadResult {
         if (!file.isFile || file.length() <= 0L) {
             return ChatMessageLoadResult(
@@ -172,7 +173,7 @@ object ChatHistoryStorageGuard {
 
         runCatching {
             BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8), STREAM_BUFFER_BYTES).use { reader ->
-                val scanner = StreamingJsonScanner(reader)
+                val scanner = StreamingJsonScanner(reader, checkCancelled)
                 if (!scanner.consumeExpected('[')) {
                     return@use
                 }
@@ -227,7 +228,7 @@ object ChatHistoryStorageGuard {
                     }
                 }
             }
-        }
+        }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
 
         val needsCompaction = droppedOld > 0 ||
             compactedCount > 0 ||
@@ -409,13 +410,27 @@ object ChatHistoryStorageGuard {
      * Never buffers arbitrarily large strings into heap: characters past [maxChars] are consumed
      * and discarded directly from the stream.
      */
-    private class StreamingJsonScanner(private val reader: Reader) {
+    private class StreamingJsonScanner(
+        private val reader: Reader,
+        private val checkCancelled: () -> Unit,
+    ) {
+        private var remainingBeforeCheck = 0
+
+        private fun readFromSource(): Int {
+            if (remainingBeforeCheck == 0) {
+                checkCancelled()
+                remainingBeforeCheck = STREAM_BUFFER_BYTES
+            }
+            remainingBeforeCheck--
+            return reader.read()
+        }
+
         private var hasPeeked = false
         private var peekedChar = -1
 
         fun peek(): Int {
             if (!hasPeeked) {
-                peekedChar = reader.read()
+                peekedChar = readFromSource()
                 hasPeeked = true
             }
             return peekedChar
@@ -426,7 +441,7 @@ object ChatHistoryStorageGuard {
                 hasPeeked = false
                 peekedChar
             } else {
-                reader.read()
+                readFromSource()
             }
         }
 

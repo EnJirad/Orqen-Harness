@@ -421,4 +421,16 @@
     <string name="provider_account_name">Account / display name</string>
     <string name="provider_model_optional">Default model (optional)</string>
     <string name="provider_add_action">Add provider</string>
+    <string name="orqen_chat_actions">Chat actions</string>
+    <string name="orqen_chat_live_logs">Live logs</string>
+    <string name="orqen_chat_push">Push to GitHub</string>
+    <string name="orqen_chat_replying">%1$s is replying</string>
+    <string name="orqen_chat_thinking">%1$s is thinking</string>
+    <string name="orqen_chat_team_working">AI team is working</string>
+    <string name="orqen_chat_pick_agent">Choose an AI agent</string>
+    <string name="orqen_chat_reading">%1$s is reading files</string>
+    <string name="orqen_chat_searching">%1$s is searching</string>
+    <string name="orqen_chat_command">%1$s is running a command</string>
+    <string name="orqen_chat_history_failed">Could not load chat history. Reopen the project to retry.</string>
+    <string name="orqen_chat_no_enabled_agent">Enable an AI agent to receive a reply.</string>
 </resources>

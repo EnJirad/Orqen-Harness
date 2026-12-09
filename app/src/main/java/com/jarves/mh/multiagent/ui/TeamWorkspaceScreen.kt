@@ -360,7 +360,8 @@ fun TeamWorkspaceScreen(
     val resolvedApiKeyPresence by produceState<Map<String, Boolean>?>(
         initialValue = null,
         key1 = providerIdsToProbe,
-        key2 = hasProviderApiKey,
+        key2 = providerConfigs,
+        key3 = hasProviderApiKey,
     ) {
         value = withContext(Dispatchers.IO) {
             providerIdsToProbe.associateWith { id ->
@@ -418,131 +419,29 @@ fun TeamWorkspaceScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background)
-                    .statusBarsPadding(),
-            ) {
+            val showingChat = activeTab == TeamWorkspaceTab.CHAT && !showLiveLogsOverlay && !showTeamMcpSettings
+            if (showingChat) {
+                Spacer(Modifier.statusBarsPadding())
+            } else {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).statusBarsPadding(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val topLeftBackAction = ProjectWorkspaceNavigationPolicy.resolveTopLeftArrowAction(
-                        liveLogsOpen = showLiveLogsOverlay,
-                        mcpSettingsOpen = showTeamMcpSettings,
-                    )
-                    Surface(
-                        shape = OrqenShapes.IconMedium,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clickable {
-                                when (topLeftBackAction) {
-                                    ProjectBackNavigationAction.EXIT_PROJECT_TO_HOME -> onBackToFolders()
-                                    ProjectBackNavigationAction.POP_WORKSPACE_BACK_STACK -> navigateWorkspaceBack()
-                                }
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = if (topLeftBackAction == ProjectBackNavigationAction.EXIT_PROJECT_TO_HOME) {
-                                    "Back to projects"
-                                } else {
-                                    "Back"
-                                },
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(16.dp),
-                            )
+                    IconButton(onClick = {
+                        when (ProjectWorkspaceNavigationPolicy.resolveTopLeftArrowAction(showLiveLogsOverlay, showTeamMcpSettings)) {
+                            ProjectBackNavigationAction.EXIT_PROJECT_TO_HOME -> onBackToFolders()
+                            ProjectBackNavigationAction.POP_WORKSPACE_BACK_STACK -> navigateWorkspaceBack()
                         }
+                    }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                     Text(
-                        text = if (showLiveLogsOverlay) {
-                            "Live Logs"
-                        } else when (activeTab) {
-                            TeamWorkspaceTab.CHAT -> stringResource(R.string.tab_chat)
-                            TeamWorkspaceTab.FILES -> stringResource(R.string.tab_files)
-                            TeamWorkspaceTab.TERMINAL -> stringResource(R.string.tab_terminal)
-                            TeamWorkspaceTab.SUPERVISOR -> stringResource(R.string.tab_manager)
-                            TeamWorkspaceTab.PREVIEW -> stringResource(R.string.tab_preview)
-                            TeamWorkspaceTab.SETTINGS -> stringResource(R.string.tab_settings)
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(start = 6.dp),
+                        text = if (showLiveLogsOverlay) stringResource(R.string.orqen_chat_live_logs) else project.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.weight(1f))
-                    val liveWorkingCount = remember(agents) { agents.count { it.config.isEnabled && it.isWorking } }
-                    val liveEnabledCount = remember(agents) { agents.count { it.config.isEnabled } }
-                    Surface(
-                        shape = OrqenShapes.Badge,
-                        color = if (showLiveLogsOverlay) PocketOrange.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (showLiveLogsOverlay || liveWorkingCount > 0) Color(0xFF22C55E).copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                        modifier = Modifier.clickable {
-                            if (showLiveLogsOverlay) {
-                                navigateWorkspaceBack()
-                            } else {
-                                navigateWorkspaceTo(tab = activeTab, liveLogsOpen = true, mcpSettingsOpen = false)
-                            }
-                        },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(OrqenShapes.StatusIndicator)
-                                    .background(if (liveWorkingCount > 0) Color(0xFF4ADE80) else Color(0xFF94A3B8)),
-                            )
-                            Text(
-                                text = if (liveWorkingCount > 0) "Live $liveWorkingCount/$liveEnabledCount" else "Live Logs",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                    Surface(
-                        shape = OrqenShapes.Badge,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                        modifier = Modifier.clickable { onOpenLiveVoice() },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = stringResource(R.string.live_voice),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.live_voice),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
-                        }
-                    }
                 }
-                HorizontalDivider(
-                    thickness = 0.6.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                )
             }
         },
         bottomBar = {
@@ -566,6 +465,7 @@ fun TeamWorkspaceScreen(
                             },
                             icon = { Icon(tab.icon, contentDescription = labelText) },
                             label = { Text(labelText, fontSize = 10.sp, maxLines = 1) },
+                            alwaysShowLabel = false,
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.onPrimary,
                                 selectedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -692,10 +592,11 @@ fun TeamWorkspaceScreen(
                         onDraftTextChanged = onChatDraftChanged,
                         onStartImplementation = onStartImplementation,
                         onCancelThinkingAgent = onCancelThinkingAgent,
-                        showBackButton = false,
+                        showBackButton = true,
                         onSendMessageWithImages = onSendGroupMessageWithImages,
                         onSendMessage = onSendGroupMessage,
                         onOpenLiveVoice = onOpenLiveVoice,
+                        onOpenLiveLogs = { navigateWorkspaceTo(tab = activeTab, liveLogsOpen = true) },
                         onBack = { navigateWorkspaceBack() },
                         onExitProject = onBackToFolders,
                     )

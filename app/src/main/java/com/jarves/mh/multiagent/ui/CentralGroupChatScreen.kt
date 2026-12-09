@@ -86,6 +86,9 @@ import com.jarves.mh.ui.GitHubAuthStatus
 import com.jarves.mh.ui.theme.OrqenMint
 import java.text.SimpleDateFormat
 import java.util.*
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 
 enum class TeamBannerHealth {
@@ -154,6 +157,7 @@ fun CentralGroupChatScreen(
     onSendMessageWithImages: ((text: String, type: GroupMessageType, targetSlot: AgentSlot?, imageUris: List<Uri>) -> Unit)? = null,
     onSendMessage: (text: String, type: GroupMessageType, targetSlot: AgentSlot?) -> Unit,
     onOpenLiveVoice: (() -> Unit)? = null,
+    onOpenLiveLogs: (() -> Unit)? = null,
     onBack: () -> Unit,
     onExitProject: (() -> Unit)? = null,
 ) {
@@ -237,13 +241,8 @@ fun CentralGroupChatScreen(
         }
     }
     val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
-    val displayOwner = ownerName.trim().ifBlank { "You" }
     val agentMentionIdentities = remember(agents) {
         ChatRenderPerformance.agentMentionIdentities(agents)
-    }
-    val participantSummary = remember(agentMentionIdentities, displayOwner) {
-        if (agentMentionIdentities.isEmpty()) "$displayOwner · Agent 01 · Agent 02"
-        else "$displayOwner · " + agentMentionIdentities.joinToString(" · ") { it.name }
     }
     val formattedMessageCache = remember { FormattedMessageCache() }
     var visibleMessageLimit by remember(draftConversationKey) {
@@ -335,10 +334,15 @@ fun CentralGroupChatScreen(
         prevTotalCount = totalItems
     }
 
-    // Push chat up smoothly as each new line of AI response appears!
-    LaunchedEffect(streamingText.length) {
-        if (hasStreaming && totalItems > 0 && (isPinnedToBottom || pendingUserSendScroll)) {
-            listState.scrollToItem(totalItems - 1, scrollOffset = 10_000)
+    val streamLength by rememberUpdatedState(streamingText.length)
+    val followStreaming by rememberUpdatedState(isPinnedToBottom || pendingUserSendScroll)
+    LaunchedEffect(hasStreaming, listState) {
+        if (hasStreaming) {
+            snapshotFlow { streamLength }.collect {
+                delay(80)
+                val tail = listState.layoutInfo.totalItemsCount - 1
+                if (tail >= 0 && followStreaming) listState.scrollToItem(tail, scrollOffset = 10_000)
+            }
         }
     }
 
@@ -598,93 +602,79 @@ fun CentralGroupChatScreen(
         )
     }
 
+    var chatActionsOpen by remember(draftConversationKey) { mutableStateOf(false) }
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
-                    val activeSessionTitle = remember(chatSessions, activeChatId) {
+                    val activeTitle = remember(chatSessions, activeChatId) {
                         chatSessions.firstOrNull { it.chatId == activeChatId }?.title?.trim().orEmpty()
-                    }
-                    val headerTitle = if (activeSessionTitle.isNotBlank()) {
-                        "$teamName · $activeSessionTitle"
-                    } else {
-                        "$teamName · ${stringResource(R.string.team_group_chat)}"
                     }
                     Column {
                         Text(
-                            text = headerTitle,
+                            text = activeTitle.ifBlank { stringResource(R.string.team_group_chat) },
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(participantSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(teamName, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
                     }
                 },
                 navigationIcon = {
                     if (showBackButton) {
                         IconButton(onClick = onExitProject ?: onBack) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = if (onExitProject != null) "Back to projects" else "Back",
-                            )
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to projects")
                         }
                     }
                 },
                 actions = {
-                    if (onSelectChat != null || onNewChat != null) {
-                        IconButton(onClick = { showChatHistorySheet = true }) {
-                            Icon(
-                                Icons.Default.Forum,
-                                contentDescription = stringResource(R.string.project_chat_history_btn),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                    Box {
+                        IconButton(onClick = { chatActionsOpen = true }) {
+                            Icon(Icons.Default.GridView, contentDescription = stringResource(R.string.orqen_chat_actions))
                         }
-                    }
-                    if (onClearChat != null && messages.isNotEmpty()) {
-                        IconButton(onClick = { showClearConfirm = true }) {
-                            Icon(
-                                Icons.Default.DeleteSweep,
-                                contentDescription = stringResource(R.string.chat_clear_all),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    // Live Voice microphone button in the middle (to the right of Trash, left of Git Push)
-                    if (onOpenLiveVoice != null) {
-                        IconButton(onClick = onOpenLiveVoice) {
-                            Icon(
-                                Icons.Default.Mic,
-                                contentDescription = stringResource(R.string.live_voice),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                    // Git Push button on the far right!
-                    if (onPushToGit != null) {
-                        IconButton(
-                            onClick = {
-                                if (hasGitRemote) {
-                                    onPushToGit(null)
-                                } else {
-                                    showGitPushDialog = true
-                                }
-                            },
-                            enabled = !gitPushRunning,
-                        ) {
-                            if (gitPushRunning) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = OrqenMint,
+                        DropdownMenu(expanded = chatActionsOpen, onDismissRequest = { chatActionsOpen = false }) {
+                            if (onSelectChat != null || onNewChat != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.project_chat_history_btn)) },
+                                    leadingIcon = { Icon(Icons.Default.Forum, contentDescription = null) },
+                                    onClick = { chatActionsOpen = false; showChatHistorySheet = true },
                                 )
-                            } else {
-                                Icon(
-                                    Icons.Default.CloudUpload,
-                                    contentDescription = "Push to Git",
-                                    tint = if (hasGitRemote) OrqenMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                            }
+                            if (onOpenLiveVoice != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.live_voice)) },
+                                    leadingIcon = { Icon(Icons.Default.Mic, contentDescription = null) },
+                                    onClick = { chatActionsOpen = false; onOpenLiveVoice() },
+                                )
+                            }
+                            if (onOpenLiveLogs != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.orqen_chat_live_logs)) },
+                                    leadingIcon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                                    onClick = { chatActionsOpen = false; onOpenLiveLogs() },
+                                )
+                            }
+                            if (onPushToGit != null) {
+                                DropdownMenuItem(
+                                    enabled = !gitPushRunning,
+                                    text = { Text(stringResource(R.string.orqen_chat_push)) },
+                                    leadingIcon = { Icon(Icons.Default.CloudUpload, contentDescription = null) },
+                                    onClick = {
+                                        chatActionsOpen = false
+                                        if (hasGitRemote) onPushToGit(null) else showGitPushDialog = true
+                                    },
+                                )
+                            }
+                            if (onClearChat != null && messages.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.chat_clear_all)) },
+                                    leadingIcon = { Icon(Icons.Default.DeleteSweep, contentDescription = null) },
+                                    onClick = { chatActionsOpen = false; showClearConfirm = true },
                                 )
                             }
                         }
@@ -702,7 +692,8 @@ fun CentralGroupChatScreen(
                 .background(MaterialTheme.colorScheme.background),
         ) {
             // Unified Expandable AI Team Status Bar (replaces floating pill! Tap down-arrow to inspect every agent & what they're doing)
-            val showBanner = agents.isNotEmpty() || isTeamRunning || teamBannerHealth != TeamBannerHealth.RUNNING
+            val showBanner = teamBannerHealth != TeamBannerHealth.RUNNING ||
+                awaitingStartConfirmation || pendingDirectivesCount > 0
             if (showBanner) {
                 var bannerExpanded by remember { mutableStateOf(false) }
                 val activeWorkingAgents = remember(agents, typingAgentSlot) {
@@ -1175,87 +1166,44 @@ fun CentralGroupChatScreen(
                 )
             }
 
-            // Quick Mention Bar (Shows ONLY actual agents in this team with their custom names & distinct colors!)
-            if (agents.isNotEmpty()) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(agents, key = { it.config.slot.id }) { agent ->
-                        val slot = agent.config.slot
-                        val agentName = agent.config.name
-                        val isSelected = targetSlot == slot
-                        val slotColor = agentAccentColor(slot)
-                        SuggestionChip(
-                            onClick = {
-                                targetSlot = if (isSelected) null else slot
-                                val mentionPrefix = "@$agentName "
-                                val curText = inputValue.text
-                                if (!curText.contains("@$agentName")) {
-                                    userEditedDraft = true
-                                    val newText = if (curText.isBlank()) mentionPrefix else "$mentionPrefix$curText"
-                                    // Place cursor '|' immediately AFTER "@AgentName " so user types naturally!
-                                    inputValue = androidx.compose.ui.text.input.TextFieldValue(
-                                        text = newText,
-                                        selection = androidx.compose.ui.text.TextRange(mentionPrefix.length),
-                                    )
-                                } else {
-                                    val idx = curText.indexOf("@$agentName") + agentName.length + 1
-                                    val cursorPos = if (idx < curText.length && curText[idx] == ' ') idx + 1 else idx
-                                    inputValue = inputValue.copy(selection = androidx.compose.ui.text.TextRange(cursorPos.coerceAtMost(curText.length)))
-                                }
-                            },
-                            icon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(OrqenShapes.StatusIndicator)
-                                        .background(slotColor),
-                                )
-                            },
-                            label = {
-                                Text(
-                                    text = "@$agentName",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isSelected) slotColor else MaterialTheme.colorScheme.onSurface,
-                                )
-                            },
-                            border = BorderStroke(
-                                width = if (isSelected) 1.4.dp else 1.dp,
-                                color = slotColor.copy(alpha = if (isSelected) 0.85f else 0.4f),
-                            ),
-                            colors = SuggestionChipDefaults.suggestionChipColors(
-                                containerColor = if (isSelected) slotColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                            ),
-                        )
+            val activityAgent = workingAgents.firstOrNull()
+            if (hasStreaming || visibleThinkingAgents.isNotEmpty() || activityAgent != null || isTeamRunning) {
+                val label = when {
+                    hasStreaming -> stringResource(R.string.orqen_chat_replying, streamingAgentName.orEmpty())
+                    visibleThinkingAgents.isNotEmpty() -> {
+                        val thinking = visibleThinkingAgents.first()
+                        val lastLog = agentLiveLogs[thinking.key]?.lastOrNull().orEmpty()
+                        val tool = lastLog.substringAfter("TOOL_STARTED:", "").substringBefore(':').trim().lowercase()
+                        when (tool) {
+                            "read_file", "read", "view_file" -> stringResource(R.string.orqen_chat_reading, thinking.value)
+                            "search_files", "search", "grep" -> stringResource(R.string.orqen_chat_searching, thinking.value)
+                            "run_command", "bash" -> stringResource(R.string.orqen_chat_command, thinking.value)
+                            else -> stringResource(R.string.orqen_chat_thinking, thinking.value)
+                        }
                     }
+                    activityAgent != null -> "${activityAgent.config.name} · ${stringResource(activityAgent.activityState.activity.labelRes)}"
+                    else -> stringResource(R.string.orqen_chat_team_working)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (activityAgent != null && !hasStreaming && visibleThinkingAgents.isEmpty())
+                            ActivityVisuals.iconFor(activityAgent.activityState.activity) else Icons.Default.AutoAwesome,
+                        contentDescription = null, modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(label, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 
-            // Input Bar (Grok-style unified frame: capped-height text area on top, upload & send toolbar below)
             Surface(
                 color = MaterialTheme.colorScheme.background,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                    // Mode helper text placed ABOVE mode buttons so it never gets in the way of the text input box!
-                    Text(
-                        text = when (selectedType) {
-                            GroupMessageType.NORMAL -> "โหมดคุยปรึกษา — ตอบคำถาม/วิเคราะห์โค้ดอย่างเดียว ยังไม่แก้ไฟล์"
-                            GroupMessageType.TASK_ASSIGNMENT -> "โหมดสั่งทำงาน — ทีม AI จะวางแผน แก้โค้ด ทดสอบ และบิ้ว APK ให้ทันที"
-                            GroupMessageType.BUG_REPORT -> "โหมดแจ้งบั๊ก — ทีม AI จะไล่หาสาเหตุและแก้บั๊กพร้อมทดสอบซ้ำ"
-                            GroupMessageType.REVIEW_REQUEST -> "โหมดรีวิว — ทีม AI จะตรวจสอบคุณภาพและความปลอดภัยของโค้ด"
-                            else -> ""
-                        },
-                        fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 5.dp),
-                    )
                     // Clean, Beginner-Friendly Mode Selector: Chat (Consult) vs Task (Build) + More menu
                     var moreModeMenuOpen by remember { mutableStateOf(false) }
                     Row(
@@ -1306,21 +1254,63 @@ fun CentralGroupChatScreen(
                                         moreModeMenuOpen = false
                                     },
                                 )
+                                if (onStartImplementation != null && !isTeamRunning && messages.isNotEmpty() && selectedType == GroupMessageType.NORMAL) {
+                                    DropdownMenuItem(
+                                        text = { Text("เริ่มทำงานจากแชท") },
+                                        leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                                        onClick = { moreModeMenuOpen = false; onStartImplementation() },
+                                    )
+                                }
                             }
                         }
-                        if (onStartImplementation != null && !isTeamRunning && messages.isNotEmpty() && selectedType == GroupMessageType.NORMAL) {
-                            Spacer(Modifier.weight(1f))
-                            FilledTonalButton(
-                                onClick = onStartImplementation,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                modifier = Modifier.height(28.dp),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text("เริ่มสร้างเลย", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                        if (agents.any { it.config.isEnabled }) {
+                            var agentPickerOpen by remember(draftConversationKey) { mutableStateOf(false) }
+                            Box {
+                                IconButton(onClick = { agentPickerOpen = true }, modifier = Modifier.size(36.dp)) {
+                                    Icon(Icons.Default.AlternateEmail,
+                                        contentDescription = stringResource(R.string.orqen_chat_pick_agent),
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (targetSlot == null) MaterialTheme.colorScheme.onSurfaceVariant
+                                            else MaterialTheme.colorScheme.primary)
+                                }
+                                DropdownMenu(expanded = agentPickerOpen, onDismissRequest = { agentPickerOpen = false }) {
+                                    agents.filter { it.config.isEnabled }.forEach { agent ->
+                                        val name = agent.config.name
+                                        DropdownMenuItem(
+                                            text = { Text(name) },
+                                            leadingIcon = {
+                                                if (targetSlot == agent.config.slot) {
+                                                    Icon(Icons.Default.Check, contentDescription = null)
+                                                } else {
+                                                    Icon(AgentIconCatalog.iconFor(agent.config), contentDescription = null)
+                                                }
+                                            },
+                                            onClick = {
+                                                agentPickerOpen = false
+                                                val previousName = agents.firstOrNull { it.config.slot == targetSlot }?.config?.name
+                                                val previous = if (previousName != null && previousName != name) {
+                                                    inputValue.text.removePrefix("@$previousName ")
+                                                } else inputValue.text
+                                                targetSlot = agent.config.slot
+                                                val prefix = "@$name "
+                                                val existing = previous.indexOf(prefix)
+                                                userEditedDraft = true
+                                                inputValue = if (existing < 0) {
+                                                    androidx.compose.ui.text.input.TextFieldValue(
+                                                        text = prefix + previous,
+                                                        selection = androidx.compose.ui.text.TextRange(prefix.length),
+                                                    )
+                                                } else inputValue.copy(
+                                                    text = previous,
+                                                    selection = androidx.compose.ui.text.TextRange(existing + prefix.length),
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
+
                     }
 
                     Spacer(Modifier.height(8.dp))

@@ -237,8 +237,8 @@ class ChatSmoothnessAndUiPerformanceTest {
 
         val mainVm = File(repoRoot, "app/src/main/java/com/jarves/mh/ui/MainViewModel.kt").readText()
         assertTrue(
-            "MainViewModel must maintain lock-free uiChatSnapshotCache to avoid blocking Main Thread on project entry",
-            mainVm.contains("private val uiChatSnapshotCache"),
+            "MainViewModel must use the store's lock-free project snapshot on entry",
+            mainVm.contains("val warmUiSnapshot = projectChatSessionStore.peekCachedSnapshot(project.id)"),
         )
         val initMultiAgentBlock = mainVm.substringAfter("private fun initMultiAgentTeam()")
             .substringBefore("fun refreshAllQuotas(")

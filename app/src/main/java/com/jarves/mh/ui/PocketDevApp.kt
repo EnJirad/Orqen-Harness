@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.GridView
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -271,6 +272,9 @@ import com.jarves.mh.ui.theme.PocketBlue
 import com.jarves.mh.ui.theme.PocketGreen
 import com.jarves.mh.ui.theme.PocketOrange
 import java.io.ByteArrayInputStream
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -2798,6 +2802,9 @@ private fun RootScreenHost(
                                         ""
                                     }
                                 }
+                                val hasTeamProviderKey: (String) -> Boolean = remember(viewModel) {
+                                    { providerId -> viewModel.getProviderApiKey(providerId).isNotBlank() }
+                                }
                                 com.jarves.mh.multiagent.ui.TeamWorkspaceScreen(
                                 project = activeTeamProj,
                                 projects = state.teamProjects,
@@ -2841,7 +2848,7 @@ private fun RootScreenHost(
                                 providerConfigs = state.providerConfigs,
                                 teamAgentAntigravityAuth = state.teamAgentAntigravityAuth,
                                 defaultAntigravityAuth = state.antigravityAuth,
-                                hasProviderApiKey = { id -> viewModel.getProviderApiKey(id).isNotBlank() },
+                                hasProviderApiKey = hasTeamProviderKey,
                                 allProviderQuotas = state.teamAllProviderQuotas,
                                 allProviderEstimated = state.teamAllProviderEstimated,
                                 continuousConfig = state.teamContinuousConfig,
@@ -5457,24 +5464,20 @@ private fun WorkspaceScreen(
         if (state.isRunning) userScrolledUp = false
     }
 
-    // Follow new tokens/updates unless the user has scrolled up to read.
-    LaunchedEffect(
-        state.messages.size,
-        state.messages.lastOrNull()?.text?.length,
-        state.liveProcess.size,
-        state.liveProcess.lastOrNull()?.detail,
-        state.pendingApproval,
-        state.isRunning,
-    ) {
-        if (chatItemCount <= 0 || userScrolledUp || chatDragged) return@LaunchedEffect
-        // Don't gate on canScrollForward: this runs before the new item is laid out, so the list
-        // still looks "at bottom". Scrolling past the end is clamped, so this is a no-op when already there.
-        chatListState.scrollToItem(chatItemCount - 1)
-        // The newest item can be taller than the screen; land on its end, not its top.
-        chatListState.scrollBy(100_000f)
+    val soloScrollSignal by rememberUpdatedState(
+        listOf(chatItemCount, state.messages.lastOrNull()?.text?.length, state.liveProcess.lastOrNull()?.detail),
+    )
+    val soloShouldFollow by rememberUpdatedState(!userScrolledUp && !chatDragged)
+    LaunchedEffect(state.activeChatId, chatListState) {
+        snapshotFlow { soloScrollSignal }.collect {
+            delay(80)
+            val last = chatListState.layoutInfo.totalItemsCount - 1
+            if (last >= 0 && soloShouldFollow) chatListState.scrollToItem(last, scrollOffset = 10_000)
+        }
     }
 
     var selectedTab by rememberSaveable { mutableStateOf(WorkspaceTab.CHAT) }
+    var soloChatActionsOpen by rememberSaveable { mutableStateOf(false) }
     var showChats by rememberSaveable { mutableStateOf(false) }
     var showAndroidBuild by rememberSaveable { mutableStateOf(false) }
     val activeChat = state.projectChats.firstOrNull { it.id == state.activeChatId }
@@ -5620,24 +5623,30 @@ private fun WorkspaceScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (isAndroidProject) {
-                        IconButton(
-                            onClick = { showAndroidBuild = true },
-                            enabled = !state.isRunning && !state.projectTerminalRunning,
-                        ) {
-                            if (state.androidBuildRunning) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            else Icon(Icons.Default.PlayArrow, stringResource(R.string.ws_build_run_android))
+                    Box {
+                        IconButton(onClick = { soloChatActionsOpen = true }) {
+                            Icon(Icons.Default.GridView, contentDescription = stringResource(R.string.orqen_chat_actions))
                         }
-                    }
-                    IconButton(onClick = { showChats = true }) {
-                        Icon(Icons.Default.History, stringResource(R.string.ws_project_chats))
-                    }
-                    IconButton(onClick = onOpenLiveVoice) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = stringResource(R.string.live_voice),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
+                        DropdownMenu(expanded = soloChatActionsOpen, onDismissRequest = { soloChatActionsOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.ws_project_chats)) },
+                                leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
+                                onClick = { soloChatActionsOpen = false; showChats = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.live_voice)) },
+                                leadingIcon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
+                                onClick = { soloChatActionsOpen = false; onOpenLiveVoice() },
+                            )
+                            if (isAndroidProject) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.ws_build_run_android)) },
+                                    leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                                    enabled = !state.isRunning && !state.projectTerminalRunning,
+                                    onClick = { soloChatActionsOpen = false; showAndroidBuild = true },
+                                )
+                            }
+                        }
                     }
                     if (state.isRunning) CircularProgressIndicator(Modifier.padding(10.dp).size(18.dp), strokeWidth = 2.dp)
                 }

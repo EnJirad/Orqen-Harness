@@ -221,14 +221,16 @@ class ProjectChatSessionStore(
         defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
         legacyTitle: String = ProjectChatSession.LEGACY_CHAT_TITLE,
         nowMillis: Long = System.currentTimeMillis(),
+        checkCancelled: () -> Unit = {},
     ): ProjectChatSnapshot {
         val snapshot = synchronized(projectLock(projectId)) {
-            val state = loadOrPrepareProjectIndexLocked(projectId, defaultTitle, legacyTitle)
+            val state = loadOrPrepareProjectIndexLocked(projectId, defaultTitle, legacyTitle, checkCancelled)
             val activeMessages = if (state.sessions.any { it.chatId == state.activeChatId }) {
-                loadMessagesLocked(projectId, state.activeChatId).toList()
+                loadMessagesLocked(projectId, state.activeChatId, checkCancelled).toList()
             } else {
                 emptyList()
             }
+            checkCancelled()
             publishActiveSnapshotLocked(projectId, state, activeMessages)
         }
         evictOverflowLru(keepProjectId = projectId, keepChatId = snapshot.activeChatId)
@@ -270,15 +272,16 @@ class ProjectChatSessionStore(
         return snapshot
     }
 
-    fun switchChat(projectId: String, chatId: String): ProjectChatSnapshot? {
+    fun switchChat(projectId: String, chatId: String, checkCancelled: () -> Unit = {}): ProjectChatSnapshot? {
         val snapshot = synchronized(projectLock(projectId)) {
-            val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+            val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE, checkCancelled)
                 ?: return@synchronized null
             val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
                 ?: return@synchronized null
+            val messages = loadMessagesLocked(projectId, target.chatId, checkCancelled).toList()
+            checkCancelled()
             state.activeChatId = target.chatId
             persistIndexLocked(projectId, state)
-            val messages = loadMessagesLocked(projectId, target.chatId).toList()
             publishActiveSnapshotLocked(projectId, state, messages)
         }
         if (snapshot != null) {
@@ -628,7 +631,9 @@ class ProjectChatSessionStore(
     private fun loadExistingProjectIndexLocked(
         projectId: String,
         legacyTitle: String,
+        checkCancelled: () -> Unit = {},
     ): ProjectIndexState? {
+        checkCancelled()
         indexCache[projectId]?.let { return it }
         val isPendingDelete = synchronized(pendingWriteLock) { projectId in pendingProjectDeletes }
         if (isPendingDelete) return null
@@ -654,6 +659,7 @@ class ProjectChatSessionStore(
                 file = legacyFile,
                 maxMessages = effectiveMaxMessages,
                 budget = effectiveBudget,
+                checkCancelled = checkCancelled,
             ).messages
         } else {
             emptyList()
@@ -698,9 +704,10 @@ class ProjectChatSessionStore(
         projectId: String,
         defaultTitle: String,
         legacyTitle: String,
+        checkCancelled: () -> Unit = {},
     ): ProjectIndexState {
         val cleanDefault = defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
-        loadExistingProjectIndexLocked(projectId, legacyTitle)?.let { existing ->
+        loadExistingProjectIndexLocked(projectId, legacyTitle, checkCancelled)?.let { existing ->
             if (existing.sessions.isEmpty() && cleanDefault != ProjectChatSession.DEFAULT_CHAT_TITLE) {
                 existing.defaultTitle = cleanDefault
             }
@@ -719,7 +726,8 @@ class ProjectChatSessionStore(
         return fresh
     }
 
-    private fun loadMessagesLocked(projectId: String, chatId: String): MutableList<GroupChatMessage> {
+    private fun loadMessagesLocked(projectId: String, chatId: String, checkCancelled: () -> Unit = {}): MutableList<GroupChatMessage> {
+        checkCancelled()
         val key = ProjectChatSessionKey(projectId, chatId)
         messagesCache[key]?.let {
             touchChat(key)
@@ -731,6 +739,7 @@ class ProjectChatSessionStore(
                 file = file,
                 maxMessages = effectiveMaxMessages,
                 budget = effectiveBudget,
+                checkCancelled = checkCancelled,
             )
         } else {
             null

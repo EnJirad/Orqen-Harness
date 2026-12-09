@@ -423,4 +423,16 @@
     <string name="provider_account_name">ชื่อบัญชี / ชื่อที่แสดง</string>
     <string name="provider_model_optional">โมเดลเริ่มต้น (ไม่บังคับ)</string>
     <string name="provider_add_action">เพิ่มผู้ให้บริการ</string>
+    <string name="orqen_chat_actions">เครื่องมือแชท</string>
+    <string name="orqen_chat_live_logs">บันทึกสด</string>
+    <string name="orqen_chat_push">ส่งขึ้น GitHub</string>
+    <string name="orqen_chat_replying">%1$s กำลังตอบ</string>
+    <string name="orqen_chat_thinking">%1$s กำลังคิด</string>
+    <string name="orqen_chat_team_working">ทีม AI กำลังทำงาน</string>
+    <string name="orqen_chat_pick_agent">เลือก AI</string>
+    <string name="orqen_chat_reading">%1$s กำลังอ่านไฟล์</string>
+    <string name="orqen_chat_searching">%1$s กำลังค้นหา</string>
+    <string name="orqen_chat_command">%1$s กำลังรันคำสั่ง</string>
+    <string name="orqen_chat_history_failed">โหลดประวัติแชทไม่สำเร็จ เปิดโปรเจกต์อีกครั้งเพื่อลองใหม่</string>
+    <string name="orqen_chat_no_enabled_agent">เปิดใช้งาน AI อย่างน้อยหนึ่งตัวเพื่อรับคำตอบ</string>
 </resources>
