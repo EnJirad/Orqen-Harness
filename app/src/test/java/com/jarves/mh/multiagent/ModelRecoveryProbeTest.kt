@@ -45,6 +45,7 @@ import com.jarves.mh.multiagent.supervisor.RecoveryLimitsConfig
 import com.jarves.mh.multiagent.supervisor.SupervisorDecisionType
 import com.jarves.mh.multiagent.supervisor.SupervisorOperationalStatus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -329,13 +330,15 @@ class ModelRecoveryProbeTest {
     fun probeEngineEnforcesBudgetThrottleDeduplicationAndTimeout() = runBlocking {
         val clock = AtomicLong(10_000L)
         val executorCalls = AtomicInteger(0)
+        val probeStarted = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        var failWithTimeout = false
+        val failWithTimeout = AtomicBoolean(false)
 
         val engine = ModelRecoveryProbeEngine(
             probeExecutor = ModelProbeExecutor { _, modelId, _ ->
                 executorCalls.incrementAndGet()
-                if (failWithTimeout) {
+                probeStarted.complete(Unit)
+                if (failWithTimeout.get()) {
                     delay(2_000L)
                 } else {
                     gate.await()
@@ -344,7 +347,7 @@ class ModelRecoveryProbeTest {
             },
             config = ModelRecoveryProbeConfig(
                 autoProbeOnError = true,
-                probeTimeoutMs = 150L,
+                probeTimeoutMs = 500L,
                 maxAutoProbesPerStep = 2,
                 minAutoProbeIntervalMs = 5_000L,
                 periodicWaitProbeIntervalMs = 30_000L,
@@ -360,13 +363,14 @@ class ModelRecoveryProbeTest {
         )
 
         // Concurrent probes for the same (agentId, providerId, modelId) coalesce into a single executor call.
-        val p1 = async(Dispatchers.Default) {
+        // Use UNDISPATCHED so p1 deterministically holds the in-flight slot and p2 joins it before gate release.
+        val p1 = async(start = CoroutineStart.UNDISPATCHED) {
             engine.probeModel("agent-02", "prov-a", "healthy-model", ModelVerificationTrigger.ERROR_AUTO_RETEST, err, "S-1")
         }
-        val p2 = async(Dispatchers.Default) {
+        probeStarted.await()
+        val p2 = async(start = CoroutineStart.UNDISPATCHED) {
             engine.probeModel("agent-02", "prov-a", "healthy-model", ModelVerificationTrigger.ERROR_AUTO_RETEST, err, "S-1")
         }
-        while (executorCalls.get() == 0) delay(5L)
         gate.complete(Unit)
         val results = awaitAll(p1, p2)
         assertEquals(1, executorCalls.get())
@@ -379,8 +383,7 @@ class ModelRecoveryProbeTest {
         assertTrue(engine.shouldAutoProbeForError("S-1", "agent-02", "prov-a", "healthy-model", err, clock.get()))
 
         // Second auto-probe reaches maxAutoProbesPerStep = 2 -> future auto-probes blocked until step cleared.
-        val gate2 = CompletableDeferred<Unit>()
-        failWithTimeout = true
+        failWithTimeout.set(true)
         val timedOutOutcome = engine.probeModel("agent-02", "prov-a", "healthy-model", ModelVerificationTrigger.ERROR_AUTO_RETEST, err, "S-1")
         assertEquals(ModelVerificationPhase.UNUSABLE, timedOutOutcome.verificationState.phase)
         assertEquals(ModelProbeDiagnosis.PROVIDER_UNREACHABLE, timedOutOutcome.diagnosis)
@@ -389,8 +392,7 @@ class ModelRecoveryProbeTest {
         assertFalse(engine.shouldAutoProbeForError("S-1", "agent-02", "prov-a", "healthy-model", err, clock.get()))
 
         // Manual retest bypasses auto-probe step budget.
-        failWithTimeout = false
-        gate2.complete(Unit)
+        failWithTimeout.set(false)
         engine.clearStepBudget("S-1")
         assertTrue(engine.shouldAutoProbeForError("S-1", "agent-02", "prov-a", "healthy-model", err, clock.get()))
     }
