@@ -162,7 +162,8 @@ class StopResponsivenessAndHistoryLoadTest {
     }
 
     @Test
-    fun cancelChatAgentIsNonBlockingAndOffloadsSlowRequestCancelToIo() = runBlocking {
+    fun cancelChatAgentIsNonBlockingAndOffloadsSlowRequestCancelToIo() {
+        runBlocking {
         val typingTracker = ProjectChatTypingTracker()
         val router = ProjectTeamChatRouter()
         val coordinator = TeamExecutionStopCoordinator(typingTracker, router)
@@ -219,10 +220,12 @@ class StopResponsivenessAndHistoryLoadTest {
         } finally {
             scope.cancel()
         }
+        }
     }
 
     @Test
-    fun cancelChatAgentClearsStuckSpvInspectionAndTypingWithoutRegisteredChatJob() = runBlocking {
+    fun cancelChatAgentClearsStuckSpvInspectionAndTypingWithoutRegisteredChatJob() {
+        runBlocking {
         val typingTracker = ProjectChatTypingTracker()
         val router = ProjectTeamChatRouter()
         val coordinator = TeamExecutionStopCoordinator(typingTracker, router)
@@ -250,10 +253,12 @@ class StopResponsivenessAndHistoryLoadTest {
         } finally {
             scope.cancel()
         }
+        }
     }
 
     @Test
-    fun stopTeamExecutionIsNonBlockingAndIdempotentUnderRapidRepeatedTaps() = runBlocking {
+    fun stopTeamExecutionIsNonBlockingAndIdempotentUnderRapidRepeatedTaps() {
+        runBlocking {
         val typingTracker = ProjectChatTypingTracker()
         val router = ProjectTeamChatRouter()
         val coordinator = TeamExecutionStopCoordinator(typingTracker, router)
@@ -299,6 +304,7 @@ class StopResponsivenessAndHistoryLoadTest {
             assertEquals(3, ioCleanupCount.get())
         } finally {
             scope.cancel()
+        }
         }
     }
 
@@ -391,7 +397,8 @@ class StopResponsivenessAndHistoryLoadTest {
     }
 
     @Test
-    fun reenteringProjectUsesWarmCacheInstantSnapshotWithZeroEmptyFlash() = runBlocking {
+    fun reenteringProjectUsesWarmCacheInstantSnapshotWithZeroEmptyFlash() {
+        runBlocking {
         val root = tempFolder.newFolder("warm_reentry")
         val store = ProjectChatSessionStore(sessionsRootDir = root, asyncPersistence = true)
         val coordinator = ProjectChatLoadCoordinator(store)
@@ -438,10 +445,12 @@ class StopResponsivenessAndHistoryLoadTest {
         } finally {
             scope.cancel()
         }
+        }
     }
 
     @Test
-    fun coldCacheReentryDisplaysHistoryImmediatelyWithoutWaitingForSlowMaintenance() = runBlocking {
+    fun coldCacheReentryDisplaysHistoryImmediatelyWithoutWaitingForSlowMaintenance() {
+        runBlocking {
         val root = tempFolder.newFolder("cold_two_phase")
         // Seed disk history with a separate store instance, then open with a cold store.
         val seedStore = ProjectChatSessionStore(sessionsRootDir = root)
@@ -490,10 +499,12 @@ class StopResponsivenessAndHistoryLoadTest {
         } finally {
             scope.cancel()
         }
+        }
     }
 
     @Test
-    fun staleColdLoadNeverOverwritesNewerProjectOrChatSwitch() = runBlocking {
+    fun staleColdLoadNeverOverwritesNewerProjectOrChatSwitch() {
+        runBlocking {
         val root = tempFolder.newFolder("stale_load_guard")
         val seedStore = ProjectChatSessionStore(sessionsRootDir = root)
         val chatA = seedStore.ensureInitialized("proj-A", nowMillis = 1_000L).activeChatId
@@ -562,6 +573,7 @@ class StopResponsivenessAndHistoryLoadTest {
             assertEquals(listOf("Project B current msg"), visibleMessages.get())
         } finally {
             scope.cancel()
+        }
         }
     }
 }

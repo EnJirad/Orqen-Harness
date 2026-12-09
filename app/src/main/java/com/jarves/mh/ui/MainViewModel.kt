@@ -9115,17 +9115,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val (tid, resolvedTargetChatId) = withContext(Dispatchers.IO) {
                     val foundTid = findResumableTaskIdForProject(activeProj.id)
-                    val targetChat = if (foundTid != null) {
-                        resolveTaskChatIdOrActive(
+                    if (foundTid != null) {
+                        val targetChatId = resolveTaskChatIdOrActive(
                             projectId = activeProj.id,
                             taskId = foundTid,
                             explicitChatId = null,
                             fallbackChatId = originChatId,
                         )
+                        foundTid to targetChatId
                     } else {
-                        resolveTargetTeamChatId(activeProj.id, originChatId)
+                        null to resolveTargetTeamChatId(activeProj.id, originChatId)
                     }
-                    foundTid to targetChat
                 }
                 val latestState = _state.value
                 if (latestState.activeTeamProject?.id != activeProj.id || isTeamExecutionBusy(latestState)) {
