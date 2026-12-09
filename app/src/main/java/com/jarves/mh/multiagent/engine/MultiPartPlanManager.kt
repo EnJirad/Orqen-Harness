@@ -1496,7 +1496,7 @@ object MultiPartPlanManager {
         val hasGradlew = File(workspaceDir, "gradlew").isFile
         val appGradle = File(workspaceDir, "app/build.gradle.kts").takeIf { it.isFile }
             ?: File(workspaceDir, "app/build.gradle").takeIf { it.isFile }
-        if (appGradle != null || isAndroidProject) {
+        if (appGradle != null || (isAndroidProject && hasGradlew)) {
             val gradleText = appGradle?.let { runCatching { it.readText() }.getOrDefault("") }.orEmpty()
             return if (gradleText.contains("\"online\"") || gradleText.contains("'online'")) {
                 "./gradlew testOnlineDebugUnitTest"

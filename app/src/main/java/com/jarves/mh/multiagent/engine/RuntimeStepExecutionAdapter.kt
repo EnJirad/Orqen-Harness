@@ -342,11 +342,13 @@ class RuntimeStepExecutionAdapter(
             }
         }
 
-        // Older runtime adapters may supply typed process results without a revision. Bind
-        // those only when the source stayed unchanged for the entire execution.
+        // Older runtime adapters may supply typed process results without a revision.
+        // For read-only review steps, bind only when the source stayed unchanged; for
+        // implementation steps (which legitimately edit files before running tests), bind
+        // to the post-step worktree revision so subsequent edits still invalidate the result.
         if (combinedTestEvidence.any { it.sourceRevision == null }) {
             val revisionAtEnd = GitRevision.worktreeRevision(input.workspaceDir, GitRevision.readHeadCommit(input.workspaceDir))
-            if (revisionAtStart == revisionAtEnd) {
+            if (revisionAtStart == revisionAtEnd || !input.step.requiresReview) {
                 combinedTestEvidence = combinedTestEvidence.map {
                     if (it.sourceRevision == null) it.copy(sourceRevision = revisionAtEnd) else it
                 }

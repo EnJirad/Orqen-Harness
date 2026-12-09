@@ -63,13 +63,13 @@ class VerificationLedger(
     fun read(): Map<String, LedgerEntry> {
         if (!file.isFile) return emptyMap()
         return runCatching {
-            readStrict()
+            readValidEntries()
         }.getOrDefault(emptyMap())
     }
 
     @Synchronized
     fun record(entry: LedgerEntry) {
-        val entries = readStrict().toMutableMap()
+        val entries = readValidEntries().toMutableMap()
         entries[entry.key] = entry
         val limit = maxEntries.coerceAtLeast(1)
         if (entries.size > limit) {
@@ -97,7 +97,7 @@ class VerificationLedger(
         externalArchiveDir: File? = archiveDir ?: defaultExternalArchiveDir(),
     ): LedgerRollUpResult {
         if (!file.isFile) return LedgerRollUpResult(keptEntries = 0, archivedEntries = 0, archiveFile = null)
-        val rawEntries = file.readLines().filter(String::isNotBlank).map { requireNotNull(decode(it)) }
+        val rawEntries = file.readLines().mapNotNull(::decode)
         if (rawEntries.isEmpty()) return LedgerRollUpResult(keptEntries = 0, archivedEntries = 0, archiveFile = null)
 
         val limit = maxActiveEntries.coerceAtLeast(1)
@@ -149,7 +149,7 @@ class VerificationLedger(
 
     @Synchronized
     fun forget(key: String) {
-        val entries = readStrict().toMutableMap()
+        val entries = readValidEntries().toMutableMap()
         if (entries.remove(key) != null) writeAtomically(entries.values)
     }
 
@@ -157,7 +157,7 @@ class VerificationLedger(
     @Synchronized
     fun invalidateOtherCommits(currentCommitSha: String?) {
         val prefix = "${currentCommitSha?.trim().orEmpty().ifBlank { "no-commit" }}|"
-        val kept = readStrict().values.filter { it.key.startsWith(prefix) }
+        val kept = readValidEntries().values.filter { it.key.startsWith(prefix) }
         writeAtomically(kept)
     }
 
@@ -174,9 +174,9 @@ class VerificationLedger(
         return entry
     }
 
-    private fun readStrict(): Map<String, LedgerEntry> =
+    private fun readValidEntries(): Map<String, LedgerEntry> =
         if (!file.exists()) emptyMap()
-        else file.readLines().filter(String::isNotBlank).map { requireNotNull(decode(it)) }.associateBy { it.key }
+        else file.readLines().mapNotNull(::decode).associateBy { it.key }
 
     private fun writeAtomically(entries: Collection<LedgerEntry>) {
         atomicLedgerWrite(file, entries.joinToString("\n", transform = ::encode))

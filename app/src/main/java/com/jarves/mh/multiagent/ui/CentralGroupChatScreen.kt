@@ -632,6 +632,15 @@ fun CentralGroupChatScreen(
                     }
                 },
                 actions = {
+                    if (onSelectChat != null || onNewChat != null) {
+                        IconButton(onClick = { showChatHistorySheet = true }) {
+                            Icon(
+                                Icons.Default.Forum,
+                                contentDescription = stringResource(R.string.project_chat_history_btn),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                     Box {
                         IconButton(onClick = { chatActionsOpen = true }) {
                             Icon(Icons.Default.GridView, contentDescription = stringResource(R.string.orqen_chat_actions))

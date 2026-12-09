@@ -3801,9 +3801,9 @@ class AutonomousSupervisorEngine(
     ): List<VerificationEvidenceEntity> {
         if (steps.isEmpty()) return emptyList()
         val revision = currentRevision(workspace)
-        if (revision == "no-commit") return emptyList()
-        val byStep = steps.associateBy { it.stepId }
         val head = GitRevision.readHeadCommit(workspace)
+        if (includeCi && (head == null || revision == "no-commit")) return emptyList()
+        val byStep = steps.associateBy { it.stepId }
         val repository = if (includeCi) ApkDeliveryManager.detectGitHubRepoFromWorkspace(workspace)?.slug else null
         val commands = steps.associate { it.stepId to verificationCommand(it, workspace) }
         return taskStore.listVerificationEvidenceForTask(taskId)
