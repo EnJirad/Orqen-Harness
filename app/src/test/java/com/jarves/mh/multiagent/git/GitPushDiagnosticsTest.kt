@@ -87,6 +87,69 @@ class GitPushDiagnosticsTest {
     }
 
     @Test
+    fun pushProtectionSecretIsClassifiedAndNeverAutoRecovered() {
+        val output = """
+            remote: error: GH013: Repository rule violations found for refs/heads/main.
+            remote: - GITHUB PUSH PROTECTION
+            remote:   —————————————————————————————————————————
+            remote:    Push cannot contain secrets
+            remote:
+            error: failed to push some refs to 'https://github.com/EnJirad/Orqen-Harness.git'
+        """.trimIndent()
+        val diagnosis = GitPushDiagnostics.diagnose(output)
+        assertEquals(GitPushFailureKind.SECRET_SCANNING, diagnosis.kind)
+        assertFalse("secret-scanning rejection must never auto-recover", diagnosis.autoRecoverable)
+        assertFalse("secret-scanning is not a branch-protection issue", diagnosis.requiresGitHubConnect)
+        assertTrue(
+            "remedy must tell the user to revoke and rewrite, not bypass",
+            diagnosis.remedy.contains("เพิกถอน") && diagnosis.remedy.contains("ประวัติ"),
+        )
+
+        // `GH013` also prints the branch-protection "rule violations" trailer; secret scanning
+        // must still win because it is the more specific and more dangerous cause.
+        val ruleViolationOnly = """
+            remote: error: GH013: push declined due to repository rule violations.
+            remote: GITHUB PUSH PROTECTION
+        """.trimIndent()
+        assertEquals(
+            GitPushFailureKind.SECRET_SCANNING,
+            GitPushDiagnostics.diagnose(ruleViolationOnly).kind,
+        )
+        assertEquals(
+            GitPushFailureKind.SECRET_SCANNING,
+            GitPushDiagnostics.diagnoseWithScriptMarkers(ruleViolationOnly).kind,
+        )
+
+        // Secret-scanning failure must never prompt GitHub Connect (for manual or auto push).
+        val githubRemote = GitRemoteClassification.SupportedGitHubHttps(
+            host = "github.com",
+            ownerRepo = "EnJirad/Orqen-Harness",
+            sanitizedUrl = "https://github.com/EnJirad/Orqen-Harness.git",
+        )
+        for (isAutoPush in listOf(false, true)) {
+            val prompt = GitHubCliGitAuth.resolvePushPromptState(
+                isAutoPush = isAutoPush,
+                remoteClassification = githubRemote,
+                diagnosis = diagnosis,
+                localCommitSha = "06e576d",
+            )
+            assertFalse("secret-scanning must not show connect dialog", prompt.visible)
+            assertFalse("secret-scanning must not offer connect action", prompt.showConnectGitHubAction)
+            assertEquals(GitPushAuthOutcome.NONE, prompt.outcome)
+        }
+
+        // Any leaked GitHub token in raw push output must be redacted in describeFailure.
+        val fakeToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        val leakyOutput = """
+            remote: error: GH013: Push cannot contain secrets ($fakeToken)
+            error: failed to push some refs to 'https://github.com/EnJirad/Orqen-Harness.git'
+        """.trimIndent()
+        val described = GitPushDiagnostics.describeFailure(leakyOutput)
+        assertFalse("describeFailure must scrub leaked tokens", described.contains(fakeToken))
+        assertTrue("describeFailure must keep secret-scanning diagnosis", described.contains("Push Protection"))
+    }
+
+    @Test
     fun unrelatedHistoriesAreNotAutoMerged() {
         val diagnosis = GitPushDiagnostics.diagnose(
             "fatal: refusing to merge unrelated histories\n" +

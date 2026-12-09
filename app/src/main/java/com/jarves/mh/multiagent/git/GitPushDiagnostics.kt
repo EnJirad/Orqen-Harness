@@ -24,6 +24,9 @@ enum class GitPushFailureKind {
     /** Branch protection rules rejected the update. */
     PROTECTED_BRANCH,
 
+    /** GitHub Push Protection (`GH013`) rejected the push because a commit contains a secret. */
+    SECRET_SCANNING,
+
     // Kotlin block comments nest, so this KDoc must not contain a "slash asterisk" pair:
     // writing the path with its wildcard would open an inner comment and swallow the file.
     /** Connected GitHub account is missing the `workflow` scope needed to update files under `.github/workflows`. */
@@ -165,6 +168,14 @@ object GitPushDiagnostics {
         "unrelated histories",
     )
 
+    private val SECRET_SCANNING_MARKERS = listOf(
+        "gh013",
+        "github push protection",
+        "push cannot contain secrets",
+        "secret scanning",
+        "secret-scanning",
+    )
+
     /**
      * @param rawOutput combined stdout+stderr of the failed push (hints included).
      * @param remoteUrl optional remote URL; when omitted, the classifier inspects any URL present
@@ -202,6 +213,15 @@ object GitPushDiagnostics {
                 summary = "remote มี commit ใหม่ที่เครื่องนี้ยังไม่มี (non-fast-forward)",
                 remedy = "ระบบจะ fetch แล้ว rebase ให้อัตโนมัติ; ถ้ายังไม่ผ่านให้ pull รวม change ก่อน",
                 autoRecoverable = true,
+            )
+
+            // Must precede PROTECTED_MARKERS: `GH013` shares the `push declined due to
+            // repository rule violations` line with branch protection, but the fix is different.
+            any(SECRET_SCANNING_MARKERS) -> GitPushDiagnosis(
+                kind = GitPushFailureKind.SECRET_SCANNING,
+                summary = "GitHub Push Protection ตรวจพบ secret (เช่น PAT/API key) ใน commit ที่จะ push",
+                remedy = "ยกเลิก/เพิกถอน secret ที่รั่ว แล้วแก้ commit ใหม่ (ลบ secret ออกจากประวัติ) ก่อน push อีกครั้ง — ห้าม bypass Push Protection",
+                autoRecoverable = false,
             )
 
             any(PROTECTED_MARKERS) -> GitPushDiagnosis(
