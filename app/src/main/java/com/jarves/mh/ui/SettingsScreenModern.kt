@@ -740,14 +740,14 @@ fun SettingsScreen(
                                             "เปิดอัตโนมัติ (จำค่าสำหรับเครื่องนี้): เคยบิลด์บนเครื่องไม่ผ่าน ระบบจึงย้ายไปรันเทสต์และบิลด์ APK บน GitHub Actions ถาวร (สร้าง Repo อัตโนมัติเมื่อเชื่อม GitHub)"
                                         } else {
                                             "เปิดไว้: เขียนโค้ดเสร็จแล้ว AI จะสร้าง gradle-build.yml และ push ให้เอง " +
-                                                "แล้วรันเทสต์และบิลด์บน GitHub Actions จากนั้นดึงไฟล์ APK มาให้ติดตั้งจากแชททีม AI"
+                                                "แล้วรันเทสต์และบิลด์บน GitHub Actions จากนั้นแสดงปุ่ม \"เปิดหน้าดาวน์โหลด APK\" เพื่อเปิดหน้า GitHub Artifact ผ่านเบราว์เซอร์"
                                         }
                                     } else {
                                         if (com.jarves.mh.runtime.BuildModePolicy.deviceFallbackToGitHub) {
                                             "Auto-enabled (remembered for this device): a previous on-device build failed, so all tests and APK builds now run exclusively on GitHub Actions."
                                         } else {
                                             "On: writes .github/workflows/gradle-build.yml, pushes it, tests & builds on GitHub " +
-                                                "Actions and pulls the APK back into the project for one-tap install."
+                                                "Actions, and shows an \"Open APK download page\" button to open the GitHub Artifact in your browser."
                                         }
                                     },
                                     fontSize = 11.sp,
