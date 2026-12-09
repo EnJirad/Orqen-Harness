@@ -12,6 +12,26 @@ package com.jarves.mh.runtime
  */
 object BuildModePolicy {
     @Volatile
+    var fullOffload: Boolean = false
+
+    @Volatile
+    var projectOffloadOverride: (java.io.File) -> Boolean? = { null }
+
+    fun fullOffloadFor(workspace: java.io.File): Boolean =
+        projectOffloadOverride(workspace) ?: fullOffload
+
+    fun githubOnlyFor(workspace: java.io.File): Boolean =
+        projectOffloadOverride(workspace) ?: (fullOffload || githubOnly)
+
+    fun offloadPrompt(): String = """
+        Full GitHub Offload is active. Use workspace tools for inspection and editing.
+        Build, install, and test commands are handled by the native GitHub Actions coordinator.
+        Select project-specific commands from checked-in configuration. If no workflow covers
+        the needed verification, propose or edit a workflow only within the user's task scope.
+        GitHub Actions status and artifact links are resolved by the native backend.
+    """.trimIndent()
+
+    @Volatile
     var githubOnly: Boolean = false
 
     /**

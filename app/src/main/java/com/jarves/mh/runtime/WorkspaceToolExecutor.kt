@@ -128,6 +128,13 @@ class ProotWorkspaceCommandRunner(
         timeoutMs: Long,
     ): CommandExecutionResult = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
+        val routedCommand = if (BuildModePolicy.fullOffloadFor(workspaceDir)) {
+            val route = OffloadCommandRouter.route(command)
+            require(route.destination == OffloadCommandRouter.Destination.LOCAL_LIGHTWEIGHT) {
+                "Full GitHub Offload restricts the local command runner to lightweight tools."
+            }
+            requireNotNull(route.command)
+        } else command
         val installed = installer.installedRuntime()
         val outFile = File(cacheDir, "orqen-tool-cmd-${System.nanoTime()}.log")
         val execId = "bash-${System.nanoTime()}"
@@ -136,7 +143,9 @@ class ProotWorkspaceCommandRunner(
             rootfs = installed.rootfs,
             workspace = workspaceDir,
             environment = emptyMap(),
-            guestCommand = listOf("/usr/bin/bash", "-lc", command),
+            guestCommand = if (BuildModePolicy.fullOffloadFor(workspaceDir)) {
+                listOf("/usr/bin/bash", "--noprofile", "--norc", "-c", routedCommand)
+            } else listOf("/usr/bin/bash", "-lc", routedCommand),
             guestWorkspacePath = "/workspace/$projectSlug",
             emulateHardLinks = false,
             outputFile = outFile,
@@ -265,6 +274,7 @@ class WorkspaceToolExecutor(
     private val mcpToolInvoker: (suspend (toolId: String, argsJson: String) -> Pair<Boolean, String>)? = null,
     private val permissions: AgentExecutionPermissions? = null,
     private val verificationStorage: File? = null,
+    private val runRemote: (suspend (String, Set<String>, String?) -> OffloadResult)? = null,
 ) {
     private val effectivePermissions: AgentExecutionPermissions = permissions ?: AgentExecutionPermissions(
         allowWorkspaceTools = true,
@@ -275,6 +285,12 @@ class WorkspaceToolExecutor(
         allowTaskCreation = false,
         allowDelegation = false,
     )
+
+    private val taskFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    internal fun recordTaskFiles(files: List<String>) {
+        taskFiles.addAll(files)
+    }
 
     private val blockedCommandPatterns = listOf(
         Regex("""rm\s+-rf\s+/(?:\s|$)"""),
@@ -292,6 +308,13 @@ class WorkspaceToolExecutor(
         stepId: String? = null,
     ): Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?> = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
+        if (BuildModePolicy.fullOffloadFor(workspaceDir) && toolName.lowercase().startsWith("mcp")) {
+            return@withContext Triple(
+                ToolExecutionEvidence(toolName, startedAtMs = started, completedAtMs = started,
+                    stderr = "MCP commands are unavailable in the managed offload tool path.", success = false),
+                null, null,
+            )
+        }
         val permCheck = AgentPermissionGuard.evaluateTool(effectivePermissions, toolName)
         if (!permCheck.allowed) {
             return@withContext Triple(
@@ -869,6 +892,32 @@ class WorkspaceToolExecutor(
 
             "run_command" -> {
                 val cmd = args.optString("command", "").trim()
+                val fullOffload = BuildModePolicy.fullOffloadFor(workspaceDir)
+                val route = if (fullOffload) OffloadCommandRouter.route(cmd) else null
+                if (fullOffload && route?.destination != OffloadCommandRouter.Destination.LOCAL_LIGHTWEIGHT) {
+                    val requested = route?.command
+                    val remote = if (requested != null && allowShellCommands && !effectivePermissions.readOnly &&
+                        blockedCommandPatterns.none { it.containsMatchIn(cmd) }
+                    ) runRemote?.invoke(requested, taskFiles.toSet(), taskId) else null
+                    val detail = remote?.detail ?: if (route?.destination == OffloadCommandRouter.Destination.REMOTE_HEAVY) {
+                        "Use a standalone command that matches a named step in the project's GitHub Actions workflow."
+                    } else {
+                        "This shell expression is outside the Full GitHub Offload allowlist. Use workspace tools or a project workflow."
+                    }
+                    return@withContext Triple(
+                        ToolExecutionEvidence(
+                            toolName = "run_command",
+                            command = cmd,
+                            startedAtMs = started,
+                            completedAtMs = System.currentTimeMillis(),
+                            stdout = if (remote?.passed == true) detail else "",
+                            stderr = if (remote?.passed != true) detail else "",
+                            success = remote?.passed == true,
+                        ),
+                        null,
+                        null,
+                    )
+                }
                 if (!allowShellCommands || commandRunner == null) {
                     return@withContext Triple(
                         ToolExecutionEvidence(
@@ -915,7 +964,7 @@ class WorkspaceToolExecutor(
                 // timeout_ms; the maximum is a safety net, not a 15-minute kill switch.
                 val requestedTimeout = args.optLong("timeout_ms", 0L)
                 val timeoutMs = if (requestedTimeout <= 0L) 0L else requestedTimeout.coerceIn(5_000L, 21_600_000L)
-                if (BuildModePolicy.blocksLocalAndroidBuild(cmd)) {
+                if (BuildModePolicy.githubOnlyFor(workspaceDir) && BuildModePolicy.blocksLocalAndroidBuild(cmd)) {
                     return@withContext Triple(
                         ToolExecutionEvidence(
                             toolName = "run_command",
@@ -1903,7 +1952,7 @@ object AgenticToolLoop {
             // Results are held positionally: two identical calls in one turn are two real executions
             // and must not collapse into one map entry.
             val executed = ArrayList<Triple<ToolExecutionEvidence, TestExecutionEvidence?, BuildVerificationEvidence?>>(toolCalls.size)
-            if (allReadOnly && toolCalls.size > 1) {
+            if (!BuildModePolicy.fullOffloadFor(workspaceDir) && allReadOnly && toolCalls.size > 1) {
                 kotlinx.coroutines.coroutineScope {
                     val pending = toolCalls.map { call ->
                         async {
@@ -1934,6 +1983,7 @@ object AgenticToolLoop {
                     }
                     val outcome = executor.executeTool(call.first, call.second, taskId, stepId)
                     executed.add(outcome)
+                    executor.recordTaskFiles(outcome.first.modifiedFiles)
                     rememberReadOutcome(ctxSession, cacheKey, fingerprint, outcome)
                     // Any mutation invalidates reads cached earlier in this step.
                     if (call.first.lowercase() !in readOnlyNames) toolReadCache.clear()

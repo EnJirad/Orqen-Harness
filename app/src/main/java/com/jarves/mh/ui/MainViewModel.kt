@@ -431,6 +431,8 @@ data class AppUiState(
     val keepAliveInBackground: Boolean = true,
     /** Build Android APKs on GitHub Actions instead of on this phone. */
     val buildApkOnGitHub: Boolean = false,
+    val fullGitHubOffload: Boolean = false,
+    val fullOffloadOverrides: Map<String, Boolean> = emptyMap(),
     val agentKind: AgentKind = AgentKind.CLAUDE_CODE,
     val primaryAgentKind: AgentKind = AgentKind.CLAUDE_CODE,
     val installedAgentVersions: Map<AgentKind, String> = emptyMap(),
@@ -1007,8 +1009,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             com.jarves.mh.runtime.SkillSeeding.materialise(root, skillManager.skills.value)
         }
     }
+    private val githubOffload by lazy {
+        com.jarves.mh.runtime.GitHubOffload(
+            shell = gitHubApkShell(),
+            storage = File(getApplication<Application>().filesDir, "github-offload"),
+            expectedLogin = { _state.value.githubLogin },
+            onUpdate = { workspace, result ->
+                val active = _state.value.activeTeamProject ?: _state.value.activeProject
+                if (active != null && offloadWorkspaceMatches(active, workspace)) {
+                    val previous = _state.value.teamApkDeliveryState
+                    val phase = when (result.phase) {
+                        com.jarves.mh.runtime.OffloadPhase.ARTIFACT_READY -> com.jarves.mh.multiagent.ui.ApkDeliveryPhase.ARTIFACT_READY
+                        com.jarves.mh.runtime.OffloadPhase.FAILED, com.jarves.mh.runtime.OffloadPhase.BLOCKED -> com.jarves.mh.multiagent.ui.ApkDeliveryPhase.FAILED
+                        com.jarves.mh.runtime.OffloadPhase.VERIFYING_EVIDENCE -> com.jarves.mh.multiagent.ui.ApkDeliveryPhase.RESOLVING_ARTIFACT
+                        com.jarves.mh.runtime.OffloadPhase.COMPLETED -> com.jarves.mh.multiagent.ui.ApkDeliveryPhase.IDLE
+                        else -> com.jarves.mh.multiagent.ui.ApkDeliveryPhase.BUILDING
+                    }
+                    _state.update {
+                        it.copy(teamApkDeliveryState = previous.copy(
+                            phase = phase, runId = result.runId?.toString(), commitSha = result.head,
+                            artifactName = result.artifactName ?: previous.artifactName, artifactDownloadUrl = result.artifactUrl,
+                            statusDetail = result.detail.lineSequence().first(),
+                            repoSlug = result.repository,
+                            workflowRunUrl = result.repository?.let { repo -> result.runId?.let { "https://github.com/$repo/actions/runs/$it" } },
+                        ))
+                    }
+                }
+            },
+        )
+    }
+
     private val teamAgentRunner by lazy {
-        com.jarves.mh.runtime.TeamAgentRunner(getApplication(), installer, providerManager, skillManager = skillManager)
+        com.jarves.mh.runtime.TeamAgentRunner(
+            getApplication(), installer, providerManager, skillManager = skillManager,
+            runRemote = { workspace, taskId, command, files, progress ->
+                githubOffload.execute(workspace, taskId, command, files, progress)
+            },
+        )
     }
     private val orqenDbHelper by lazy {
         com.jarves.mh.multiagent.persistence.OrqenTaskDatabaseHelper.getInstance(getApplication())
@@ -1100,6 +1137,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 preferences.buildApkOnGitHub = true
             }
             com.jarves.mh.runtime.BuildModePolicy.githubOnly = effectiveGitHubOnly
+            com.jarves.mh.runtime.BuildModePolicy.fullOffload = preferences.fullGitHubOffload
+            com.jarves.mh.runtime.BuildModePolicy.projectOffloadOverride = { workspace ->
+                val state = _state.value
+                (state.teamProjects + state.projects).firstOrNull { project ->
+                    offloadWorkspaceMatches(project, workspace)
+                }?.id?.let(preferences::fullOffloadOverride)
+            }
             if (preferences.devicePrefersGitHubBuild) {
                 com.jarves.mh.runtime.BuildModePolicy.markDeviceRequiresGitHubBuild(
                     preferences.localBuildFailureReason.ifBlank { "Previous on-device build failed" },
@@ -1132,6 +1176,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             collabStore = collaborationStore,
             runtime = teamRuntimeAdapter,
             verificationStorage = File(getApplication<Application>().filesDir, "verification"),
+            remoteVerification = { workspace, taskId, command, files ->
+                githubOffload.execute(workspace, taskId, command, files)
+            },
             ciMetadataLookup = { workspace, runId, head ->
                 com.jarves.mh.runtime.GitHubApkBuildService(gitHubApkShell())
                     .verificationMetadata(workspace, runId, head)
@@ -1537,6 +1584,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             interruptedDevStacks = com.jarves.mh.runtime.DevStackResumeState.interrupted(getApplication<Application>()),
             keepAliveInBackground = preferences.keepAliveInBackground,
             buildApkOnGitHub = preferences.buildApkOnGitHub || preferences.devicePrefersGitHubBuild,
+            fullGitHubOffload = preferences.fullGitHubOffload,
+            fullOffloadOverrides = preferences.fullOffloadOverrides(),
             // Only people updating from an earlier version get the dialog; a new install has nothing "new".
             showWhatsNew = preferences.onboardingComplete && preferences.whatsNewSeenVersionCode < BuildConfig.VERSION_CODE,
             backupFeatureSeen = preferences.backupFeatureSeen,
@@ -2532,6 +2581,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun performAndroidAction(action: AndroidAction) {
+        val project = _state.value.activeProject
+        if (offloadEnabled(project) && action in setOf(AndroidAction.BUILD, AndroidAction.BUILD_AND_RUN, AndroidAction.FORCE_BUILD)) {
+            startAndroidGradleTask("assembleDebug", AndroidAction.BUILD)
+            return
+        }
         when (action) {
             AndroidAction.BUILD -> {
                 if (!completeFromReusableApk(action, launch = false)) startAndroidGradleTask("assembleDebug", action)
@@ -2683,7 +2737,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun startAndroidGradleTask(task: String, action: AndroidAction) {
         val project = _state.value.activeProject ?: return
         if (_state.value.androidBuildRunning) return
-        if (!installer.isStackInstalled(DevStack.ANDROID)) {
+        val remoteOnly = com.jarves.mh.runtime.BuildModePolicy.githubOnlyFor(projectWorkspaceRoot(project))
+        if (!remoteOnly && !installer.isStackInstalled(DevStack.ANDROID)) {
             val autoStarted = ToolInstallPermissionReceiver.requestOrAutoInstallTool(
                 context = getApplication(),
                 stack = DevStack.ANDROID,
@@ -2778,7 +2833,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching {
                     // GitHub Actions mode is exclusive: when the Owner enabled it (or device auto-switched),
                     // this build runs in CI or it fails. It must never silently fall back to the phone toolchain.
-                    if ((_state.value.buildApkOnGitHub || com.jarves.mh.runtime.BuildModePolicy.githubOnly) && task != "clean") {
+                    if (offloadEnabled(project) && task == "clean") {
+                        error("Local Gradle clean is disabled while Full GitHub Offload is enabled.")
+                    }
+                    if (com.jarves.mh.runtime.BuildModePolicy.githubOnlyFor(projectWorkspaceRoot(project)) && task != "clean") {
                         val ciWorkspace = findAndroidProjectRoot(projectWorkspaceRoot(project))
                             ?: error("No Gradle project found for the GitHub Actions build")
                         val ciResult = buildApkViaGitHubDetailed(ciWorkspace, task, project.name)
@@ -3290,6 +3348,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshAndroidHealth() {
         val project = _state.value.activeProject ?: return
+        if (offloadEnabled(project)) {
+            _state.update { it.copy(androidHealthRunning = false, androidHealthChecks = emptyList()) }
+            return
+        }
         if (_state.value.androidHealthRunning) return
         _state.update { it.copy(androidHealthRunning = true, androidHealthChecks = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -4404,35 +4466,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Switches APK builds between GitHub Actions and the on-device PRoot toolchain.
-     * Nothing else changes: whichever path runs, the APK ends up in the project's `apk/` folder
-     * and is offered as an install button in the team chat.
-     */
-    fun setBuildApkOnGitHub(enabled: Boolean) {
-        preferences.buildApkOnGitHub = enabled
-        if (!enabled) {
-            preferences.devicePrefersGitHubBuild = false
-            preferences.localBuildFailureReason = ""
-            com.jarves.mh.runtime.BuildModePolicy.clearDeviceFallback()
-        }
-        com.jarves.mh.runtime.BuildModePolicy.githubOnly = enabled
-        _state.update {
-            it.copy(
-                buildApkOnGitHub = enabled,
-                toastMessage = if (enabled) {
-                    if (isThaiUiLanguage()) "จะบิลด์ APK บน GitHub Actions" else "APKs will build on GitHub Actions"
-                } else {
-                    if (isThaiUiLanguage()) "จะบิลด์ APK บนเครื่อง" else "APKs will build on this phone"
-                },
-            )
-        }
+    fun setFullGitHubOffload(enabled: Boolean) {
+        preferences.fullGitHubOffload = enabled
+        com.jarves.mh.runtime.BuildModePolicy.fullOffload = enabled
+        _state.update { it.copy(fullGitHubOffload = enabled) }
     }
+
+    private fun offloadWorkspaceMatches(project: Project, workspace: File): Boolean = runCatching {
+        val appFiles = getApplication<Application>().filesDir
+        val directory = workspace.canonicalFile.toPath()
+        listOf("workspaces", "team_workspaces").any { parent ->
+            directory.startsWith(File(appFiles, "$parent/${project.id}").canonicalFile.toPath())
+        }
+    }.getOrDefault(false)
+
+    fun setProjectFullOffload(projectId: String, enabled: Boolean?) {
+        preferences.setFullOffloadOverride(projectId, enabled)
+        _state.update { it.copy(fullOffloadOverrides = preferences.fullOffloadOverrides()) }
+    }
+
+    private fun offloadEnabled(project: Project?): Boolean =
+        project?.let { preferences.fullOffloadOverride(it.id) } ?: com.jarves.mh.runtime.BuildModePolicy.fullOffload
 
     private var queuedAndroidHealthRefresh = false
 
     /** Installs one development stack on demand in a background Foreground Service (survives leaving the app). */
     fun installDevStack(stack: DevStack, refreshAndroidHealthAfter: Boolean = false) {
+        val active = _state.value.activeTeamProject ?: _state.value.activeProject
+        if (offloadEnabled(active)) {
+            _state.update { it.copy(toastMessage = "Full GitHub Offload keeps build toolchains on GitHub Actions.") }
+            return
+        }
         if (stack == DevStack.WEB) return
         val current = _state.value
         if (stack in current.installedDevStacks) {
@@ -4490,6 +4554,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Starts the next queued stack, skipping anything that finished in the meantime. */
     private fun drainDevStackQueue() {
+        if (offloadEnabled(_state.value.activeTeamProject ?: _state.value.activeProject)) return
         while (true) {
             val next = devStackInstallQueue.removeFirstOrNull() ?: break
             if (next == DevStack.WEB || next in _state.value.installedDevStacks) continue
@@ -6262,6 +6327,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         projectName: String = workspace.name,
         onProgress: (String) -> Unit = {},
     ): com.jarves.mh.runtime.GitHubApkBuildResult = withContext(Dispatchers.IO) {
+        if (com.jarves.mh.runtime.BuildModePolicy.fullOffloadFor(workspace)) {
+            val buildTask = if (task == "assembleDebug") resolveDebugAssembleTask(workspace) else task
+            val result = githubOffload.execute(workspace, null, "./gradlew $buildTask", emptySet(), onProgress)
+            return@withContext com.jarves.mh.runtime.GitHubApkBuildResult(
+                artifactDownloadUrl = result.artifactUrl,
+                artifactName = result.artifactName,
+                runId = result.runId,
+                commitSha = result.head,
+                runUrl = result.repository?.let { repo -> result.runId?.let { "https://github.com/$repo/actions/runs/$it" } },
+                error = result.detail.takeUnless { result.artifactUrl != null },
+            )
+        }
         if (!runCatching { installer.isGitHubCliInstalled() }.getOrDefault(false)) {
             val msg = if (isThaiUiLanguage()) {
                 "ยังไม่ได้ติดตั้ง GitHub CLI กรุณาเชื่อมต่อ GitHub ในหน้า Settings ก่อน"
@@ -11707,15 +11784,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .maxOfOrNull { it.lastModified() } ?: 0L
 
         // If an APK already exists and is newer than all source files, return it immediately!
-        if (existingApk != null && existingApk.lastModified() >= latestSrcMod) {
+        if (!offloadEnabled(project) && existingApk != null && existingApk.lastModified() >= latestSrcMod) {
             return@withContext publishCanonicalApk(existingApk)
         }
 
         // GitHub Actions mode is exclusive. Even for older projects that previously built locally,
         // when 'Build APK on GitHub' is enabled we NEVER build on the device — only on GitHub Actions.
-        val githubOnlyMode = _state.value.buildApkOnGitHub || com.jarves.mh.runtime.BuildModePolicy.githubOnly
+        val githubOnlyMode = com.jarves.mh.runtime.BuildModePolicy.githubOnlyFor(workspace)
         if (githubOnlyMode) {
-            com.jarves.mh.runtime.BuildModePolicy.githubOnly = true
             withContext(Dispatchers.Main.immediate) {
                 appendAgentLiveLog(
                     AgentSlot.AGENT_1,

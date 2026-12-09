@@ -342,6 +342,10 @@ class AntigravityRuntimeBridge(
         lastForegroundProgressAt = 0L
         finished.remove(sessionId)
         eventBus.emit(RuntimeEvent.SessionStarted(sessionId))
+        if (BuildModePolicy.fullOffloadFor(checkpoints.ensureWorkspace(projectId))) {
+            emitFailure(sessionId, "Full GitHub Offload requires a provider with managed workspace tools.")
+            return@withContext sessionId
+        }
         if (!installer.isAgentInstalled(com.jarves.mh.model.AgentKind.ANTIGRAVITY)) {
             emitFailure(sessionId, "Antigravity CLI is not installed. Open Settings → Coding agent to install it.")
             return@withContext sessionId

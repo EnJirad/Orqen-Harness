@@ -165,7 +165,8 @@ class DynamicTeamPlanCompiler {
                 continue
             }
 
-            val isGitHubOnlyCi = com.jarves.mh.runtime.BuildModePolicy.githubOnly
+            val isGitHubOnlyCi = workspaceDir?.let(com.jarves.mh.runtime.BuildModePolicy::githubOnlyFor)
+                ?: com.jarves.mh.runtime.BuildModePolicy.githubOnly
             steps += PlannedStep(
                 stepId = verifyStepId,
                 sequenceNumber = seq++,
@@ -177,8 +178,10 @@ class DynamicTeamPlanCompiler {
                     }
                     if (isGitHubOnlyCi) {
                         appendLine("GITHUB-ONLY CI MODE IS ENABLED: Do NOT run local `gradle` or `./gradlew` on this device.")
-                        appendLine("Commit and push the changes to GitHub so ALL unit tests and APK builds run exclusively on GitHub Actions. Inspect GitHub Actions run status/logs for any errors.")
-                        appendLine("Emit `REVIEW_APPROVED` on a standalone line (plus 1-line evidence `step | verdict | HEAD | runId | exitCode | artifactSha`) after inspecting the actual code changes and verifying GitHub Actions CI (or `REVIEW_REJECTED: <specific code/CI defects>` if real defects exist — never reject merely because local Gradle is disabled).")
+                        appendLine("Inspect the source diff and the verified CI outcome supplied by the backend. Emit REVIEW_APPROVED on a standalone line or REVIEW_REJECTED with specific defects.")
+                        if (workspaceDir?.let(com.jarves.mh.runtime.BuildModePolicy::fullOffloadFor) != true) {
+                            appendLine("Include the verified CI row: step | verdict | HEAD | runId | exitCode | artifactSha.")
+                        }
                     } else {
                         appendLine("Execute actual test commands via `run_command` (and build verification if required). Real exitCode=0 evidence is mandatory.")
                         appendLine("Emit `REVIEW_APPROVED` only after inspecting real changes and confirming tests pass, or `REVIEW_REJECTED: <specific defects>`.")

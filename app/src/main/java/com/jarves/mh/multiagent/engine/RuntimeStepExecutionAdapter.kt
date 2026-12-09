@@ -60,7 +60,9 @@ class RuntimeStepExecutionAdapter(
         // Full-capability Mobile-Harness parity directive: every agent in the swarm has full
         // access to all workspace, file, search, shell, git, web, and MCP tools and collaborates
         // in parallel on its assigned scope while integrating cleanly with teammates' interfaces.
-        val githubCiNote = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+        val githubCiNote = if (com.jarves.mh.runtime.BuildModePolicy.fullOffloadFor(input.workspaceDir)) {
+            com.jarves.mh.runtime.BuildModePolicy.offloadPrompt()
+        } else if (com.jarves.mh.runtime.BuildModePolicy.githubOnlyFor(input.workspaceDir)) {
             "\nGITHUB-ONLY CI MODE IS ON: NEVER run local `gradle` or `./gradlew` on this device. After editing/fixing files, commit and push changes to GitHub so ALL unit tests and APK builds run exclusively on GitHub Actions. Inspect CI logs/errors on GitHub Actions, and NEVER emit REVIEW_REJECTED merely because local Gradle is disabled."
         } else ""
         val swarmCapabilityDirective = """
@@ -593,7 +595,7 @@ class RuntimeStepExecutionAdapter(
 
         // When 'Build APK on GitHub' is enabled, all Gradle tests and APK builds run remotely on
         // GitHub Actions rather than on the phone. Do not reject reviews for missing local test runs.
-        if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) return null
+        if (com.jarves.mh.runtime.BuildModePolicy.githubOnlyFor(input.workspaceDir)) return null
 
         // NEVER treat the prose text "TESTS_PASSED" as proof of test execution!
         // Require real TestExecutionEvidence with exitCode == 0.

@@ -254,7 +254,7 @@ class RuntimeInstaller(private val context: Context) {
             coreToolsMarker.writeText(CORE_TOOLS_VERSION)
         }
 
-        val missingStacks = selectedStacks.filterNot(::isStackInstalled)
+        val missingStacks = if (com.jarves.mh.data.AppPreferences(context).fullGitHubOffload) emptyList() else selectedStacks.filterNot(::isStackInstalled)
         missingStacks.forEachIndexed { index, stack ->
             val slice = 0.26f / maxOf(1, missingStacks.size)
             val from = 0.72f + index * slice
@@ -777,6 +777,7 @@ class RuntimeInstaller(private val context: Context) {
         stack: DevStack,
         onProgress: suspend (RuntimeInstallProgress) -> Unit,
     ) {
+        check(!com.jarves.mh.data.AppPreferences(context).fullGitHubOffload) { "Full GitHub Offload disables local build toolchain installation." }
         val runtime = installedRuntime()
         // Android's installer also repairs executable bits, Gradle configuration,
         // and compatibility links. Let it run when the bundle is already present;
@@ -2058,7 +2059,7 @@ class RuntimeInstaller(private val context: Context) {
         runCatching { Os.chmod(guestMountPoint.absolutePath, 0b111101101) }
         // Self-heal devices whose Android tools were installed by an older app
         // version before the global AAPT2 override was persisted.
-        writeAndroidGradleConfiguration(rootfs)
+        if (!BuildModePolicy.fullOffloadFor(effectiveHostWorkspace)) writeAndroidGradleConfiguration(rootfs)
         ensureWorkspaceTrust(guestWorkspacePath)
         val bridge = File(context.filesDir, "runtime-bridge").apply { mkdirs() }
         val args = buildList {

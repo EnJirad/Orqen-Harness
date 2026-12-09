@@ -69,6 +69,7 @@ class TeamAgentRunner(
     private val providerManager: ProviderManager,
     private val defaultPolicy: RequestExecutionPolicy = RequestExecutionPolicy(),
     private val skillManager: com.jarves.mh.skills.SkillManager? = null,
+    private val runRemote: (suspend (File, String?, String, Set<String>, suspend (String) -> Unit) -> OffloadResult)? = null,
 ) {
     private data class CachedTurnEntry(
         val result: TeamAgentExecutionResult,
@@ -620,9 +621,11 @@ class TeamAgentRunner(
     ): TeamAgentExecutionResult = withContext(Dispatchers.IO) {
         val (safeWorkspaceDir, safeSlug) = resolveSafeWorkspace(workspaceDir, projectSlug, projectId)
         val skillsBlock = skillManager?.buildSkillsPromptSection(safeWorkspaceDir, prompt).orEmpty()
-        val effectivePrompt = if (skillsBlock.isNotBlank()) "$skillsBlock\n$prompt" else prompt
+        val offload = BuildModePolicy.fullOffloadFor(safeWorkspaceDir)
+        val effectivePrompt = listOf(skillsBlock, prompt, if (offload) BuildModePolicy.offloadPrompt() else "")
+            .filter(String::isNotBlank).joinToString("\n")
         val validImages = imageFiles.filter { it.isFile && it.length() > 0L }.take(3)
-        val cacheKey = if (enableCache && validImages.isEmpty()) {
+        val cacheKey = if (enableCache && !offload && validImages.isEmpty()) {
             val wsSig = snapshotWorkspaceFiles(safeWorkspaceDir).hashCode()
             "${agent.config.slot.id}|${agent.config.providerId}|${agent.config.modelId}|${effectivePrompt.hashCode()}|$wsSig"
         } else null
@@ -638,6 +641,12 @@ class TeamAgentRunner(
         val isAntigravity = agent.config.providerId == "preset-antigravity" ||
             providerConfig?.type == ProviderType.ANTIGRAVITY
 
+        if (offload && isAntigravity) {
+            return@withContext TeamAgentExecutionResult(
+                responseText = "Full GitHub Offload requires a provider with managed workspace tools. Select an API provider for this agent.",
+                isError = true,
+            )
+        }
         val result = if (isAntigravity) {
             // Owner policy: All Task Mode agents get unrestricted sandboxed CLI tool access without
             // interactive permission prompts so testing, debugging, and builds are never blocked.
@@ -706,7 +715,9 @@ class TeamAgentRunner(
                 agyRes
             }
         } else {
-            val apiPrompt = if (enableWorkspaceTools && !readOnlyTools && permissions?.readOnly != true && permissions?.allowWorkspaceTools != false) {
+            val apiPrompt = if (offload) {
+                "Use the managed tools in /workspace/$safeSlug.\n\n$effectivePrompt"
+            } else if (enableWorkspaceTools && !readOnlyTools && permissions?.readOnly != true && permissions?.allowWorkspaceTools != false) {
                 // No protocol here: runApiProvider injects it exactly once, in the system
                 // instruction. Previously it was concatenated in three places per request.
                 antigravityWorkspacePrompt(safeSlug, effectivePrompt, includeProtocol = false)
@@ -1155,7 +1166,7 @@ class TeamAgentRunner(
         val toolsEnabled = enableWorkspaceTools && effectivePermissions.allowWorkspaceTools
         val effectiveReadOnly = readOnlyTools || effectivePermissions.readOnly
         val effectiveAllowShell = hasLinuxRuntime && effectivePermissions.allowShellCommands
-        val effectiveMcpInvoker = if (effectivePermissions.allowMcpTools) mcpToolInvoker else null
+        val effectiveMcpInvoker = if (effectivePermissions.allowMcpTools && !BuildModePolicy.fullOffloadFor(workspaceDir)) mcpToolInvoker else null
         // Native function calling when the protocol supports it. The text protocol stays as the
         // fallback so capability never depends on the provider.
         val nativeTools = CoreAgentPolicy.supportsNativeTools(cfg.protocol)
@@ -1182,7 +1193,7 @@ class TeamAgentRunner(
             appendLine(
                 CoreAgentPolicy.antigravityExecutionProtocol(
                     readOnly = effectiveReadOnly || !toolsEnabled,
-                    githubOnlyCi = BuildModePolicy.githubOnly,
+                    githubOnlyCi = BuildModePolicy.githubOnlyFor(workspaceDir),
                 ),
             )
             appendLine()
@@ -1253,6 +1264,10 @@ class TeamAgentRunner(
                     mcpToolInvoker = effectiveMcpInvoker,
                     permissions = effectivePermissions,
                     verificationStorage = File(context.filesDir, "verification"),
+                    runRemote = { command, files, id ->
+                        runRemote?.invoke(workspaceDir, id, command, files, onProgress)
+                            ?: OffloadResult(OffloadPhase.BLOCKED, "GitHub Actions coordinator is unavailable.")
+                    },
                 )
                 // No whole-loop withTimeout: a fixed wall-clock window around the entire step cut
                 // off agents that were progressing normally. The loop bounds each request
@@ -1267,7 +1282,9 @@ class TeamAgentRunner(
                     imageAttachments = imageAttachments,
                     temperature = agent.config.temperature.toDouble(),
                     maxTokens = agent.config.maxTokens,
-                    maxResponseBytes = defaultPolicy.maxResponseBytes,
+                    maxResponseBytes = if (BuildModePolicy.fullOffloadFor(workspaceDir)) {
+                        defaultPolicy.maxResponseBytes.coerceAtMost(16_384)
+                    } else defaultPolicy.maxResponseBytes,
                     executor = executor,
                     workspaceDir = workspaceDir,
                     extractFencedFiles = if (effectiveReadOnly) { _, _ -> emptyList() } else ::extractAndWriteFiles,

@@ -71,6 +71,11 @@ class DshRuntimeBridge(
         foregroundResultPosted = false
         lastThinkingUpdateAt = 0L
         eventBus.emit(RuntimeEvent.SessionStarted(sessionId))
+        val managedWorkspace = File(context.filesDir, "workspaces/$projectId")
+        if (BuildModePolicy.fullOffloadFor(managedWorkspace)) {
+            eventBus.emit(RuntimeEvent.SessionFailed(sessionId, "Full GitHub Offload requires a provider with managed workspace tools."))
+            return@withContext sessionId
+        }
         pushForegroundProgress(R.string.rt_bridge_starting, "DeepSeek Harness")
         val secret = secretFor(provider).orEmpty().ifBlank { localServerPlaceholderKey(provider) }
         if (secret.isBlank()) {

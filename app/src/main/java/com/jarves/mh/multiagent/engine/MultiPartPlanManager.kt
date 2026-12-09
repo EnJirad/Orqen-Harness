@@ -1462,6 +1462,27 @@ object MultiPartPlanManager {
      * specs and verification reports always carry a real executable command from the start.
      */
     fun resolveDefaultTestCommand(workspaceDir: File, isAndroidProject: Boolean = false): String {
+        if (com.jarves.mh.runtime.BuildModePolicy.fullOffloadFor(workspaceDir)) {
+            com.jarves.mh.runtime.OffloadWorkflow.inferredTests(workspaceDir)?.let { return it }
+            val pkg = File(workspaceDir, "package.json")
+            if (pkg.isFile) {
+                val scripts = runCatching { JSONObject(pkg.readText()).optJSONObject("scripts") }.getOrNull()
+                if (!scripts?.optString("test").isNullOrBlank()) {
+                    val manager = when {
+                        File(workspaceDir, "pnpm-lock.yaml").isFile -> "pnpm"
+                        File(workspaceDir, "yarn.lock").isFile -> "yarn"
+                        else -> "npm"
+                    }
+                    return "$manager test"
+                }
+            }
+            if (File(workspaceDir, "Cargo.toml").isFile) return "cargo test"
+            if (File(workspaceDir, "go.mod").isFile) return "go test ./..."
+            if (File(workspaceDir, "pom.xml").isFile) return if (File(workspaceDir, "mvnw").isFile) "./mvnw test" else "mvn test"
+            if (File(workspaceDir, "pytest.ini").isFile || File(workspaceDir, "pyproject.toml")
+                    .takeIf(File::isFile)?.readText()?.contains("[tool.pytest") == true
+            ) return "pytest"
+        }
         val workflowsDir = File(workspaceDir, ".github/workflows")
         if (workflowsDir.isDirectory) {
             val workflowText = workflowsDir.listFiles()

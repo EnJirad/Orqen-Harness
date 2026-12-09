@@ -25,6 +25,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import com.jarves.mh.runtime.BuildModePolicy
+import com.jarves.mh.runtime.OffloadPhase
+import com.jarves.mh.runtime.OffloadResult
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -137,6 +140,7 @@ class AutonomousSupervisorEngine(
     private val modelProbeExecutor: ModelProbeExecutor? = null,
     private val modelProbeConfig: ModelRecoveryProbeConfig = ModelRecoveryProbeConfig(),
     private val verificationStorage: File? = null,
+    private val remoteVerification: (suspend (File, String?, String, Set<String>) -> OffloadResult)? = null,
     private val ciMetadataLookup: suspend (File, String, String) -> CiVerificationMetadata? = { _, _, _ -> null },
 ) {
     val registry = AgentRegistry(collabStore)
@@ -1240,7 +1244,7 @@ class AutonomousSupervisorEngine(
 
                 // Execute independent coding & review subtasks concurrently up to adaptiveLimit
                 // using critical-path fan-out priority + conflict-free file scoping.
-                val parallelBatch = if (rebalancedRunnable.size > 1 && adaptiveLimit > 1) {
+                val parallelBatch = if (!BuildModePolicy.fullOffloadFor(workspaceDir) && rebalancedRunnable.size > 1 && adaptiveLimit > 1) {
                     val completedIdempotencyKeys = rebalancedRunnable
                         .filter { taskStore.findIdempotency(it.idempotencyKey) != null }
                         .map { it.idempotencyKey }
@@ -1338,7 +1342,7 @@ class AutonomousSupervisorEngine(
                                             teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                                                 .map(AgentProfileMapper::toDynamicProfile)
                                         },
-                                        priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps, workspaceDir) },
+                                        priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps + runStep.stepId, workspaceDir) },
                                         onProgress = { _, _, _, prog ->
                                             onStepLifecycleUpdate(
                                                 StepLifecycleUpdate(
@@ -1365,7 +1369,7 @@ class AutonomousSupervisorEngine(
                                         latestCheckpoint = taskStore.getLatestCheckpoint(taskId),
                                         imageFiles = accessibleImages,
                                     )
-                                    val out = executeVerificationAware(stepInput) { pAdapter.executeStep(stepInput) }
+                                    val out = executeVerificationAware(stepInput, pAdapter::executeStep)
                                     val afterSnap = checkpointManager.snapshotWorkspace(workspaceDir)
                                     val changed = (out.modifiedFiles + checkpointManager.diffSnapshots(beforeSnap, afterSnap)).distinct()
                                     val hasFailingTest = out.testEvidence.any {
@@ -1481,7 +1485,7 @@ class AutonomousSupervisorEngine(
                                                     taskId = taskId,
                                                     sequenceNumber = nextSeq + 1,
                                                     title = "Re-verify: $baseTitle",
-                                                    description = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+                                                    description = if (BuildModePolicy.githubOnlyFor(workspaceDir)) {
                                                         "Independently verify fixes for $baseTitle and confirm GitHub Actions CI build/tests pass (do not run local Gradle)."
                                                     } else {
                                                         "Independently verify fixes and run real tests for $baseTitle"
@@ -2380,7 +2384,7 @@ class AutonomousSupervisorEngine(
                         teamManager.getTeamProfiles(team.teamId, onlyEnabled = true)
                             .map(AgentProfileMapper::toDynamicProfile)
                     },
-                    priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps, workspaceDir) },
+                    priorTestEvidenceLookup = { id, deps -> priorPassingTestEvidence(id, deps + runningStep.stepId, workspaceDir) },
                     onProgress = { tid, sid, aid, prog ->
                         val (evType, toolName, cleanDetails) = when {
                             prog.startsWith("TOOL_STARTED:") -> {
@@ -2451,7 +2455,7 @@ class AutonomousSupervisorEngine(
                             latestCheckpoint = latestCheckpoint,
                             imageFiles = accessibleImages,
                         )
-                        executeVerificationAware(stepInput) { adapter.executeStep(stepInput) }
+                        executeVerificationAware(stepInput, adapter::executeStep)
                     }
                 } catch (cancel: CancellationException) {
                     assignmentLedger.releaseActive(assignmentEnvelope.assignmentId)
@@ -2481,6 +2485,11 @@ class AutonomousSupervisorEngine(
                         totalInputTokens = m.totalInputTokens + output.inputTokens,
                         totalOutputTokens = m.totalOutputTokens + output.outputTokens,
                     )
+                }
+                if (output.remoteBlocked) {
+                    taskStore.upsertStep(runningStep.copy(status = StepStatus.READY, outputSummary = output.summary))
+                    assignmentLedger.releaseActive(assignmentEnvelope.assignmentId)
+                    return blockTask(task, output.summary)
                 }
                 if (output.success) {
                     if (isSpvStep) spvConnectionStates[taskId] = ModelConnectionState.CONNECTED
@@ -2899,7 +2908,7 @@ class AutonomousSupervisorEngine(
                             resultSummary = output.summary.take(500),
                         ),
                     )
-                    if (!com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
+                    if (!BuildModePolicy.githubOnlyFor(workspaceDir)) {
                         MultiPartPlanManager.syncUnifiedReports(
                             workspaceDir,
                             taskStore.getTask(taskId) ?: latestTask,
@@ -3751,7 +3760,7 @@ class AutonomousSupervisorEngine(
         if (task.completionCriteria.requireTestsPass) {
             val requiredScopes = steps.mapNotNull { verificationCommand(it, workspaceDir).takeIf(String::isNotBlank) }
                 .map(CompactEvidenceParser::commandScope).toSet()
-            val local = if (com.jarves.mh.runtime.BuildModePolicy.githubOnly) emptyList()
+            val local = if (BuildModePolicy.githubOnlyFor(workspaceDir)) emptyList()
                 else matchingTestResults(task.taskId, steps, workspaceDir, includeCi = false)
             val passedScopes = (ci + local).filter { it.exitCode == 0 }
                 .map { CompactEvidenceParser.commandScope(it.command) }.toSet()
@@ -3824,8 +3833,10 @@ class AutonomousSupervisorEngine(
         dependencyStepIds: List<String>,
         workspace: File,
     ): List<com.jarves.mh.runtime.TestExecutionEvidence> =
-        matchingTestResults(taskId, dependencyStepIds.mapNotNull(taskStore::getStep), workspace, includeCi = false)
-            .mapNotNull { evidence ->
+        dependencyStepIds.mapNotNull(taskStore::getStep).let { dependencies ->
+            if (BuildModePolicy.fullOffloadFor(workspace)) currentCiEvidence(taskId, dependencies, workspace)
+            else matchingTestResults(taskId, dependencies, workspace, includeCi = false)
+        }.mapNotNull { evidence ->
                 val code = evidence.exitCode?.takeIf { it == 0 } ?: return@mapNotNull null
                 com.jarves.mh.runtime.TestExecutionEvidence(
                     command = evidence.command,
@@ -3845,17 +3856,20 @@ class AutonomousSupervisorEngine(
 
     internal suspend fun executeVerificationAware(
         input: StepExecutionInput,
-        execute: suspend () -> StepExecutionOutput,
+        execute: suspend (StepExecutionInput) -> StepExecutionOutput,
     ): StepExecutionOutput {
         val step = input.step
         val workspace = input.workspaceDir
-        if (!step.requiresReview || !com.jarves.mh.runtime.BuildModePolicy.githubOnly) {
-            return execute()
+        if (BuildModePolicy.fullOffloadFor(workspace) && remoteVerification != null) {
+            return executeFullOffload(input, execute, remoteVerification)
         }
-        val part = step.partId ?: return execute()
+        if (!step.requiresReview || !BuildModePolicy.githubOnlyFor(workspace)) {
+            return execute(input)
+        }
+        val part = step.partId ?: return execute(input)
         val command = verificationCommand(step, workspace)
         val head = GitRevision.readHeadCommit(workspace)
-        if (head == null || command.isBlank()) return execute()
+        if (head == null || command.isBlank()) return execute(input)
         val checkedRuns = mutableMapOf<String, CiVerificationMetadata?>()
 
         suspend fun verify(candidates: Sequence<CompactEvidenceRecord>, head: String): VerificationEvidenceEntity? {
@@ -3901,7 +3915,7 @@ class AutonomousSupervisorEngine(
         if (prior != null) {
             return StepExecutionOutput(success = true, summary = prior.compactCiRow().formatOneLine(), reviewApproved = true)
         }
-        val output = execute()
+        val output = execute(input)
         if (!output.success || output.testEvidence.any { !it.passedVerification() } ||
             output.buildEvidence.any { !it.success || it.timedOut }) return output
         val actualHead = GitRevision.readHeadCommit(workspace) ?: return output
@@ -3909,6 +3923,124 @@ class AutonomousSupervisorEngine(
         val candidate = verify(CompactEvidenceParser.candidates(output.summary, step.stepId, actualHead), actualHead)
         return if (candidate == null) output
         else output.copy(reviewApproved = true, reviewFeedback = null, reviewUnrepairable = false)
+    }
+
+    private suspend fun executeFullOffload(
+        input: StepExecutionInput,
+        execute: suspend (StepExecutionInput) -> StepExecutionOutput,
+        remote: suspend (File, String?, String, Set<String>) -> OffloadResult,
+    ): StepExecutionOutput {
+        val (task, step, _, workspace) = input
+        val command = verificationCommand(step, workspace)
+        val stepIds = step.dependencies + step.stepId
+        val checkpoints = taskStore.listCheckpointsForTask(task.taskId).filter { it.stepId in stepIds }
+        val files = checkpoints.flatMap { it.modifiedFiles }.toMutableSet()
+        val evidenceSteps = if (step.requiresReview) stepIds.mapNotNull(taskStore::getStep) else listOf(step)
+        val prior = currentCiEvidence(task.taskId, evidenceSteps, workspace)
+            .firstOrNull { CompactEvidenceParser.commandScope(it.command) == CompactEvidenceParser.commandScope(command) }
+        if (prior != null) {
+            if (!step.requiresReview) return StepExecutionOutput(true, prior.compactCiRow().formatOneLine(), modifiedFiles = files.toList())
+            if (prior.stepId == step.stepId && prior.reviewVerdict == "REVIEW_APPROVED") {
+                return StepExecutionOutput(true, prior.compactCiRow().formatOneLine(), reviewApproved = true)
+            }
+        }
+
+        var output: StepExecutionOutput? = null
+        val pending = checkpoints.any { it.stepId == step.stepId && it.contextSummary == "GitHub Actions" }
+        if (!step.requiresReview && !pending) {
+            val initial = execute(input)
+            if (!initial.success) return initial
+            output = initial
+            files.addAll(initial.modifiedFiles)
+        }
+        if (command.isBlank()) {
+            if (task.completionCriteria.requireTestsPass || task.completionCriteria.requireBuildPass || step.requiresReview) {
+                return StepExecutionOutput(false, "GitHub Actions requires a project verification command.", remoteBlocked = true)
+            }
+            return output ?: execute(input)
+        }
+
+        if (!step.requiresReview) {
+            // Keep the task's file scope before suspending so reopening resumes the same commit/run.
+            checkpointManager.createCheckpoint(task.taskId, step.stepId, workspace, files.toList(), "GitHub Actions")
+            taskStore.upsertStep(step.copy(outputSummary = "GitHub Actions verification pending"))
+        }
+        var result = if (prior == null) remote(workspace, task.taskId, command, files) else null
+        val missingWorkflow = result?.detail?.takeIf { it.startsWith("No checked-in GitHub Actions step") }
+        if (!step.requiresReview && missingWorkflow != null &&
+            checkpoints.none { it.contextSummary == "GitHub Actions workflow configuration" }
+        ) {
+            checkpointManager.createCheckpoint(task.taskId, step.stepId, workspace, files.toList(), "GitHub Actions workflow configuration")
+            val configured = execute(input.copy(compactContext = input.compactContext +
+                "\n$missingWorkflow Use this project's configuration and only the CI steps required by the task."))
+            if (configured.success && configured.modifiedFiles.isNotEmpty()) {
+                output = configured
+                files.addAll(configured.modifiedFiles)
+                checkpointManager.createCheckpoint(task.taskId, step.stepId, workspace, files.toList(), "GitHub Actions")
+                result = remote(workspace, task.taskId, command, files)
+            }
+        }
+        val failures = taskStore.listCheckpointsForTask(task.taskId).filter { it.stepId == step.stepId }
+            .mapNotNull { it.contextSummary.takeIf { value -> value.startsWith("GitHub Actions repair:") } }
+        val fingerprints = failures.map { it.substringAfter(':') }.toMutableSet()
+        repeat((2 - failures.size).coerceAtLeast(0)) {
+            val failed = result?.takeIf { it.phase == OffloadPhase.FAILED } ?: return@repeat
+            if (step.requiresReview) return StepExecutionOutput(false, failed.detail, remoteBlocked = true)
+            val failureLog = failed.detail.lineSequence().drop(1).joinToString("\n").trim()
+            val fingerprint = VerificationCache.sha256(failureLog.replace(Regex("[0-9]+"), "#").toByteArray())
+            if (failureLog.isBlank() || !fingerprints.add(fingerprint)) {
+                return StepExecutionOutput(false, failed.detail, remoteBlocked = true)
+            }
+            checkpointManager.createCheckpoint(task.taskId, step.stepId, workspace, files.toList(), "GitHub Actions repair:$fingerprint")
+            val repair = execute(input.copy(compactContext = input.compactContext +
+                "\nGitHub Actions failed at ${failed.head}. Fix the source cause without weakening tests.\n${failed.detail}"))
+            if (!repair.success || repair.modifiedFiles.isEmpty()) {
+                return StepExecutionOutput(false, failed.detail, remoteBlocked = true)
+            }
+            output = repair
+            files.addAll(repair.modifiedFiles)
+            checkpointManager.createCheckpoint(task.taskId, step.stepId, workspace, files.toList(), "GitHub Actions repair")
+            result = remote(workspace, task.taskId, command, files)
+            if (result?.head == failed.head && result?.phase == OffloadPhase.FAILED) {
+                return StepExecutionOutput(false, failed.detail, remoteBlocked = true)
+            }
+        }
+
+        val completed = result
+        if (prior == null && completed?.passed != true) {
+            return StepExecutionOutput(false, completed?.detail ?: "GitHub Actions verification is unavailable.", remoteBlocked = true)
+        }
+        val head = prior?.sourceRevision?.substringBefore('+') ?: completed?.head
+        val runId = prior?.runId ?: completed?.runId?.toString()
+        val digest = prior?.artifactPath ?: completed?.artifactDigest
+        val revision = currentRevision(workspace)
+        if (head == null || runId == null || GitRevision.readHeadCommit(workspace) != head) {
+            return StepExecutionOutput(false, "GitHub Actions evidence no longer matches this revision.", remoteBlocked = true)
+        }
+        val verifiedCommand = prior?.command ?: completed?.testCommand ?: command
+        val evidence = VerificationEvidenceEntity(
+            evidenceId = "offload:${step.stepId}:$head:${VerificationCache.sha256(command.toByteArray())}",
+            taskId = task.taskId, partId = step.partId, stepId = step.stepId,
+            evidenceType = if (completed?.buildPassed == true || prior?.evidenceType == "CI_BUILD_TEST") "CI_BUILD_TEST" else "CI_TEST",
+            command = verifiedCommand, exitCode = 0, reviewVerdict = "TEST_PASSED", sourceRevision = revision,
+            runId = runId, artifactPath = digest ?: "none", githubRepository = prior?.githubRepository ?: completed?.repository,
+            timestampMs = nowProvider(),
+        )
+        taskStore.insertVerificationEvidence(evidence)
+        val approved = if (step.requiresReview) {
+            val reviewed = execute(input.copy(compactContext = input.compactContext +
+                "\nGitHub Actions run #$runId passed `$verifiedCommand` on $head. Review the source diff only."))
+            if (!reviewed.success || !reviewed.reviewApproved) return reviewed
+            if (currentRevision(workspace) != revision) {
+                return StepExecutionOutput(false, "Source changed after CI verification.", remoteBlocked = true)
+            }
+            output = reviewed
+            evidence.copy(reviewVerdict = "REVIEW_APPROVED")
+        } else evidence
+        taskStore.insertVerificationEvidence(approved)
+        writeEvidenceRow(workspace, step.partId.orEmpty(), CompactEvidenceParser.commandScope(command), approved.compactCiRow())
+        return (output ?: StepExecutionOutput(true, approved.compactCiRow().formatOneLine()))
+            .copy(summary = approved.compactCiRow().formatOneLine(), modifiedFiles = files.toList())
     }
 
     private fun VerificationEvidenceEntity.compactCiRow() = CompactEvidenceRecord(
@@ -3922,7 +4054,7 @@ class AutonomousSupervisorEngine(
     private fun verifyStepOutput(step: TaskStepEntity, output: StepExecutionOutput, workspace: File): VerificationOutcome? {
         if (step.requiresReview && currentCiEvidence(step.taskId, listOf(step), workspace).isNotEmpty() &&
             output.testEvidence.none { !it.passedVerification() }) return null
-        if (step.requiresReview && output.reviewApproved && com.jarves.mh.runtime.BuildModePolicy.githubOnly &&
+        if (step.requiresReview && output.reviewApproved && BuildModePolicy.githubOnlyFor(workspace) &&
             verificationCommand(step, workspace).isNotBlank()
         ) return VerificationOutcome(false, VerificationMode.TEST_VERIFICATION, "Matching GitHub Actions test evidence is missing")
         val spec = output.verificationSpec ?: return null
@@ -3960,7 +4092,7 @@ class AutonomousSupervisorEngine(
                 artifactSha = ci?.artifactPath,
                 preVerifiedCiEvidence = ci != null && (test == null || test.passedVerification()),
             ),
-            writeReport = !com.jarves.mh.runtime.BuildModePolicy.githubOnly,
+            writeReport = !BuildModePolicy.githubOnlyFor(workspace),
         )
     }
 

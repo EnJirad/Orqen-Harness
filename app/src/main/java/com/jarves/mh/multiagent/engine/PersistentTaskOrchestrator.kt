@@ -91,6 +91,7 @@ data class StepExecutionOutput(
      * rather than a defect in the work. Such a rejection must not spawn repair rounds.
      */
     val reviewUnrepairable: Boolean = false,
+    val remoteBlocked: Boolean = false,
     val verificationSpec: VerificationSpec? = null,
     val spawnedFollowUpSteps: List<TaskStepEntity> = emptyList(),
     val toolEvidence: List<com.jarves.mh.runtime.ToolExecutionEvidence> = emptyList(),

@@ -172,6 +172,29 @@ class AppPreferences(private val context: Context) {
         get() = preferences.getBoolean("build_apk_on_github", false)
         set(value) { preferences.edit().putBoolean("build_apk_on_github", value).apply() }
 
+    var fullGitHubOffload: Boolean
+        get() = preferences.getBoolean("full_github_offload", false)
+        set(value) { preferences.edit().putBoolean("full_github_offload", value).apply() }
+
+    fun fullOffloadOverrides(): Map<String, Boolean> =
+        preferences.all.entries.mapNotNull { (key, value) ->
+            if (key.startsWith("full_offload_project_") && value is Boolean) {
+                key.removePrefix("full_offload_project_") to value
+            } else null
+        }.toMap()
+
+    fun fullOffloadOverride(projectId: String): Boolean? =
+        "full_offload_project_$projectId".let { key ->
+            if (preferences.contains(key)) preferences.getBoolean(key, false) else null
+        }
+
+    fun setFullOffloadOverride(projectId: String, value: Boolean?) {
+        val key = "full_offload_project_$projectId"
+        val editor = preferences.edit()
+        if (value == null) editor.remove(key) else editor.putBoolean(key, value)
+        editor.apply()
+    }
+
     /**
      * Device-level memory: remembers when an on-device Android build failed so this phone
      * automatically switches to GitHub Actions permanently for all future builds and tests.

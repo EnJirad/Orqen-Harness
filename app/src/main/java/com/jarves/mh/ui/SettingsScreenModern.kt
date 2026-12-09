@@ -139,7 +139,8 @@ fun SettingsScreen(
     onRemoveDevStack: (DevStack) -> Unit = {},
     onSetAutoInstallMissingTools: (Boolean) -> Unit = {},
     onSetKeepAliveInBackground: (Boolean) -> Unit = {},
-    onSetBuildApkOnGitHub: (Boolean) -> Unit = {},
+    onSetFullGitHubOffload: (Boolean) -> Unit = {},
+    onSetProjectFullOffload: (String, Boolean?) -> Unit = { _, _ -> },
     onInstallAgent: (AgentKind) -> Unit = {},
     onCheckAgentUpdates: () -> Unit = {},
     onUpdateAgent: (AgentKind) -> Unit = {},
@@ -730,25 +731,15 @@ fun SettingsScreen(
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isThaiRuntime) "บิลด์ APK บน GitHub" else "Build APK on GitHub",
+                                    text = "Full GitHub Offload",
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 13.sp,
                                 )
                                 Text(
                                     text = if (isThaiRuntime) {
-                                        if (com.jarves.mh.runtime.BuildModePolicy.deviceFallbackToGitHub) {
-                                            "เปิดอัตโนมัติ (จำค่าสำหรับเครื่องนี้): เคยบิลด์บนเครื่องไม่ผ่าน ระบบจึงย้ายไปรันเทสต์และบิลด์ APK บน GitHub Actions ถาวร (สร้าง Repo อัตโนมัติเมื่อเชื่อม GitHub)"
-                                        } else {
-                                            "เปิดไว้: เขียนโค้ดเสร็จแล้ว AI จะสร้าง gradle-build.yml และ push ให้เอง " +
-                                                "แล้วรันเทสต์และบิลด์บน GitHub Actions จากนั้นดึงไฟล์ APK มาให้ติดตั้งจากแชททีม AI"
-                                        }
+                                        "ให้ GitHub Actions รับผิดชอบการประมวลผล การทดสอบ และการ Build ทั้งหมด เพื่อลดการใช้ CPU, RAM, Battery และ Storage บนอุปกรณ์"
                                     } else {
-                                        if (com.jarves.mh.runtime.BuildModePolicy.deviceFallbackToGitHub) {
-                                            "Auto-enabled (remembered for this device): a previous on-device build failed, so all tests and APK builds now run exclusively on GitHub Actions."
-                                        } else {
-                                            "On: writes .github/workflows/gradle-build.yml, pushes it, tests & builds on GitHub " +
-                                                "Actions and pulls the APK back into the project for one-tap install."
-                                        }
+                                        "Run project processing, tests, and builds on GitHub Actions to reduce CPU, RAM, battery, and storage use."
                                     },
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -756,8 +747,22 @@ fun SettingsScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                             Switch(
-                                checked = state.buildApkOnGitHub,
-                                onCheckedChange = onSetBuildApkOnGitHub,
+                                checked = state.fullGitHubOffload,
+                                onCheckedChange = onSetFullGitHubOffload,
+                            )
+                        }
+                    }
+
+                    (state.activeTeamProject ?: state.activeProject)?.let { project ->
+                        val override = state.fullOffloadOverrides[project.id]
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(project.name, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { onSetProjectFullOffload(project.id, null) }, enabled = override != null) {
+                                Text(if (isThaiRuntime) "ใช้ค่าหลัก" else "Use global")
+                            }
+                            Switch(
+                                checked = override ?: state.fullGitHubOffload,
+                                onCheckedChange = { onSetProjectFullOffload(project.id, it) },
                             )
                         }
                     }
