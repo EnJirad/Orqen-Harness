@@ -63,3 +63,12 @@
 
 - **Local Gradle Executed:** No (strictly compliant with GitHub-only CI policy).
 - **Pending Commit & CI Run:** Staging and pushing Part 2 files to `origin/main` to verify `testOnlineDebugUnitTest` and `assembleOnlineDebug` on GitHub Actions.
+
+## Current assignment verification (plan-9917efea v1)
+
+- Assignment `asgn-8d2f07df-0` · Part `part-2` · Step `step-part-2-impl-6771a3`.
+- The existing Part 2 implementation is already on `main`: `667e827` wires project-chat history to one toolbar action in `CentralGroupChatScreen.kt` with English and Thai strings; `2ee0027` adds empty-session behavior and regression coverage in `ProjectChatSessionAndNavigationTest.kt`. No additional Android source changes were required.
+- [GitHub Actions run 48210256438](https://github.com/EnJirad/Orqen-Harness/actions/runs/48210256438) completed successfully for `2ee0027f0eed7eb4e68b4e096197af1326b86dd6`. The unit-test, APK assembly, and both upload steps succeeded. All tests and assembly ran on GitHub Actions.
+- Downloaded and verified test artifact `16239894102` against its published digest: 1,027 tests in 120 JUnit suites, zero failures, errors, or skips. `ProjectChatSessionAndNavigationTest` accounted for 27 tests.
+- Downloaded APK artifact `16240218612`, verified its archive SHA-256 against the Actions API, and checked the extracted APK contents. Workspace deliverable: `app/build/outputs/apk/debug/part2-app-online-debug.apk` (78,409,618 bytes; SHA-256 `b0c589556845625f6b57cc869e8a69577f75aef9566f2eef069ed2e42b18c639`). No device install or UI instrumentation was performed.
+- The outgoing local `main` history contains credential-like data in a tracked chat log. Do not publish that history as-is. Rotate the exposed credential and sanitize the unpublished history separately. Only the report is eligible for a clean fast-forward push; Android source and build inputs match the already published commit.
