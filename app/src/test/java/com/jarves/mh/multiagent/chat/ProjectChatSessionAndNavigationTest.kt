@@ -2543,4 +2543,141 @@ class ProjectChatSessionAndNavigationTest {
             )
         }
     }
+
+    @Test
+    fun freshProjectStartsWithEmptyHistoryAndListingDoesNotCreateSessionsOnDisk() {
+        val root = tempFolder.newFolder("sessions_fresh_empty_history")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+        val projectId = "proj-brand-new"
+
+        // 1. Listing history before initialization must return empty and write zero files.
+        assertTrue(store.listSessions(projectId).isEmpty())
+        assertTrue(store.getMessages(projectId, "nonexistent").isEmpty())
+        assertNull(store.switchChat(projectId, "nonexistent"))
+        assertNull(store.getTaskOwnerChatId(projectId, "T-NONE"))
+        assertTrue(store.getTaskOwners(projectId).isEmpty())
+        assertEquals(0, root.walkTopDown().filter { it.isFile }.count())
+
+        // 2. Initializing a fresh project prepares a ready activeChatId but keeps history empty and disk clean.
+        val initSnap = store.ensureInitialized(projectId, defaultTitle = "แชทใหม่", nowMillis = 1_000L)
+        assertTrue(initSnap.activeChatId.isNotBlank())
+        assertTrue(initSnap.sessions.isEmpty())
+        assertFalse(initSnap.hasHistory)
+        assertTrue(initSnap.activeMessages.isEmpty())
+        assertTrue(store.listSessions(projectId).isEmpty())
+        assertEquals(0, root.walkTopDown().filter { it.isFile }.count())
+
+        // 3. Clearing an already-empty fresh project must not materialize a phantom session.
+        val clearedSnap = store.clearChat(projectId, initSnap.activeChatId, nowMillis = 1_500L)
+        assertTrue(clearedSnap.sessions.isEmpty())
+        assertFalse(clearedSnap.hasHistory)
+        assertEquals(0, root.walkTopDown().filter { it.isFile }.count())
+
+        // 4. Restarting on a fresh project still reports empty history with zero disk files.
+        val restartedStore = ProjectChatSessionStore(sessionsRootDir = root)
+        val afterRestart = restartedStore.ensureInitialized(projectId, defaultTitle = "แชทใหม่", nowMillis = 2_000L)
+        assertTrue(afterRestart.sessions.isEmpty())
+        assertFalse(afterRestart.hasHistory)
+        assertTrue(restartedStore.listSessions(projectId).isEmpty())
+        assertEquals(0, root.walkTopDown().filter { it.isFile }.count())
+
+        // 5. Evicting in-memory cache before first message still materializes activeChatId cleanly as session #1.
+        val firstChatId = afterRestart.activeChatId
+        restartedStore.evictInMemoryCache(keepProjectId = null, keepChatId = null)
+        val firstAppend = restartedStore.appendMessage(
+            projectId = projectId,
+            chatId = firstChatId,
+            message = GroupChatMessage(
+                id = "fresh-m1",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "Start building chat history view",
+                timestamp = 3_000L,
+            ),
+        )
+        assertTrue(firstAppend.belongsToActiveChat)
+        assertEquals(firstChatId, firstAppend.activeChatId)
+        assertEquals(1, firstAppend.updatedSessions.size)
+        assertEquals("Start building chat history view", firstAppend.updatedSessions.first().title)
+
+        // 6. After restart, the first real conversation persists in history.
+        val reloaded = ProjectChatSessionStore(sessionsRootDir = root)
+        val reloadedSnap = reloaded.ensureInitialized(projectId)
+        assertTrue(reloadedSnap.hasHistory)
+        assertEquals(1, reloadedSnap.sessions.size)
+        assertEquals(firstChatId, reloadedSnap.activeChatId)
+        assertEquals(listOf("Start building chat history view"), reloadedSnap.activeMessages.map { it.text })
+    }
+
+    @Test
+    fun explicitNewChatOnFreshProjectCreatesSingleSessionAndPreservesCrossProjectHistoryOrder() {
+        val root = tempFolder.newFolder("sessions_fresh_explicit_new_chat")
+        val store = ProjectChatSessionStore(sessionsRootDir = root)
+
+        val projA = "proj-fresh-a"
+        val projB = "proj-fresh-b"
+
+        // Fresh Project A starts empty; explicitly tapping "New Chat" creates exactly 1 session (not 2).
+        val initA = store.ensureInitialized(projA, defaultTitle = "แชทใหม่", nowMillis = 1_000L)
+        assertTrue(initA.sessions.isEmpty())
+        val createdA = store.createNewChat(projA, title = "แชทใหม่", nowMillis = 2_000L)
+        assertNotEquals(initA.activeChatId, createdA.activeChatId)
+        assertEquals(1, createdA.sessions.size)
+        assertTrue(createdA.hasHistory)
+        assertTrue(createdA.activeMessages.isEmpty())
+
+        // Project B remains completely unaffected and still shows empty history.
+        assertTrue(store.listSessions(projB).isEmpty())
+        val initB = store.ensureInitialized(projB, nowMillis = 2_500L)
+        assertTrue(initB.sessions.isEmpty())
+        assertFalse(initB.hasHistory)
+
+        // Adding a message to chat 1 in Project A, then creating chat 2 and messaging chat 1 again sorts most recent first.
+        val chatA1 = createdA.activeChatId
+        store.appendMessage(
+            projectId = projA,
+            chatId = chatA1,
+            message = GroupChatMessage(
+                id = "a1-m1",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "Older chat topic",
+                timestamp = 3_000L,
+            ),
+        )
+        val chatA2 = store.createNewChat(projA, title = "แชทใหม่", nowMillis = 4_000L).activeChatId
+        store.appendMessage(
+            projectId = projA,
+            chatId = chatA2,
+            message = GroupChatMessage(
+                id = "a2-m1",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "Newer chat topic",
+                timestamp = 5_000L,
+            ),
+        )
+
+        val sessionsA = store.listSessions(projA)
+        assertEquals(listOf(chatA2, chatA1), sessionsA.map { it.chatId })
+        assertTrue(store.listSessions(projB).isEmpty())
+
+        // Continuing an older chat moves it to the top of the project's history list.
+        store.appendMessage(
+            projectId = projA,
+            chatId = chatA1,
+            message = GroupChatMessage(
+                id = "a1-m2",
+                senderSlot = null,
+                senderName = "En",
+                isUser = true,
+                text = "Follow-up in older chat",
+                timestamp = 6_000L,
+            ),
+        )
+        assertEquals(listOf(chatA1, chatA2), store.listSessions(projA).map { it.chatId })
+    }
 }

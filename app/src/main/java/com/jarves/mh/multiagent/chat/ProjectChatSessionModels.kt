@@ -111,7 +111,14 @@ data class ProjectChatSnapshot(
     val sessions: List<ProjectChatSession>,
     val activeChatId: String,
     val activeMessages: List<GroupChatMessage>,
-)
+) {
+    /**
+     * `false` for a fresh project that has no persisted chat history yet, so the history list
+     * renders an empty state without auto-creating a placeholder session.
+     */
+    val hasHistory: Boolean
+        get() = sessions.isNotEmpty()
+}
 
 /**
  * Result of persisting a message to a specific `(projectId, chatId)`.

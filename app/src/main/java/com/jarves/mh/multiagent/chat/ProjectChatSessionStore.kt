@@ -15,7 +15,10 @@ import java.util.UUID
  *
  * Guarantees:
  * - Every read and write is keyed strictly by `(projectId, chatId)`.
- * - First initialization automatically migrates legacy `.orqen_chat.json` messages into the initial chat session.
+ * - First initialization automatically migrates non-empty legacy `.orqen_chat.json` messages into the initial chat session.
+ * - Fresh projects with no saved history keep an empty session list (zero files written on disk) until a message
+ *   is persisted or the user explicitly creates a new chat.
+ * - Listing or inspecting history never auto-creates a session.
  * - Creating a new chat starts with an empty message list while preserving all previous chats on disk.
  * - Delayed replies routed to `(projectId, originChatId)` persist strictly to `originChatId` even after
  *   the user has switched to another chat or created a new chat.
@@ -30,6 +33,7 @@ class ProjectChatSessionStore(
         var activeChatId: String,
         val sessions: MutableList<ProjectChatSession>,
         val taskOwners: MutableMap<String, String> = LinkedHashMap(),
+        var defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
     )
 
     private val lock = Any()
@@ -42,8 +46,12 @@ class ProjectChatSessionStore(
         legacyTitle: String = ProjectChatSession.LEGACY_CHAT_TITLE,
         nowMillis: Long = System.currentTimeMillis(),
     ): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, defaultTitle, legacyTitle, nowMillis)
-        val activeMessages = loadMessagesLocked(projectId, state.activeChatId).toList()
+        val state = loadOrPrepareProjectIndexLocked(projectId, defaultTitle, legacyTitle)
+        val activeMessages = if (state.sessions.any { it.chatId == state.activeChatId }) {
+            loadMessagesLocked(projectId, state.activeChatId).toList()
+        } else {
+            emptyList()
+        }
         ProjectChatSnapshot(
             projectId = projectId,
             sessions = sortedSessionsLocked(state),
@@ -57,10 +65,14 @@ class ProjectChatSessionStore(
         title: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
         nowMillis: Long = System.currentTimeMillis(),
     ): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, title, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val state = loadOrPrepareProjectIndexLocked(projectId, title, ProjectChatSession.LEGACY_CHAT_TITLE)
         val cleanTitle = title.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
+        var candidateId = newChatId()
+        while (candidateId == state.activeChatId || state.sessions.any { it.chatId == candidateId }) {
+            candidateId = newChatId()
+        }
         val newSession = ProjectChatSession(
-            chatId = "chat-${UUID.randomUUID().toString().take(12)}",
+            chatId = candidateId,
             projectId = projectId,
             title = cleanTitle,
             createdAtMillis = nowMillis,
@@ -83,8 +95,10 @@ class ProjectChatSessionStore(
     }
 
     fun switchChat(projectId: String, chatId: String): ProjectChatSnapshot? = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
-        val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId } ?: return null
+        val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+            ?: return@synchronized null
+        val target = state.sessions.firstOrNull { it.chatId == chatId && it.projectId == projectId }
+            ?: return@synchronized null
         state.activeChatId = target.chatId
         persistIndexLocked(projectId, state)
         val messages = loadMessagesLocked(projectId, target.chatId).toList()
@@ -100,18 +114,20 @@ class ProjectChatSessionStore(
         projectId: String,
         defaultTitle: String = ProjectChatSession.DEFAULT_CHAT_TITLE,
     ): String = synchronized(lock) {
-        loadOrCreateProjectIndexLocked(projectId, defaultTitle, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis()).activeChatId
+        loadOrPrepareProjectIndexLocked(projectId, defaultTitle, ProjectChatSession.LEGACY_CHAT_TITLE).activeChatId
     }
 
     fun listSessions(projectId: String): List<ProjectChatSession> = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
+        val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+            ?: return@synchronized emptyList()
         sortedSessionsLocked(state)
     }
 
     fun getMessages(projectId: String, chatId: String): List<GroupChatMessage> = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, System.currentTimeMillis())
+        val state = loadExistingProjectIndexLocked(projectId, ProjectChatSession.LEGACY_CHAT_TITLE)
+            ?: return@synchronized emptyList()
         if (state.sessions.none { it.chatId == chatId && it.projectId == projectId }) {
-            return emptyList()
+            return@synchronized emptyList()
         }
         loadMessagesLocked(projectId, chatId).toList()
     }
@@ -133,11 +149,10 @@ class ProjectChatSessionStore(
         val cleanTask = taskId.trim()
         val cleanChat = chatId.trim()
         if (cleanProject.isBlank() || cleanTask.isBlank() || cleanChat.isBlank()) return@synchronized null
-        val state = loadOrCreateProjectIndexLocked(
+        val state = loadOrPrepareProjectIndexLocked(
             cleanProject,
             ProjectChatSession.DEFAULT_CHAT_TITLE,
             ProjectChatSession.LEGACY_CHAT_TITLE,
-            System.currentTimeMillis(),
         )
         val existing = state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
         if (existing != null && !overwrite) {
@@ -154,24 +169,20 @@ class ProjectChatSessionStore(
         val cleanProject = projectId.trim()
         val cleanTask = taskId?.trim().orEmpty()
         if (cleanProject.isBlank() || cleanTask.isBlank()) return@synchronized null
-        val state = loadOrCreateProjectIndexLocked(
+        val state = loadExistingProjectIndexLocked(
             cleanProject,
-            ProjectChatSession.DEFAULT_CHAT_TITLE,
             ProjectChatSession.LEGACY_CHAT_TITLE,
-            System.currentTimeMillis(),
-        )
+        ) ?: return@synchronized null
         state.taskOwners[cleanTask]?.trim()?.takeIf { it.isNotBlank() }
     }
 
     fun getTaskOwners(projectId: String): Map<String, String> = synchronized(lock) {
         val cleanProject = projectId.trim()
         if (cleanProject.isBlank()) return@synchronized emptyMap()
-        val state = loadOrCreateProjectIndexLocked(
+        val state = loadExistingProjectIndexLocked(
             cleanProject,
-            ProjectChatSession.DEFAULT_CHAT_TITLE,
             ProjectChatSession.LEGACY_CHAT_TITLE,
-            System.currentTimeMillis(),
-        )
+        ) ?: return@synchronized emptyMap()
         LinkedHashMap(state.taskOwners)
     }
 
@@ -181,7 +192,12 @@ class ProjectChatSessionStore(
         message: GroupChatMessage,
         nowMillis: Long = message.timestamp,
     ): AppendChatMessageResult = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val state = loadOrPrepareProjectIndexLocked(
+            projectId,
+            ProjectChatSession.DEFAULT_CHAT_TITLE,
+            ProjectChatSession.LEGACY_CHAT_TITLE,
+        )
+        val activeWasEphemeral = state.sessions.none { it.chatId == state.activeChatId }
         val existingIdx = state.sessions.indexOfFirst { it.chatId == chatId && it.projectId == projectId }
         val currentSession = if (existingIdx >= 0) {
             state.sessions[existingIdx]
@@ -189,12 +205,15 @@ class ProjectChatSessionStore(
             val recovered = ProjectChatSession(
                 chatId = chatId,
                 projectId = projectId,
-                title = ProjectChatSession.DEFAULT_CHAT_TITLE,
+                title = state.defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
                 createdAtMillis = nowMillis,
                 updatedAtMillis = nowMillis,
             )
             state.sessions.add(recovered)
             recovered
+        }
+        if (activeWasEphemeral) {
+            state.activeChatId = chatId
         }
 
         val list = loadMessagesLocked(projectId, chatId)
@@ -236,12 +255,16 @@ class ProjectChatSessionStore(
     }
 
     fun clearChat(projectId: String, chatId: String, nowMillis: Long = System.currentTimeMillis()): ProjectChatSnapshot = synchronized(lock) {
-        val state = loadOrCreateProjectIndexLocked(projectId, ProjectChatSession.DEFAULT_CHAT_TITLE, ProjectChatSession.LEGACY_CHAT_TITLE, nowMillis)
+        val state = loadOrPrepareProjectIndexLocked(
+            projectId,
+            ProjectChatSession.DEFAULT_CHAT_TITLE,
+            ProjectChatSession.LEGACY_CHAT_TITLE,
+        )
         val key = ProjectChatSessionKey(projectId, chatId)
         messagesCache[key] = mutableListOf()
-        persistMessagesLocked(projectId, chatId, emptyList())
         val idx = state.sessions.indexOfFirst { it.chatId == chatId }
         if (idx >= 0) {
+            persistMessagesLocked(projectId, chatId, emptyList())
             state.sessions[idx] = state.sessions[idx].copy(
                 messageCount = 0,
                 lastMessagePreview = "",
@@ -249,7 +272,7 @@ class ProjectChatSessionStore(
             )
             persistIndexLocked(projectId, state)
         }
-        val activeMessages = if (state.activeChatId == chatId) {
+        val activeMessages = if (state.activeChatId == chatId || state.sessions.none { it.chatId == state.activeChatId }) {
             emptyList()
         } else {
             loadMessagesLocked(projectId, state.activeChatId).toList()
@@ -280,19 +303,19 @@ class ProjectChatSessionStore(
         inactiveKeys.forEach { messagesCache.remove(it) }
     }
 
-    private fun loadOrCreateProjectIndexLocked(
+    private fun newChatId(): String = "chat-${UUID.randomUUID().toString().take(12)}"
+
+    private fun loadExistingProjectIndexLocked(
         projectId: String,
-        defaultTitle: String,
         legacyTitle: String,
-        nowMillis: Long,
-    ): ProjectIndexState {
+    ): ProjectIndexState? {
         indexCache[projectId]?.let { return it }
 
         val indexFile = indexFileLocked(projectId, createDir = false)
         if (indexFile.isFile) {
             val parsed = parseIndexFile(projectId, indexFile)
-            if (parsed != null && parsed.sessions.isNotEmpty()) {
-                if (parsed.sessions.none { it.chatId == parsed.activeChatId }) {
+            if (parsed != null && (parsed.sessions.isNotEmpty() || parsed.taskOwners.isNotEmpty())) {
+                if (parsed.sessions.isNotEmpty() && parsed.sessions.none { it.chatId == parsed.activeChatId }) {
                     parsed.activeChatId = parsed.sessions.first().chatId
                 }
                 indexCache[projectId] = parsed
@@ -300,40 +323,31 @@ class ProjectChatSessionStore(
             }
         }
 
-        // First initialization for this project: migrate legacy `.orqen_chat.json` if present.
+        // First initialization for this project: migrate legacy `.orqen_chat.json` only if it contains messages.
         val legacyFile = runCatching { legacyChatFileProvider(projectId) }.getOrNull()
         val legacyMessages = if (legacyFile != null && legacyFile.isFile) {
             parseMessagesJson(legacyFile)
         } else {
             emptyList()
         }
-
-        val initialSession = if (legacyMessages.isNotEmpty()) {
-            val firstUserMsg = legacyMessages.firstOrNull { it.isUser }
-            val lastMsg = legacyMessages.last()
-            val resolvedTitle = firstUserMsg?.let {
-                ProjectChatSession.deriveTitleFromUserMessage(it.text, fallback = legacyTitle)
-            } ?: legacyTitle
-            ProjectChatSession(
-                chatId = ProjectChatSession.LEGACY_CHAT_ID,
-                projectId = projectId,
-                title = resolvedTitle,
-                createdAtMillis = legacyMessages.first().timestamp,
-                updatedAtMillis = lastMsg.timestamp,
-                messageCount = legacyMessages.size,
-                lastMessagePreview = ProjectChatSession.derivePreview(lastMsg.text),
-            )
-        } else {
-            ProjectChatSession(
-                chatId = "chat-${UUID.randomUUID().toString().take(12)}",
-                projectId = projectId,
-                title = defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE },
-                createdAtMillis = nowMillis,
-                updatedAtMillis = nowMillis,
-                messageCount = 0,
-                lastMessagePreview = "",
-            )
+        if (legacyMessages.isEmpty()) {
+            return null
         }
+
+        val firstUserMsg = legacyMessages.firstOrNull { it.isUser }
+        val lastMsg = legacyMessages.last()
+        val resolvedTitle = firstUserMsg?.let {
+            ProjectChatSession.deriveTitleFromUserMessage(it.text, fallback = legacyTitle)
+        } ?: legacyTitle
+        val initialSession = ProjectChatSession(
+            chatId = ProjectChatSession.LEGACY_CHAT_ID,
+            projectId = projectId,
+            title = resolvedTitle,
+            createdAtMillis = legacyMessages.first().timestamp,
+            updatedAtMillis = lastMsg.timestamp,
+            messageCount = legacyMessages.size,
+            lastMessagePreview = ProjectChatSession.derivePreview(lastMsg.text),
+        )
 
         val created = ProjectIndexState(
             activeChatId = initialSession.chatId,
@@ -346,6 +360,30 @@ class ProjectChatSessionStore(
         persistMessagesLocked(projectId, initialSession.chatId, trimmedLegacy)
         persistIndexLocked(projectId, created)
         return created
+    }
+
+    private fun loadOrPrepareProjectIndexLocked(
+        projectId: String,
+        defaultTitle: String,
+        legacyTitle: String,
+    ): ProjectIndexState {
+        val cleanDefault = defaultTitle.trim().ifBlank { ProjectChatSession.DEFAULT_CHAT_TITLE }
+        loadExistingProjectIndexLocked(projectId, legacyTitle)?.let { existing ->
+            if (existing.sessions.isEmpty() && cleanDefault != ProjectChatSession.DEFAULT_CHAT_TITLE) {
+                existing.defaultTitle = cleanDefault
+            }
+            return existing
+        }
+
+        // Fresh project with no saved chats or legacy messages: prepare an in-memory active chat ID
+        // without creating a phantom history session or writing files to disk.
+        val fresh = ProjectIndexState(
+            activeChatId = newChatId(),
+            sessions = mutableListOf(),
+            defaultTitle = cleanDefault,
+        )
+        indexCache[projectId] = fresh
+        return fresh
     }
 
     private fun loadMessagesLocked(projectId: String, chatId: String): MutableList<GroupChatMessage> {
@@ -473,9 +511,6 @@ class ProjectChatSessionStore(
                 lastMessagePreview = obj.optString("lastMessagePreview"),
             )
         }
-        if (sessions.isEmpty()) return null
-        val resolvedActive = activeChatId.takeIf { id -> sessions.any { it.chatId == id } }
-            ?: sessions.first().chatId
         val taskOwners = LinkedHashMap<String, String>()
         root.optJSONObject("taskOwners")?.let { ownersObj ->
             val keys = ownersObj.keys()
@@ -486,6 +521,12 @@ class ProjectChatSessionStore(
                     taskOwners[tid] = cid
                 }
             }
+        }
+        if (sessions.isEmpty() && taskOwners.isEmpty()) return null
+        val resolvedActive = if (sessions.isNotEmpty()) {
+            activeChatId.takeIf { id -> sessions.any { it.chatId == id } } ?: sessions.first().chatId
+        } else {
+            activeChatId.ifBlank { newChatId() }
         }
         ProjectIndexState(activeChatId = resolvedActive, sessions = sessions, taskOwners = taskOwners)
     }.getOrNull()
