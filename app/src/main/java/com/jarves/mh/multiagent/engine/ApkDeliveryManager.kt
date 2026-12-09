@@ -1,6 +1,5 @@
 package com.jarves.mh.multiagent.engine
 
-import com.jarves.mh.multiagent.persistence.WorkspacePathValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -12,25 +11,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipInputStream
 
 /**
- * Pure domain lifecycle stage for post-push GitHub Actions APK build & local download delivery.
- * Mirrors the UI delivery phases cleanly without depending on Android/Compose UI classes.
+ * Pure domain lifecycle stage for post-push GitHub Actions CI verification and
+ * browser-based APK artifact delivery.
+ *
+ * Strictly metadata-only: never downloads ZIP archives, never extracts APKs locally,
+ * never tracks in-app download progress, and never installs APKs from the build flow.
  */
 enum class ApkDeliveryStatus {
     IDLE,
     WAITING_FOR_BUILD,
     BUILDING,
-    DOWNLOADING,
-    READY_TO_INSTALL,
+    RESOLVING_ARTIFACT,
+    ARTIFACT_READY,
     FAILED,
 }
 
@@ -63,8 +60,12 @@ data class GitHubArtifactInfo(
     val artifactId: Long,
     val name: String,
     val sizeInBytes: Long,
-    val archiveDownloadUrl: String,
+    val archiveDownloadUrl: String = "",
+    val workflowRunId: Long? = null,
+    val workflowRunHeadSha: String? = null,
     val expired: Boolean = false,
+    val createdAt: String = "",
+    val expiresAt: String = "",
 )
 
 data class ApkDeliveryConfig(
@@ -74,7 +75,6 @@ data class ApkDeliveryConfig(
     val workflowFileOrName: String = "android-build.yml",
     val preferredArtifactName: String = DEFAULT_ARTIFACT_NAME,
     val githubToken: String? = null,
-    val downloadsDir: File,
     val pollIntervalMs: Long = 10_000L,
     val maxWaitMs: Long = 20 * 60_000L,
     val apiBaseUrl: String = "https://api.github.com",
@@ -86,13 +86,16 @@ data class ApkDeliveryConfig(
 
 data class ApkDeliveryState(
     val status: ApkDeliveryStatus = ApkDeliveryStatus.IDLE,
+    val repoSlug: String? = null,
     val workflowName: String = "android-build",
     val artifactName: String = ApkDeliveryConfig.DEFAULT_ARTIFACT_NAME,
+    val artifactId: Long? = null,
     val runId: String? = null,
     val commitSha: String? = null,
-    val localApkPath: String? = null,
+    val artifactDownloadUrl: String? = null,
+    val workflowRunUrl: String? = null,
     val fileSizeBytes: Long = 0L,
-    val downloadProgress: Float? = null,
+    val requiresBrowserLoginNote: Boolean = true,
     val statusDetail: String? = null,
     val errorMessage: String? = null,
     val updatedAtMs: Long = System.currentTimeMillis(),
@@ -101,20 +104,20 @@ data class ApkDeliveryState(
 data class ApkDeliveryResult(
     val success: Boolean,
     val state: ApkDeliveryState,
-    val apkFile: File? = null,
+    val artifactDownloadUrl: String? = state.artifactDownloadUrl,
+    val workflowRunUrl: String? = state.workflowRunUrl,
+    val artifactId: Long? = state.artifactId,
+    val runId: Long? = state.runId?.toLongOrNull(),
+    val commitSha: String? = state.commitSha,
 )
 
 /**
- * Pure HTTP transport abstraction so unit tests can verify polling, artifact download,
- * zip extraction, error handling, and security guards deterministically without live network.
+ * Pure JSON metadata HTTP transport abstraction so unit tests can verify CI polling,
+ * strict Commit-SHA matching, artifact metadata selection, and token-free URL construction
+ * deterministically without live network or binary ZIP downloads.
  */
 interface ApkDeliveryHttpClient {
     suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse
-    suspend fun downloadStream(
-        url: String,
-        bearerToken: String?,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
-    ): HttpBinaryResponse
 }
 
 data class HttpJsonResponse(
@@ -122,15 +125,9 @@ data class HttpJsonResponse(
     val body: String,
 )
 
-data class HttpBinaryResponse(
-    val statusCode: Int,
-    val bytes: ByteArray,
-    val contentLength: Long = bytes.size.toLong(),
-)
-
 /**
- * Default [HttpURLConnection]-based GitHub REST transport running strictly on [Dispatchers.IO].
- * Follows GitHub's artifact redirect cleanly without forwarding the Authorization header to third-party blob hosts.
+ * Default [HttpURLConnection]-based GitHub REST metadata client running strictly on [Dispatchers.IO].
+ * Fetches workflow run and artifact metadata JSON only; never downloads binary artifact archives.
  */
 class DefaultGitHubApkHttpClient(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -159,232 +156,215 @@ class DefaultGitHubApkHttpClient(
             conn.disconnect()
         }
     }
-
-    override suspend fun downloadStream(
-        url: String,
-        bearerToken: String?,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
-    ): HttpBinaryResponse = withContext(ioDispatcher) {
-        var currentUrl = url
-        var redirects = 0
-        var includeAuth = true
-        while (redirects <= 5) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = false
-                connectTimeout = connectTimeoutMs
-                readTimeout = readTimeoutMs
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "ORQEN-Android-Client")
-                if (includeAuth && !bearerToken.isNullOrBlank()) {
-                    setRequestProperty("Authorization", "Bearer $bearerToken")
-                }
-            }
-            try {
-                val code = conn.responseCode
-                if (code in setOf(301, 302, 303, 307, 308)) {
-                    val location = conn.getHeaderField("Location")
-                        ?: return@withContext HttpBinaryResponse(code, ByteArray(0), 0L)
-                    // Never leak GitHub Bearer token to Azure/S3 signed blob redirect URLs
-                    includeAuth = URL(location).host.equals(URL(currentUrl).host, ignoreCase = true)
-                    currentUrl = location
-                    redirects++
-                    continue
-                }
-                if (code !in 200..299) {
-                    return@withContext HttpBinaryResponse(code, ByteArray(0), 0L)
-                }
-                val total = conn.contentLengthLong
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var downloaded = 0L
-                BufferedInputStream(conn.inputStream).use { input ->
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        out.write(buf, 0, read)
-                        downloaded += read
-                        onProgress(downloaded, total)
-                    }
-                }
-                val data = out.toByteArray()
-                return@withContext HttpBinaryResponse(code, data, data.size.toLong())
-            } finally {
-                conn.disconnect()
-            }
-        }
-        HttpBinaryResponse(508, ByteArray(0), 0L)
-    }
 }
 
 /**
- * Post-push GitHub Actions APK Build Watcher & Local Downloader.
+ * Native Kotlin post-push GitHub Actions CI Watcher & Artifact Metadata Resolver.
  *
  * Lifecycle:
- *   push -> WAITING_FOR_BUILD -> BUILDING -> DOWNLOADING -> READY_TO_INSTALL (or FAILED)
+ *   push -> WAITING_FOR_BUILD -> BUILDING -> RESOLVING_ARTIFACT -> ARTIFACT_READY (or FAILED)
  *
- * Security & Reliability Guarantees:
- * - Runs all network & disk I/O off the Main thread via [ioDispatcher].
- * - Validates ZIP entries against Zip-Slip / path traversal before writing to [downloadsDir].
- * - Verifies APK magic header (`PK`) and non-empty payload before marking READY_TO_INSTALL.
- * - Uses atomic temp-file rename so partially downloaded APKs are never exposed for installation.
- * - Never embeds or logs authentication tokens in state messages.
+ * Performance & Security Guarantees:
+ * - Pure Native Kotlin logic — zero LLM calls and zero AI tokens while waiting for CI or building URLs.
+ * - Strictly matches workflow runs and artifacts against the pushed Commit SHA (never falls back to stale runs).
+ * - Never downloads ZIP archives, never extracts APKs, never stores local APK files for in-app installation.
+ * - Constructs token-free GitHub web browser URLs (`https://github.com/{owner}/{repo}/actions/runs/{runId}/artifacts/{artifactId}`)
+ *   supporting GitHub browser login for private repositories.
+ * - Deduplicates repeated resolution calls for an already-verified `(repo, commitSha)` pair.
  */
 class ApkDeliveryManager(
     private val httpClient: ApkDeliveryHttpClient = DefaultGitHubApkHttpClient(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
 ) {
     private val _state = MutableStateFlow(ApkDeliveryState())
     val state: StateFlow<ApkDeliveryState> = _state.asStateFlow()
 
+    @Volatile
+    private var lastResolvedKey: String? = null
+
     fun reset() {
+        lastResolvedKey = null
         _state.value = ApkDeliveryState(updatedAtMs = nowProvider())
     }
 
     /**
-     * Waits for the GitHub Actions run matching [config.commitSha] to complete, downloads the APK
-     * artifact archive, safely extracts the `.apk` into [config.downloadsDir], and publishes live
-     * [ApkDeliveryState] transitions throughout.
+     * Waits for the GitHub Actions run strictly matching [config.commitSha] to succeed, inspects
+     * artifact metadata via GitHub REST API, and publishes a token-free browser download URL
+     * without downloading or extracting any ZIP archive.
      */
-    suspend fun awaitBuildAndDownloadApk(config: ApkDeliveryConfig): ApkDeliveryResult {
+    suspend fun awaitBuildAndResolveArtifact(config: ApkDeliveryConfig): ApkDeliveryResult {
         val startedAt = nowProvider()
         val workflowDisplay = config.workflowFileOrName.removeSuffix(".yml").removeSuffix(".yaml")
+            .ifBlank { "android-build" }
+        val cleanSha = config.commitSha.trim()
+
+        if (!isValidCommitSha(cleanSha)) {
+            return fail(
+                reason = "ไม่พบ Commit SHA ที่ถูกต้องสำหรับการตรวจสอบ GitHub Actions Artifact",
+                workflowDisplay = workflowDisplay,
+                config = config,
+            )
+        }
+        if (!isSafeRepoSegment(config.repo.owner) || !isSafeRepoSegment(config.repo.repo)) {
+            return fail(
+                reason = "ข้อมูล GitHub repository ไม่ถูกต้อง (${config.repo.slug})",
+                workflowDisplay = workflowDisplay,
+                config = config,
+            )
+        }
+
+        // Idempotency guard: if this exact (repo, commitSha) already resolved cleanly, return immediately
+        // without re-polling GitHub Actions or duplicating delivery work.
+        val resolutionKey = "${config.repo.slug.lowercase()}@${cleanSha.lowercase()}"
+        val current = _state.value
+        if (lastResolvedKey == resolutionKey &&
+            current.status == ApkDeliveryStatus.ARTIFACT_READY &&
+            isSafeTokenFreeGitHubUrl(current.artifactDownloadUrl, config.githubToken)
+        ) {
+            return ApkDeliveryResult(success = true, state = current)
+        }
+
         updateState(
             ApkDeliveryState(
                 status = ApkDeliveryStatus.WAITING_FOR_BUILD,
+                repoSlug = config.repo.slug,
                 workflowName = workflowDisplay,
                 artifactName = config.preferredArtifactName,
-                commitSha = config.commitSha.take(12).ifBlank { null },
-                statusDetail = "กำลังรอ GitHub Actions รับงานบิ้ว APK สำหรับ commit ${config.commitSha.take(7)}",
+                commitSha = cleanSha.take(12),
+                statusDetail = "กำลังรอ GitHub Actions รับงานบิ้ว APK สำหรับ commit ${cleanSha.take(7)}",
                 updatedAtMs = startedAt,
             ),
         )
 
         try {
-            // Phase 1: Poll workflow runs until matching run reaches completed
-            val completedRun = pollUntilRunCompleted(config, startedAt, workflowDisplay)
-                ?: return fail("หมดเวลารอบิ้ว APK บน GitHub Actions (เกิน ${config.maxWaitMs / 60_000L} นาที)", workflowDisplay, config)
+            // Phase 1: Poll workflow runs until a run strictly matching commitSha reaches completed
+            val completedRun = pollUntilRunCompleted(config, cleanSha, startedAt, workflowDisplay)
+                ?: return fail(
+                    reason = "หมดเวลารอบิ้ว APK บน GitHub Actions (เกิน ${config.maxWaitMs / 60_000L} นาที)",
+                    workflowDisplay = workflowDisplay,
+                    config = config,
+                )
+
+            val safeRunUrl = buildWorkflowRunBrowserUrl(config.repo, completedRun.runId)
 
             if (completedRun.isTerminalFailure) {
                 return fail(
-                    "GitHub Actions build #${completedRun.runId} ไม่สำเร็จ (${completedRun.conclusion ?: "unknown"})",
-                    workflowDisplay,
-                    config,
+                    reason = "GitHub Actions build #${completedRun.runId} ไม่สำเร็จ (${completedRun.conclusion ?: "unknown"})",
+                    workflowDisplay = workflowDisplay,
+                    config = config,
                     runId = completedRun.runId.toString(),
+                    workflowRunUrl = safeRunUrl,
                 )
             }
 
-            // Phase 2: Resolve APK artifact metadata
+            // Phase 2: Resolve APK artifact metadata ONLY (zero ZIP download / extraction)
             updateState(
                 _state.value.copy(
-                    status = ApkDeliveryStatus.DOWNLOADING,
+                    status = ApkDeliveryStatus.RESOLVING_ARTIFACT,
+                    repoSlug = config.repo.slug,
+                    workflowName = completedRun.workflowName.ifBlank { workflowDisplay },
                     runId = completedRun.runId.toString(),
-                    downloadProgress = 0.05f,
-                    statusDetail = "บิ้วสำเร็จแล้ว กำลังค้นหาไฟล์ APK artifact (${config.preferredArtifactName})",
+                    workflowRunUrl = safeRunUrl,
+                    statusDetail = "บิ้วสำเร็จแล้ว กำลังตรวจสอบลิงก์ APK Artifact (${config.preferredArtifactName})",
                     updatedAtMs = nowProvider(),
                 ),
             )
 
-            val artifact = findApkArtifact(config, completedRun.runId)
-                ?: return fail(
-                    "ไม่พบไฟล์ APK artifact '${config.preferredArtifactName}' ใน GitHub Actions run #${completedRun.runId}",
-                    workflowDisplay,
-                    config,
-                    runId = completedRun.runId.toString(),
-                )
-
-            if (artifact.expired) {
-                return fail(
-                    "ไฟล์ APK artifact '${artifact.name}' หมดอายุแล้วบน GitHub Actions",
-                    workflowDisplay,
-                    config,
-                    runId = completedRun.runId.toString(),
-                )
-            }
-
-            // Phase 3: Download ZIP archive with progress reporting
-            val binary = httpClient.downloadStream(
-                url = artifact.archiveDownloadUrl,
-                bearerToken = config.githubToken,
-            ) { downloaded, total ->
-                val effectiveTotal = if (total > 0L) total else artifact.sizeInBytes
-                val progress = if (effectiveTotal > 0L) {
-                    (downloaded.toFloat() / effectiveTotal.toFloat()).coerceIn(0.05f, 0.95f)
-                } else null
-                updateState(
-                    _state.value.copy(
-                        status = ApkDeliveryStatus.DOWNLOADING,
-                        artifactName = artifact.name,
-                        runId = completedRun.runId.toString(),
-                        downloadProgress = progress,
-                        statusDetail = "กำลังดาวน์โหลด APK ลงเครื่อง (${formatBytes(downloaded)})",
-                        updatedAtMs = nowProvider(),
-                    ),
-                )
-            }
-
-            if (binary.statusCode !in 200..299 || binary.bytes.isEmpty()) {
-                return fail(
-                    "ดาวน์โหลด APK artifact ไม่สำเร็จ (HTTP ${binary.statusCode})",
-                    workflowDisplay,
-                    config,
-                    runId = completedRun.runId.toString(),
-                )
-            }
-
-            // Phase 4: Safely extract & validate APK file into local downloadsDir
-            val extractedFile = withContext(ioDispatcher) {
-                extractApkSafely(
-                    archiveBytes = binary.bytes,
-                    downloadsDir = config.downloadsDir,
-                    runId = completedRun.runId,
-                    commitSha = config.commitSha,
-                )
-            } ?: return fail(
-                "ไม่พบไฟล์ .apk ที่ถูกต้องภายใน artifact archive หรือตรวจพบเส้นทางไฟล์ไม่ปลอดภัย",
-                workflowDisplay,
-                config,
-                runId = completedRun.runId.toString(),
+            val artifacts = fetchRunArtifacts(config, completedRun.runId)
+            val artifact = selectMatchingApkArtifact(
+                artifacts = artifacts,
+                preferredName = config.preferredArtifactName,
+                expectedRunId = completedRun.runId,
+                expectedCommitSha = cleanSha,
             )
+            if (artifact == null) {
+                val hasOnlyExpired = artifacts.any {
+                    it.expired && (
+                        it.name.equals(config.preferredArtifactName, ignoreCase = true) ||
+                            it.name.contains("apk", ignoreCase = true)
+                        )
+                }
+                val reason = if (hasOnlyExpired) {
+                    "ไฟล์ APK artifact '${config.preferredArtifactName}' หมดอายุแล้วบน GitHub Actions (Run #${completedRun.runId})"
+                } else {
+                    "ไม่พบไฟล์ APK artifact ที่ตรงกับ commit ${cleanSha.take(7)} ใน GitHub Actions run #${completedRun.runId}"
+                }
+                return fail(
+                    reason = reason,
+                    workflowDisplay = workflowDisplay,
+                    config = config,
+                    runId = completedRun.runId.toString(),
+                    workflowRunUrl = safeRunUrl,
+                )
+            }
+
+            val artifactBrowserUrl = buildArtifactBrowserUrl(
+                repo = config.repo,
+                runId = completedRun.runId,
+                artifactId = artifact.artifactId,
+            )
+            if (!isSafeTokenFreeGitHubUrl(artifactBrowserUrl, config.githubToken) ||
+                !isSafeTokenFreeGitHubUrl(safeRunUrl, config.githubToken)
+            ) {
+                return fail(
+                    reason = "ไม่สามารถสร้างลิงก์ GitHub Artifact ที่ปลอดภัยได้ (ตรวจพบ URL ไม่ปลอดภัย)",
+                    workflowDisplay = workflowDisplay,
+                    config = config,
+                    runId = completedRun.runId.toString(),
+                )
+            }
 
             val readyState = ApkDeliveryState(
-                status = ApkDeliveryStatus.READY_TO_INSTALL,
-                workflowName = workflowDisplay,
+                status = ApkDeliveryStatus.ARTIFACT_READY,
+                repoSlug = config.repo.slug,
+                workflowName = completedRun.workflowName.ifBlank { workflowDisplay },
                 artifactName = artifact.name,
+                artifactId = artifact.artifactId,
                 runId = completedRun.runId.toString(),
-                commitSha = config.commitSha.take(12).ifBlank { null },
-                localApkPath = extractedFile.canonicalPath,
-                fileSizeBytes = extractedFile.length(),
-                downloadProgress = 1.0f,
-                statusDetail = "ดาวน์โหลด APK ลงเครื่องเรียบร้อยแล้ว พร้อมกดติดตั้งได้ทันที",
+                commitSha = cleanSha.take(12),
+                artifactDownloadUrl = artifactBrowserUrl,
+                workflowRunUrl = safeRunUrl,
+                fileSizeBytes = artifact.sizeInBytes,
+                requiresBrowserLoginNote = true,
+                statusDetail = "พบ APK Artifact บน GitHub Actions แล้ว พร้อมเปิดหน้าดาวน์โหลดผ่านเบราว์เซอร์",
                 errorMessage = null,
                 updatedAtMs = nowProvider(),
             )
+            lastResolvedKey = resolutionKey
             updateState(readyState)
-            return ApkDeliveryResult(success = true, state = readyState, apkFile = extractedFile)
+            return ApkDeliveryResult(success = true, state = readyState)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (err: Throwable) {
-            val safeMsg = (err.message ?: err.javaClass.simpleName)
-                .let { msg -> if (!config.githubToken.isNullOrBlank()) msg.replace(config.githubToken, "***") else msg }
-            return fail("เกิดข้อผิดพลาดระหว่างรอ/ดาวน์โหลด APK: $safeMsg", workflowDisplay, config)
+            val safeMsg = redactToken(err.message ?: err.javaClass.simpleName, config.githubToken)
+            return fail("เกิดข้อผิดพลาดระหว่างตรวจสอบ GitHub Actions Artifact: $safeMsg", workflowDisplay, config)
         }
     }
 
     private suspend fun pollUntilRunCompleted(
         config: ApkDeliveryConfig,
+        commitSha: String,
         startedAt: Long,
         workflowDisplay: String,
     ): GitHubWorkflowRunInfo? {
-        val runsUrl = buildRunsUrl(config)
+        var useRepoWideFallback = config.workflowFileOrName.isBlank()
         while (true) {
             currentCoroutineContext().ensureActive()
-            val resp = httpClient.getJson(runsUrl, config.githubToken)
+            val runsUrl = if (useRepoWideFallback) {
+                buildRepoRunsUrl(config.copy(commitSha = commitSha))
+            } else {
+                buildRunsUrl(config.copy(commitSha = commitSha))
+            }
+            var resp = httpClient.getJson(runsUrl, config.githubToken)
+            if (!useRepoWideFallback && resp.statusCode == 404) {
+                useRepoWideFallback = true
+                resp = httpClient.getJson(buildRepoRunsUrl(config.copy(commitSha = commitSha)), config.githubToken)
+            }
+
             if (resp.statusCode in 200..299) {
                 val runs = parseWorkflowRuns(resp.body)
-                val matched = selectMatchingRun(runs, config.commitSha)
+                val matched = selectMatchingRun(runs, commitSha)
                 if (matched != null) {
                     if (matched.isCompleted) {
                         return matched
@@ -397,8 +377,10 @@ class ApkDeliveryManager(
                     updateState(
                         _state.value.copy(
                             status = phase,
+                            repoSlug = config.repo.slug,
                             workflowName = matched.workflowName.ifBlank { workflowDisplay },
                             runId = matched.runId.toString(),
+                            workflowRunUrl = buildWorkflowRunBrowserUrl(config.repo, matched.runId),
                             statusDetail = if (phase == ApkDeliveryStatus.BUILDING) {
                                 "กำลังบิ้ว APK บน GitHub Actions (Run #${matched.runId})"
                             } else {
@@ -419,14 +401,12 @@ class ApkDeliveryManager(
         }
     }
 
-    private suspend fun findApkArtifact(config: ApkDeliveryConfig, runId: Long): GitHubArtifactInfo? {
+    private suspend fun fetchRunArtifacts(config: ApkDeliveryConfig, runId: Long): List<GitHubArtifactInfo> {
         val base = config.apiBaseUrl.trimEnd('/')
         val url = "$base/repos/${config.repo.owner}/${config.repo.repo}/actions/runs/$runId/artifacts"
         val resp = httpClient.getJson(url, config.githubToken)
-        if (resp.statusCode !in 200..299) return null
-        val artifacts = parseArtifacts(resp.body)
-        return artifacts.firstOrNull { it.name.equals(config.preferredArtifactName, ignoreCase = true) }
-            ?: artifacts.firstOrNull { it.name.contains("apk", ignoreCase = true) }
+        if (resp.statusCode !in 200..299) return emptyList()
+        return parseArtifacts(resp.body)
     }
 
     private fun fail(
@@ -434,19 +414,25 @@ class ApkDeliveryManager(
         workflowDisplay: String,
         config: ApkDeliveryConfig,
         runId: String? = _state.value.runId,
+        workflowRunUrl: String? = _state.value.workflowRunUrl,
     ): ApkDeliveryResult {
+        val safeReason = redactToken(reason, config.githubToken)
+        val safeRunUrl = workflowRunUrl?.takeIf { isSafeTokenFreeGitHubUrl(it, config.githubToken) }
         val failedState = ApkDeliveryState(
             status = ApkDeliveryStatus.FAILED,
+            repoSlug = config.repo.slug,
             workflowName = workflowDisplay,
             artifactName = config.preferredArtifactName,
             runId = runId,
-            commitSha = config.commitSha.take(12).ifBlank { null },
+            commitSha = config.commitSha.trim().take(12).ifBlank { null },
+            artifactDownloadUrl = null,
+            workflowRunUrl = safeRunUrl,
             statusDetail = null,
-            errorMessage = reason,
+            errorMessage = safeReason,
             updatedAtMs = nowProvider(),
         )
         updateState(failedState)
-        return ApkDeliveryResult(success = false, state = failedState, apkFile = null)
+        return ApkDeliveryResult(success = false, state = failedState)
     }
 
     private fun updateState(next: ApkDeliveryState) {
@@ -455,10 +441,90 @@ class ApkDeliveryManager(
 
     companion object {
         private val HTTPS_REPO_REGEX = Regex("""github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$""")
+        private val HEX_COMMIT_SHA_REGEX = Regex("""^[0-9a-fA-F]{7,40}$""")
+        private val REPO_SEGMENT_REGEX = Regex("""^[A-Za-z0-9_.-]+$""")
+        private val TOKEN_SUBSTRING_REGEX = Regex(
+            """(?i)(ghp_[A-Za-z0-9_]+|gho_[A-Za-z0-9_]+|ghu_[A-Za-z0-9_]+|ghs_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|access_token=|token=|x-access-token)""",
+        )
+
+        fun isValidCommitSha(sha: String?): Boolean {
+            val clean = sha?.trim().orEmpty()
+            return clean.isNotEmpty() && HEX_COMMIT_SHA_REGEX.matches(clean)
+        }
+
+        fun commitShaMatches(candidateSha: String?, expectedSha: String?): Boolean {
+            val cand = candidateSha?.trim()?.lowercase().orEmpty()
+            val exp = expectedSha?.trim()?.lowercase().orEmpty()
+            if (!isValidCommitSha(cand) || !isValidCommitSha(exp)) return false
+            return cand == exp || cand.startsWith(exp) || exp.startsWith(cand)
+        }
+
+        fun isSafeRepoSegment(segment: String?): Boolean {
+            val clean = segment?.trim().orEmpty()
+            return clean.isNotEmpty() &&
+                clean != "." &&
+                clean != ".." &&
+                REPO_SEGMENT_REGEX.matches(clean)
+        }
 
         /**
-         * Parses `owner` and `repo` from HTTPS or SSH GitHub remote URLs.
+         * Builds the canonical token-free GitHub web browser URL for a specific workflow artifact:
+         * `https://github.com/{owner}/{repo}/actions/runs/{runId}/artifacts/{artifactId}`
+         *
+         * Supports public and private repositories alike: GitHub automatically prompts the user
+         * to sign in in their browser if authentication is required, without ever embedding a token.
          */
+        fun buildArtifactBrowserUrl(
+            repo: GitHubRepoCoordinates,
+            runId: Long,
+            artifactId: Long,
+        ): String? {
+            if (!isSafeRepoSegment(repo.owner) || !isSafeRepoSegment(repo.repo)) return null
+            if (runId <= 0L || artifactId <= 0L) return null
+            return "https://github.com/${repo.owner}/${repo.repo}/actions/runs/$runId/artifacts/$artifactId"
+        }
+
+        /**
+         * Builds the canonical token-free GitHub web browser URL for the workflow run's artifacts section:
+         * `https://github.com/{owner}/{repo}/actions/runs/{runId}#artifacts`
+         */
+        fun buildWorkflowRunBrowserUrl(
+            repo: GitHubRepoCoordinates,
+            runId: Long,
+        ): String? {
+            if (!isSafeRepoSegment(repo.owner) || !isSafeRepoSegment(repo.repo)) return null
+            if (runId <= 0L) return null
+            return "https://github.com/${repo.owner}/${repo.repo}/actions/runs/$runId#artifacts"
+        }
+
+        /**
+         * Validates that [url] is an HTTPS `github.com` browser URL with zero embedded credentials,
+         * query parameters, or GitHub token substrings.
+         */
+        fun isSafeTokenFreeGitHubUrl(url: String?, secretToken: String? = null): Boolean {
+            val raw = url?.trim().orEmpty()
+            if (raw.isEmpty()) return false
+            if (raw.any { it.isWhitespace() }) return false
+            if (!secretToken.isNullOrBlank() && raw.contains(secretToken)) return false
+            if (TOKEN_SUBSTRING_REGEX.containsMatchIn(raw)) return false
+            val parsed = runCatching { URL(raw) }.getOrNull() ?: return false
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+            if (!parsed.host.equals("github.com", ignoreCase = true)) return false
+            if (!parsed.userInfo.isNullOrBlank()) return false
+            if (!parsed.query.isNullOrBlank()) return false
+            val path = parsed.path.orEmpty()
+            if (!path.contains("/actions/runs/")) return false
+            return true
+        }
+
+        fun redactToken(message: String, secretToken: String?): String {
+            var cleaned = message
+            if (!secretToken.isNullOrBlank()) {
+                cleaned = cleaned.replace(secretToken, "***")
+            }
+            return cleaned.replace(TOKEN_SUBSTRING_REGEX, "***")
+        }
+
         /**
          * Reads the workspace's own git remote and resolves it to GitHub coordinates.
          *
@@ -551,6 +617,19 @@ class ApkDeliveryManager(
             return "$base/repos/${config.repo.owner}/${config.repo.repo}/actions/workflows/$wf/runs?$query"
         }
 
+        fun buildRepoRunsUrl(config: ApkDeliveryConfig): String {
+            val base = config.apiBaseUrl.trimEnd('/')
+            val query = buildString {
+                append("per_page=10")
+                if (config.commitSha.isNotBlank()) {
+                    append("&head_sha=${config.commitSha.trim()}")
+                } else if (config.branch.isNotBlank()) {
+                    append("&branch=${config.branch.trim()}")
+                }
+            }
+            return "$base/repos/${config.repo.owner}/${config.repo.repo}/actions/runs?$query"
+        }
+
         fun parseWorkflowRuns(jsonText: String): List<GitHubWorkflowRunInfo> {
             val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return emptyList()
             val arr = root.optJSONArray("workflow_runs") ?: return emptyList()
@@ -575,14 +654,16 @@ class ApkDeliveryManager(
             }
         }
 
+        /**
+         * Strictly selects the newest workflow run whose `headSha` matches [commitSha].
+         * Fails closed (returns `null`) if [commitSha] is invalid or no run matches — never falls
+         * back to an older/unrelated commit's run.
+         */
         fun selectMatchingRun(runs: List<GitHubWorkflowRunInfo>, commitSha: String): GitHubWorkflowRunInfo? {
-            if (runs.isEmpty()) return null
-            val cleanSha = commitSha.trim()
-            if (cleanSha.isNotBlank()) {
-                runs.firstOrNull { it.headSha.equals(cleanSha, ignoreCase = true) || it.headSha.startsWith(cleanSha, ignoreCase = true) }
-                    ?.let { return it }
-            }
-            return runs.firstOrNull()
+            if (runs.isEmpty() || !isValidCommitSha(commitSha)) return null
+            return runs
+                .filter { commitShaMatches(it.headSha, commitSha) }
+                .maxByOrNull { it.runId }
         }
 
         fun parseArtifacts(jsonText: String): List<GitHubArtifactInfo> {
@@ -592,15 +673,22 @@ class ApkDeliveryManager(
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optLong("id", -1L)
-                    val downloadUrl = o.optString("archive_download_url", "")
-                    if (id <= 0L || downloadUrl.isBlank()) continue
+                    val name = o.optString("name", "").trim()
+                    if (id <= 0L || name.isBlank()) continue
+                    val workflowRunObj = o.optJSONObject("workflow_run")
+                    val wfRunId = workflowRunObj?.optLong("id", -1L)?.takeIf { it > 0L }
+                    val wfHeadSha = workflowRunObj?.optString("head_sha", "")?.trim()?.takeIf { it.isNotBlank() }
                     add(
                         GitHubArtifactInfo(
                             artifactId = id,
-                            name = o.optString("name", ""),
+                            name = name,
                             sizeInBytes = o.optLong("size_in_bytes", 0L),
-                            archiveDownloadUrl = downloadUrl,
+                            archiveDownloadUrl = o.optString("archive_download_url", ""),
+                            workflowRunId = wfRunId,
+                            workflowRunHeadSha = wfHeadSha,
                             expired = o.optBoolean("expired", false),
+                            createdAt = o.optString("created_at", ""),
+                            expiresAt = o.optString("expires_at", ""),
                         ),
                     )
                 }
@@ -608,97 +696,29 @@ class ApkDeliveryManager(
         }
 
         /**
-         * Safely extracts the first valid `.apk` entry from a GitHub Actions artifact ZIP archive
-         * into [downloadsDir], blocking Zip-Slip directory traversal and validating APK magic bytes.
+         * Selects the non-expired APK artifact strictly bound to [expectedRunId] and [expectedCommitSha]
+         * (when those metadata fields are present on the GitHub artifact record).
          */
-        fun extractApkSafely(
-            archiveBytes: ByteArray,
-            downloadsDir: File,
-            runId: Long,
-            commitSha: String,
-        ): File? {
-            if (archiveBytes.size < 4) return null
-            downloadsDir.mkdirs()
-            val canonicalDownloadsDir = downloadsDir.canonicalFile
-
-            ZipInputStream(archiveBytes.inputStream()).use { zis ->
-                while (true) {
-                    val entry = zis.nextEntry ?: break
-                    val rawName = entry.name.replace('\\', '/')
-                    // Security: strictly reject Zip-Slip traversal or absolute paths
-                    if (entry.isDirectory || rawName.startsWith("/") || rawName.contains("..")) {
-                        zis.closeEntry()
-                        continue
-                    }
-                    if (!rawName.endsWith(".apk", ignoreCase = true)) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val baseName = rawName.substringAfterLast('/')
-                        .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                        .ifBlank { "app-debug.apk" }
-                    val shortSha = commitSha.trim().take(7).replace(Regex("[^A-Za-z0-9]"), "")
-                    val outputName = if (shortSha.isNotBlank()) {
-                        "${baseName.removeSuffix(".apk")}_${shortSha}_run${runId}.apk"
-                    } else {
-                        "${baseName.removeSuffix(".apk")}_run${runId}.apk"
-                    }
-
-                    if (!WorkspacePathValidator.isPathInsideRoot(canonicalDownloadsDir, outputName)) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val finalFile = File(canonicalDownloadsDir, outputName)
-                    val tempFile = File(canonicalDownloadsDir, "$outputName.downloading.tmp")
-                    val bytesWritten = copyStreamToFile(zis, tempFile)
-                    zis.closeEntry()
-
-                    if (bytesWritten < 4L || !hasZipPkHeader(tempFile)) {
-                        tempFile.delete()
-                        return null
-                    }
-                    if (finalFile.exists()) finalFile.delete()
-                    if (!tempFile.renameTo(finalFile)) {
-                        tempFile.copyTo(finalFile, overwrite = true)
-                        tempFile.delete()
-                    }
-                    return finalFile
-                }
+        fun selectMatchingApkArtifact(
+            artifacts: List<GitHubArtifactInfo>,
+            preferredName: String,
+            expectedRunId: Long,
+            expectedCommitSha: String,
+        ): GitHubArtifactInfo? {
+            if (artifacts.isEmpty() || expectedRunId <= 0L || !isValidCommitSha(expectedCommitSha)) return null
+            val eligible = artifacts.filter { art ->
+                !art.expired &&
+                    art.artifactId > 0L &&
+                    (art.workflowRunId == null || art.workflowRunId == expectedRunId) &&
+                    (art.workflowRunHeadSha == null || commitShaMatches(art.workflowRunHeadSha, expectedCommitSha))
             }
-            return null
-        }
-
-        private fun copyStreamToFile(input: InputStream, dest: File): Long {
-            var total = 0L
-            val buf = ByteArray(16 * 1024)
-            FileOutputStream(dest).use { out ->
-                while (true) {
-                    val read = input.read(buf)
-                    if (read < 0) break
-                    out.write(buf, 0, read)
-                    total += read
-                }
-                out.fd.sync()
-            }
-            return total
-        }
-
-        private fun hasZipPkHeader(file: File): Boolean {
-            if (!file.isFile || file.length() < 4L) return false
-            val header = ByteArray(2)
-            file.inputStream().use { input ->
-                if (input.read(header) < 2) return false
-            }
-            return header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
-        }
-
-        private fun formatBytes(bytes: Long): String {
-            if (bytes < 1024L) return "$bytes B"
-            val kb = bytes / 1024.0
-            if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
-            return String.format(java.util.Locale.US, "%.1f MB", kb / 1024.0)
+            if (eligible.isEmpty()) return null
+            return eligible
+                .filter { it.name.equals(preferredName, ignoreCase = true) }
+                .maxByOrNull { it.artifactId }
+                ?: eligible
+                    .filter { it.name.contains("apk", ignoreCase = true) }
+                    .maxByOrNull { it.artifactId }
         }
     }
 }

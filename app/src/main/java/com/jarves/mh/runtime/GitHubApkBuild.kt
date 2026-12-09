@@ -9,14 +9,14 @@ import java.io.File
  *
  * Flow when the "Build APK on GitHub" switch is on:
  *  1. write `.github/workflows/gradle-build.yml` with the correct Gradle task for this project,
- *  2. commit + push that file,
+ *  2. commit + push that file and capture the exact pushed Commit SHA,
  *  3. `gh workflow run` to start the build,
- *  4. poll `gh run list` until the run finishes,
- *  5. `gh run download` the APK artifact and copy it into the project's `apk/` folder so the
- *     team chat can offer it as an install button, exactly like a local build.
+ *  4. poll `gh run list` until the workflow run strictly matching the pushed Commit SHA finishes,
+ *  5. inspect artifact metadata via `gh api` (without downloading ZIPs or extracting APKs locally)
+ *     and return a token-free GitHub browser URL so the user can open the Artifact download page.
  *
- * Every external command goes through [Shell], which the caller wires to the PRoot runtime, so
- * this file stays free of Android dependencies and easy to reason about.
+ * Every external command goes through [GitHubApkShell], which the caller wires to the PRoot runtime,
+ * so this file stays free of Android dependencies and easy to reason about.
  */
 object GitHubActionsWorkflow {
     const val RELATIVE_PATH = ".github/workflows/gradle-build.yml"
@@ -132,19 +132,33 @@ fun interface GitHubApkShell {
     fun run(workspace: File, guestWorkspacePath: String, script: String): Pair<Int, String>
 }
 
-/** Result of a GitHub Actions build attempt. */
+/**
+ * Result of a GitHub Actions APK build & metadata resolution attempt.
+ *
+ * Strictly browser-delivery based: never downloads ZIP archives or stores local APK files on device.
+ */
 data class GitHubApkBuildResult(
-    val apkFile: File? = null,
-    val error: String? = null,
+    val artifactDownloadUrl: String? = null,
+    val artifactId: Long? = null,
+    val artifactName: String? = null,
+    val artifactSizeBytes: Long = 0L,
+    val runId: Long? = null,
+    val commitSha: String? = null,
     val runUrl: String? = null,
+    val failureLogExcerpt: String? = null,
+    val error: String? = null,
     val requiresGitHubAuth: Boolean = false,
     val createdRepositorySlug: String? = null,
-)
+) {
+    val isSuccess: Boolean
+        get() = error == null && !artifactDownloadUrl.isNullOrBlank()
+}
 
 class GitHubApkBuildService(
     private val shell: GitHubApkShell,
     private val pollIntervalMs: Long = 15_000L,
     private val maxWaitMs: Long = 25 * 60 * 1000L,
+    private val initialDelayMs: Long = 6_000L,
     private val githubAuthProfile: com.jarves.mh.multiagent.git.GitHubCliAuthProfile =
         com.jarves.mh.multiagent.git.GitHubCliAuthProfile.forGuestProot(),
 ) {
@@ -317,7 +331,13 @@ class GitHubApkBuildService(
             repo
         }
 
-        onProgress("Starting GitHub Actions run")
+        val pushedSha = resolvePushedCommitSha(workspace, sanitizedOut)
+            ?: return GitHubApkBuildResult(
+                error = "Could not determine pushed commit SHA after git push; refusing to match an unverified workflow run.",
+                createdRepositorySlug = createdSlug,
+            )
+
+        onProgress("Starting GitHub Actions run for commit ${pushedSha.take(7)}")
         var ref = branch
         var dispatch = shell.run(
             workspace,
@@ -345,13 +365,23 @@ class GitHubApkBuildService(
         }
         if (dispatch.first != 0) {
             return GitHubApkBuildResult(
+                commitSha = pushedSha,
                 error = "gh workflow run failed: ${dispatch.second.takeLast(600)}",
+                createdRepositorySlug = createdSlug,
             )
         }
 
-        // Give GitHub a moment to register the queued run before polling, otherwise the first
-        // `gh run list` can still return the previous finished run.
-        delay(6_000L)
+        // Give GitHub a moment to register the queued run before polling.
+        if (initialDelayMs > 0L) {
+            delay(initialDelayMs)
+        }
+
+        val repoCoords = com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseGitHubRepoSlug(effectiveRepo)
+            ?: return GitHubApkBuildResult(
+                commitSha = pushedSha,
+                error = "Invalid GitHub repository slug: $effectiveRepo",
+                createdRepositorySlug = createdSlug,
+            )
 
         val startedAt = System.currentTimeMillis()
         while (System.currentTimeMillis() - startedAt < maxWaitMs) {
@@ -359,31 +389,64 @@ class GitHubApkBuildService(
                 workspace,
                 GUEST_WORKSPACE,
                 "gh run list --repo $effectiveRepo --workflow ${GitHubActionsWorkflow.WORKFLOW_NAME} " +
-                    "--branch '$ref' --limit 1 --json databaseId,status,conclusion,url",
+                    "--branch '$ref' --limit 10 --json databaseId,status,conclusion,url,headSha",
             )
-            val run = parseFirstRun(listed.second)
+            val run = parseMatchingRun(listed.second, pushedSha)
             if (run == null) {
                 delay(pollIntervalMs)
                 continue
             }
-            val status = run.second
-            val conclusion = run.third
+            val safeRunUrl = com.jarves.mh.multiagent.engine.ApkDeliveryManager
+                .buildWorkflowRunBrowserUrl(repoCoords, run.runId)
             when {
-                status.equals("completed", ignoreCase = true) -> {
-                    if (!conclusion.equals("success", ignoreCase = true)) {
+                run.status.equals("completed", ignoreCase = true) -> {
+                    if (!run.conclusion.equals("success", ignoreCase = true)) {
+                        val failedLog = shell.run(
+                            workspace,
+                            GUEST_WORKSPACE,
+                            "gh run view ${run.runId} --repo $effectiveRepo --log-failed",
+                        )
+                        val feedback = if (failedLog.second.isNotBlank()) {
+                            com.jarves.mh.multiagent.engine.CiBuildFailureFeedbackExtractor
+                                .extract(failedLog.second)
+                                .conciseSummary
+                        } else {
+                            null
+                        }
+                        val errSummary = buildString {
+                            append("GitHub Actions run #${run.runId} finished with: ${run.conclusion.ifBlank { "unknown" }}")
+                            if (!feedback.isNullOrBlank()) {
+                                append("\n")
+                                append(feedback)
+                            }
+                        }
                         return GitHubApkBuildResult(
-                            error = "GitHub Actions run finished with: $conclusion",
-                            runUrl = run.fourth,
+                            runId = run.runId,
+                            commitSha = pushedSha,
+                            runUrl = safeRunUrl,
+                            failureLogExcerpt = feedback,
+                            error = errSummary,
+                            createdRepositorySlug = createdSlug,
                         )
                     }
-                    return downloadApk(workspace, effectiveRepo, run.first, run.fourth, onProgress)
-                        .copy(createdRepositorySlug = createdSlug)
+                    return resolveArtifactMetadata(
+                        workspace = workspace,
+                        repoCoords = repoCoords,
+                        runId = run.runId,
+                        commitSha = pushedSha,
+                        runUrl = safeRunUrl,
+                        onProgress = onProgress,
+                    ).copy(createdRepositorySlug = createdSlug)
                 }
-                else -> onProgress("GitHub Actions: $status")
+                else -> onProgress("GitHub Actions (Run #${run.runId}): ${run.status}")
             }
             delay(pollIntervalMs)
         }
-        return GitHubApkBuildResult(error = "Timed out waiting for the GitHub build")
+        return GitHubApkBuildResult(
+            commitSha = pushedSha,
+            error = "Timed out waiting for GitHub Actions run matching commit ${pushedSha.take(7)}",
+            createdRepositorySlug = createdSlug,
+        )
     }
 
     /**
@@ -415,38 +478,83 @@ class GitHubApkBuildService(
         }
     }
 
-    private suspend fun downloadApk(
+    /**
+     * Resolves APK artifact metadata via GitHub REST API (`gh api`) for [runId] strictly matching
+     * [commitSha], and constructs a token-free browser download URL without downloading ZIPs or
+     * writing any local APK file.
+     */
+    private fun resolveArtifactMetadata(
         workspace: File,
-        repo: String,
-        runId: String,
+        repoCoords: com.jarves.mh.multiagent.engine.GitHubRepoCoordinates,
+        runId: Long,
+        commitSha: String,
         runUrl: String?,
         onProgress: (String) -> Unit,
     ): GitHubApkBuildResult {
-        val downloadDir = File(workspace, "build/gh-artifact").apply { deleteRecursively(); mkdirs() }
-        onProgress("Downloading APK artifact")
-        val download = shell.run(
+        onProgress("Resolving GitHub Actions APK artifact metadata (Run #$runId)")
+        val apiRes = shell.run(
             workspace,
             GUEST_WORKSPACE,
-            "gh run download $runId --repo $repo --name ${GitHubActionsWorkflow.ARTIFACT_NAME} " +
-                "--dir build/gh-artifact",
+            "gh api repos/${repoCoords.slug}/actions/runs/$runId/artifacts",
         )
-        if (download.first != 0) {
+        if (apiRes.first != 0) {
             return GitHubApkBuildResult(
-                error = "gh run download failed: ${download.second.takeLast(600)}",
+                runId = runId,
+                commitSha = commitSha,
                 runUrl = runUrl,
+                error = "Failed to query artifact metadata for run #$runId: ${apiRes.second.takeLast(400)}",
             )
         }
-        val apk = downloadDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) && it.length() > 0L }
-            .maxByOrNull { it.length() }
-            ?: return GitHubApkBuildResult(error = "No APK inside the downloaded artifact", runUrl = runUrl)
+        val artifacts = com.jarves.mh.multiagent.engine.ApkDeliveryManager.parseArtifacts(apiRes.second)
+        val matched = com.jarves.mh.multiagent.engine.ApkDeliveryManager.selectMatchingApkArtifact(
+            artifacts = artifacts,
+            preferredName = GitHubActionsWorkflow.ARTIFACT_NAME,
+            expectedRunId = runId,
+            expectedCommitSha = commitSha,
+        ) ?: return GitHubApkBuildResult(
+            runId = runId,
+            commitSha = commitSha,
+            runUrl = runUrl,
+            error = "No valid non-expired APK artifact matched commit ${commitSha.take(7)} in run #$runId",
+        )
 
-        val published = File(workspace, "apk").apply { mkdirs() }
-            .resolve("${workspace.name}-github-debug.apk")
-        runCatching { apk.copyTo(published, overwrite = true) }
-            .onFailure { return GitHubApkBuildResult(error = "Cannot store APK: ${it.message}", runUrl = runUrl) }
-        onProgress("APK downloaded (${published.length() / 1024} KB)")
-        return GitHubApkBuildResult(apkFile = published, runUrl = runUrl)
+        val browserUrl = com.jarves.mh.multiagent.engine.ApkDeliveryManager.buildArtifactBrowserUrl(
+            repo = repoCoords,
+            runId = runId,
+            artifactId = matched.artifactId,
+        )
+        if (!com.jarves.mh.multiagent.engine.ApkDeliveryManager.isSafeTokenFreeGitHubUrl(browserUrl)) {
+            return GitHubApkBuildResult(
+                runId = runId,
+                commitSha = commitSha,
+                runUrl = runUrl,
+                error = "Failed to construct a safe token-free GitHub Artifact browser URL",
+            )
+        }
+
+        onProgress("APK artifact ready: ${matched.name} ($browserUrl)")
+        return GitHubApkBuildResult(
+            artifactDownloadUrl = browserUrl,
+            artifactId = matched.artifactId,
+            artifactName = matched.name,
+            artifactSizeBytes = matched.sizeInBytes,
+            runId = runId,
+            commitSha = commitSha,
+            runUrl = runUrl,
+        )
+    }
+
+    private fun resolvePushedCommitSha(workspace: File, pushOutput: String): String? {
+        val fromMarker = pushOutput.lineSequence()
+            .firstOrNull { it.startsWith("ORQEN_PUSHED_SHA=") }
+            ?.removePrefix("ORQEN_PUSHED_SHA=")
+            ?.trim()
+        if (com.jarves.mh.multiagent.engine.ApkDeliveryManager.isValidCommitSha(fromMarker)) {
+            return fromMarker
+        }
+        val revParse = shell.run(workspace, GUEST_WORKSPACE, "git rev-parse HEAD")
+        val candidate = revParse.second.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
+        return candidate?.takeIf { com.jarves.mh.multiagent.engine.ApkDeliveryManager.isValidCommitSha(it) }
     }
 
     /** `owner/repo` from the workspace's effective git push remote, or null when this is not a GitHub clone. */
@@ -466,27 +574,40 @@ class GitHubApkBuildService(
         return "main"
     }
 
-    private fun parseFirstRun(output: String): Quadruple? {
+    private fun parseMatchingRun(output: String, expectedCommitSha: String): ParsedGhRun? {
         val start = output.indexOf('[')
         val end = output.lastIndexOf(']')
         if (start < 0 || end <= start) return null
         val array = runCatching { JSONArray(output.substring(start, end + 1)) }.getOrNull() ?: return null
-        if (array.length() == 0) return null
-        val run = array.optJSONObject(0) ?: return null
-        val id = run.opt("databaseId")?.toString()?.takeIf { it.isNotBlank() } ?: return null
-        return Quadruple(
-            id,
-            run.optString("status"),
-            run.optString("conclusion"),
-            run.optString("url").takeIf { it.isNotBlank() },
-        )
+        val matching = buildList {
+            for (i in 0 until array.length()) {
+                val run = array.optJSONObject(i) ?: continue
+                val id = run.optLong("databaseId", -1L)
+                val headSha = run.optString("headSha", "").trim()
+                if (id <= 0L) continue
+                if (!com.jarves.mh.multiagent.engine.ApkDeliveryManager.commitShaMatches(headSha, expectedCommitSha)) {
+                    continue
+                }
+                add(
+                    ParsedGhRun(
+                        runId = id,
+                        status = run.optString("status"),
+                        conclusion = run.optString("conclusion"),
+                        headSha = headSha,
+                        url = run.optString("url").takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
+        }
+        return matching.maxByOrNull { it.runId }
     }
 
-    private data class Quadruple(
-        val first: String,
-        val second: String,
-        val third: String,
-        val fourth: String?,
+    private data class ParsedGhRun(
+        val runId: Long,
+        val status: String,
+        val conclusion: String,
+        val headSha: String,
+        val url: String?,
     )
 
     data class RepoProvisionResult(

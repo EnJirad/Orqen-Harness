@@ -129,7 +129,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import com.jarves.mh.multiagent.ui.waitForBuildAndDownloadApk
+import com.jarves.mh.multiagent.ui.waitForBuildAndResolveArtifact
 import com.jarves.mh.multiagent.ui.toUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
@@ -468,6 +468,8 @@ data class AppUiState(
     val androidBuildFinishedAtMillis: Long? = null,
     val androidBuildApkPath: String? = null,
     val androidBuildApkSizeBytes: Long? = null,
+    val androidBuildArtifactUrl: String? = null,
+    val androidBuildRunUrl: String? = null,
     val androidBuildRecentDurationsMillis: List<Long> = emptyList(),
     val androidApkInfo: AndroidApkInfo? = null,
     val androidHealthChecks: List<AndroidHealthCheck> = emptyList(),
@@ -521,6 +523,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun plural(@PluralsRes id: Int, count: Int, vararg args: Any): String =
         AppStrings.context(getApplication()).resources.getQuantityString(id, count, *args)
     private data class FolderMetadata(val modifiedAtMillis: Long, val childCount: Int)
+    private data class AndroidBuildOutcome(
+        val apkFile: File? = null,
+        val artifactDownloadUrl: String? = null,
+        val workflowRunUrl: String? = null,
+        val artifactSizeBytes: Long? = null,
+    )
 
     private val vault = ApiKeyVault(application)
     private val preferences = AppPreferences(application)
@@ -2748,6 +2756,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 androidBuildFinishedAtMillis = null,
                 androidBuildApkPath = null,
                 androidBuildApkSizeBytes = null,
+                androidBuildArtifactUrl = null,
+                androidBuildRunUrl = null,
                 toastMessage = null,
             )
         }
@@ -2782,17 +2792,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 },
                             )
                         }
-                        val ciApk = ciResult.apkFile
-                            ?: error(
+                        if (!ciResult.isSuccess) {
+                            error(
                                 ciResult.error ?: (
                                     "GitHub Actions build failed. 'Build APK on GitHub' is enabled, so the " +
                                         "on-device toolchain was not used. Check the Actions log, then retry " +
                                         "or turn the setting off to build locally."
                                     ),
                             )
+                        }
                         finalExitCode = 0
-                        finalOutput = "Built on GitHub Actions"
-                        return@runCatching ciApk
+                        finalOutput = "Built on GitHub Actions: ${ciResult.artifactDownloadUrl}"
+                        return@runCatching AndroidBuildOutcome(
+                            artifactDownloadUrl = ciResult.artifactDownloadUrl,
+                            workflowRunUrl = ciResult.runUrl,
+                            artifactSizeBytes = ciResult.artifactSizeBytes.takeIf { it > 0L },
+                        )
                     }
                     val installed = installer.installedRuntime()
                     installer.ensureArm64NdkAndCmakeShims(installed.rootfs)
@@ -2925,29 +2940,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             failureReason = localDiag,
                             isTeamFlow = false,
                         )
-                        if (fallback.apkFile != null) {
+                        if (fallback.isSuccess) {
                             finalExitCode = 0
-                            finalOutput = "Local build failed; switched device permanently to GitHub Actions and built APK remotely."
-                            return@runCatching fallback.apkFile
+                            finalOutput = "Local build failed; switched device permanently to GitHub Actions and resolved APK artifact link: ${fallback.artifactDownloadUrl}"
+                            return@runCatching AndroidBuildOutcome(
+                                artifactDownloadUrl = fallback.artifactDownloadUrl,
+                                workflowRunUrl = fallback.runUrl,
+                                artifactSizeBytes = fallback.artifactSizeBytes.takeIf { it > 0L },
+                            )
                         }
                         error(fallback.error ?: localDiag)
                     }
                     check(exitCode == 0) {
                         diagnoseAndroidBuildFailure(buildOutput, exitCode)
                     }
-                    if (task == "clean") null else {
+                    if (task == "clean") AndroidBuildOutcome() else {
                         _state.update { it.copy(androidBuildStage = AndroidBuildStage.FINDING_APK, androidBuildMessage = str(R.string.an_finding_apk)) }
                         val builtApk = findDebugApk(workspace) ?: error(str(R.string.an_no_debug_apk_found))
-                        publishCanonicalDebugApk(workspace, builtApk)
+                        AndroidBuildOutcome(apkFile = publishCanonicalDebugApk(workspace, builtApk))
                     }
-                }.onSuccess { apk ->
-                    val shouldInstallAndRun = apk != null && action == AndroidAction.BUILD_AND_RUN
-                    val message = if (apk == null) str(R.string.an_project_cleaned) else str(R.string.an_debug_apk_built)
+                }.onSuccess { outcome ->
+                    val apk = outcome.apkFile
+                    val hasRemoteArtifact = !outcome.artifactDownloadUrl.isNullOrBlank()
+                    val shouldInstallAndRun = apk != null && !hasRemoteArtifact && action == AndroidAction.BUILD_AND_RUN
+                    val message = when {
+                        hasRemoteArtifact -> if (isThaiUiLanguage()) {
+                            "บิลด์ APK บน GitHub Actions เสร็จสมบูรณ์ — เปิดหน้าดาวน์โหลด APK ผ่านเบราว์เซอร์ได้ทันที"
+                        } else {
+                            "APK built on GitHub Actions — open the Artifact download page in browser"
+                        }
+                        apk == null -> str(R.string.an_project_cleaned)
+                        else -> str(R.string.an_debug_apk_built)
+                    }
                     val buildCompletedAt = System.currentTimeMillis()
                     withContext(Dispatchers.Main) {
                         _state.update { current ->
                             val duration = (buildCompletedAt - startedAt).coerceAtLeast(1L)
-                            val recentDurations = if (apk != null) {
+                            val recentDurations = if (apk != null || hasRemoteArtifact) {
                                 (current.androidBuildRecentDurationsMillis + duration).takeLast(5)
                             } else current.androidBuildRecentDurationsMillis
                             current.copy(
@@ -2958,7 +2987,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 androidBuildIssues = emptyList(),
                                 androidBuildFinishedAtMillis = buildCompletedAt,
                                 androidBuildApkPath = apk?.absolutePath,
-                                androidBuildApkSizeBytes = apk?.length(),
+                                androidBuildApkSizeBytes = apk?.length() ?: outcome.artifactSizeBytes,
+                                androidBuildArtifactUrl = outcome.artifactDownloadUrl,
+                                androidBuildRunUrl = outcome.workflowRunUrl,
                                 androidBuildRecentDurationsMillis = recentDurations,
                                 toastMessage = message,
                             )
@@ -5996,16 +6027,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             projectName = pending.projectName,
                         )
                         withContext(Dispatchers.Main.immediate) {
-                            if (buildResult.apkFile != null) {
+                            if (buildResult.isSuccess) {
                                 val doneMsg = if (isThai) {
-                                    "สร้าง Repo + Push + เทสต์และบิลด์ APK บน GitHub Actions เสร็จสมบูรณ์!"
+                                    "สร้าง Repo + Push + เทสต์และบิลด์ APK บน GitHub Actions เสร็จสมบูรณ์! เปิดหน้าดาวน์โหลด APK: ${buildResult.artifactDownloadUrl}"
                                 } else {
-                                    "Repo created, pushed, tested, and APK built on GitHub Actions!"
+                                    "Repo created, pushed, tested, and APK built on GitHub Actions! Open APK download page: ${buildResult.artifactDownloadUrl}"
                                 }
                                 _state.update {
                                     it.copy(
-                                        androidBuildApkPath = buildResult.apkFile.absolutePath,
-                                        androidBuildApkSizeBytes = buildResult.apkFile.length(),
+                                        androidBuildApkPath = null,
+                                        androidBuildApkSizeBytes = buildResult.artifactSizeBytes.takeIf { s -> s > 0L },
+                                        androidBuildArtifactUrl = buildResult.artifactDownloadUrl,
+                                        androidBuildRunUrl = buildResult.runUrl,
+                                        teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(
+                                            phase = com.jarves.mh.multiagent.ui.ApkDeliveryPhase.ARTIFACT_READY,
+                                            workflowName = com.jarves.mh.runtime.GitHubActionsWorkflow.WORKFLOW_NAME.removeSuffix(".yml"),
+                                            artifactName = buildResult.artifactName ?: com.jarves.mh.runtime.GitHubActionsWorkflow.ARTIFACT_NAME,
+                                            artifactId = buildResult.artifactId,
+                                            runId = buildResult.runId?.toString(),
+                                            commitSha = buildResult.commitSha?.take(12),
+                                            artifactDownloadUrl = buildResult.artifactDownloadUrl,
+                                            workflowRunUrl = buildResult.runUrl,
+                                            fileSizeBytes = buildResult.artifactSizeBytes,
+                                            requiresBrowserLoginNote = true,
+                                            statusDetail = doneMsg,
+                                        ),
                                         toastMessage = doneMsg,
                                     )
                                 }
@@ -6015,7 +6061,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         senderName = agentNameFor(AgentSlot.AGENT_1),
                                         text = doneMsg,
                                         messageType = GroupMessageType.NORMAL,
-                                        apkFilePath = buildResult.apkFile.absolutePath,
                                     )
                                 }
                             } else {
@@ -6243,23 +6288,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onProgress(line)
             appendAndroidBuildLog(line)
         }
-        if (result.apkFile != null) {
-            appendAndroidBuildLog("APK ready from GitHub Actions: ${result.apkFile.name}")
+        if (result.isSuccess) {
+            appendAndroidBuildLog("APK artifact ready on GitHub Actions: ${result.artifactDownloadUrl}")
         } else {
             appendAndroidBuildLog("GitHub Actions build failed: ${result.error}")
         }
         result
     }
-
-    /**
-     * Builds the debug APK through GitHub Actions. Returns the downloaded APK file or null on failure.
-     */
-    private suspend fun buildApkViaGitHub(
-        workspace: File,
-        task: String,
-        projectName: String = workspace.name,
-        onProgress: (String) -> Unit = {},
-    ): File? = buildApkViaGitHubDetailed(workspace, task, projectName, onProgress).apkFile
 
     /**
      * Called when an on-device Android build fails while GitHub-only mode was OFF.
@@ -6341,7 +6376,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return result.copy(error = authMsg)
         }
 
-        if (result.apkFile != null && isTeamFlow) {
+        if (result.isSuccess && isTeamFlow) {
             val repoNote = result.createdRepositorySlug?.let { slug ->
                 if (isThai) " (สร้าง Repo ใหม่ `$slug` และ Push ให้อัตโนมัติ)" else " (auto-created repo `$slug` and pushed)"
             }.orEmpty()
@@ -9877,6 +9912,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (builtApk != null) {
                             val displayApkRel = apkBuildResult.relativePath ?: "app/build/outputs/apk/debug/app-debug.apk"
                             appendLine("\nไฟล์ APK พร้อมติดตั้ง: `$displayApkRel` (กดปุ่มติดตั้ง APK ด้านล่างได้เลย)")
+                        } else if (!apkBuildResult.artifactDownloadUrl.isNullOrBlank()) {
+                            appendLine("\nลิงก์หน้าดาวน์โหลด APK (GitHub Artifact): ${apkBuildResult.artifactDownloadUrl}")
                         } else if (!apkBuildResult.buildError.isNullOrBlank()) {
                             appendLine("\nหมายเหตุการบิลด์ APK: ไม่สามารถสร้าง APK อัตโนมัติได้ (${apkBuildResult.buildError.take(240)})")
                         }
@@ -9900,6 +9937,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             append(base)
                             if (builtApk != null && !base.contains("apk", ignoreCase = true)) {
                                 append("\n\nไฟล์ APK พร้อมติดตั้ง: `${apkBuildResult.relativePath ?: "app/build/outputs/apk/debug/app-debug.apk"}` (กดปุ่มติดตั้งด้านล่างได้เลยครับ)")
+                            } else if (!apkBuildResult.artifactDownloadUrl.isNullOrBlank() && !base.contains(apkBuildResult.artifactDownloadUrl)) {
+                                append("\n\nเปิดหน้าดาวน์โหลด APK: ${apkBuildResult.artifactDownloadUrl}")
                             } else if (builtApk == null && !apkBuildResult.buildError.isNullOrBlank() && !base.contains("apk", ignoreCase = true)) {
                                 append("\n\nหมายเหตุการบิลด์ APK: บิลด์ไม่สำเร็จ (${apkBuildResult.buildError!!.take(220)})")
                             }
@@ -9980,6 +10019,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (result.status == com.jarves.mh.multiagent.persistence.PersistentTaskStatus.COMPLETED) {
                         val notifSummary = when {
                             builtApk != null -> "สร้างแอป '${activeProj.name}' เสร็จสมบูรณ์แล้ว พร้อมติดตั้ง APK ได้ทันที"
+                            !apkBuildResult.artifactDownloadUrl.isNullOrBlank() -> "บิลด์ APK บน GitHub Actions เสร็จสมบูรณ์แล้ว — เปิดหน้าดาวน์โหลด APK ได้ทันที"
                             webEntryRel != null -> "สร้างเว็บ '${activeProj.name}' เสร็จสมบูรณ์แล้ว กดเปิดดู Preview ได้เลย"
                             else -> formatTeamTaskCompletionNotifDetail(activeProj.name, result.title)
                         }
@@ -10976,7 +11016,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             senderSlot = AgentSlot.AGENT_1,
                             senderName = agentNameFor(AgentSlot.AGENT_1),
                             text = if (pushedToGitHub) {
-                                "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้วและดาวน์โหลด APK ลงเครื่องให้อัตโนมัติ"
+                                "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ — ระบบกำลังรอ GitHub Actions บิ้ว APK และตรวจสอบลิงก์หน้าดาวน์โหลด Artifact ให้อัตโนมัติ"
                             } else {
                                 "Push โค้ดโปรเจกต์ '${project.name}' ขึ้น Git เรียบร้อยแล้วครับ"
                             },
@@ -11135,32 +11175,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }.getOrNull()
             } else null
             val token = ghCliToken ?: teamGitPrefs.getString("git_key_${project.id}", "")?.trim()?.takeIf { it.isNotBlank() }
-            val downloadsDir = File(getApplication<Application>().filesDir, "downloads").apply { mkdirs() }
 
-            val finalState = apkDeliveryManager.waitForBuildAndDownloadApk(
+            val finalState = apkDeliveryManager.waitForBuildAndResolveArtifact(
                 repoSlug = repoSlug,
-                downloadsDir = downloadsDir,
-                projectSlug = project.slug,
                 commitSha = commitSha,
                 githubToken = token,
                 onStateChanged = { uiState ->
                     _state.update { it.copy(teamApkDeliveryState = uiState) }
                 },
             )
-            if (finalState.phase == com.jarves.mh.multiagent.ui.ApkDeliveryPhase.READY_TO_INSTALL &&
-                !finalState.localApkPath.isNullOrBlank()
+            if (finalState.phase == com.jarves.mh.multiagent.ui.ApkDeliveryPhase.ARTIFACT_READY &&
+                !finalState.artifactDownloadUrl.isNullOrBlank()
             ) {
                 withContext(Dispatchers.Main) {
-                    appendProjectTeamMessage(
-                        projectId = project.id,
-                        chatId = targetChatId,
-                        senderSlot = AgentSlot.AGENT_1,
-                        senderName = agentNameFor(AgentSlot.AGENT_1),
-                        text = "บิ้วและดาวน์โหลด APK ลงเครื่องเรียบร้อยแล้วครับ (${repoSlug.fullName} · ${finalState.commitSha ?: "latest"}) กดปุ่มติดตั้งหรือบันทึกไฟล์ด้านล่างได้เลย",
-                        messageType = GroupMessageType.COMPLETION_REPORT,
-                        workStatus = "APK Ready",
-                        apkFilePath = finalState.localApkPath,
-                    )
+                    _state.update {
+                        it.copy(
+                            androidBuildArtifactUrl = finalState.artifactDownloadUrl,
+                            androidBuildRunUrl = finalState.workflowRunUrl,
+                            toastMessage = "บิ้ว APK บน GitHub Actions เสร็จแล้ว — กด 'เปิดหน้าดาวน์โหลด APK' ได้ทันที",
+                        )
+                    }
                 }
             }
         }
@@ -11602,6 +11636,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class TeamApkBuildResult(
         val apkFile: File? = null,
         val relativePath: String? = null,
+        val artifactDownloadUrl: String? = null,
+        val workflowRunUrl: String? = null,
         val buildError: String? = null,
     )
 
@@ -11682,8 +11718,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val ciResult = buildApkViaGitHubDetailed(workspace, resolveDebugAssembleTask(workspace), project.name)
-            if (ciResult.apkFile != null) {
-                return@withContext publishCanonicalApk(ciResult.apkFile)
+            if (ciResult.isSuccess) {
+                withContext(Dispatchers.Main.immediate) {
+                    _state.update {
+                        it.copy(
+                            androidBuildArtifactUrl = ciResult.artifactDownloadUrl,
+                            androidBuildRunUrl = ciResult.runUrl,
+                            teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(
+                                phase = com.jarves.mh.multiagent.ui.ApkDeliveryPhase.ARTIFACT_READY,
+                                workflowName = com.jarves.mh.runtime.GitHubActionsWorkflow.WORKFLOW_NAME.removeSuffix(".yml"),
+                                artifactName = ciResult.artifactName ?: com.jarves.mh.runtime.GitHubActionsWorkflow.ARTIFACT_NAME,
+                                artifactId = ciResult.artifactId,
+                                runId = ciResult.runId?.toString(),
+                                commitSha = ciResult.commitSha?.take(12),
+                                artifactDownloadUrl = ciResult.artifactDownloadUrl,
+                                workflowRunUrl = ciResult.runUrl,
+                                fileSizeBytes = ciResult.artifactSizeBytes,
+                                requiresBrowserLoginNote = true,
+                                statusDetail = "พบ APK Artifact บน GitHub Actions แล้ว พร้อมเปิดหน้าดาวน์โหลดผ่านเบราว์เซอร์",
+                            ),
+                        )
+                    }
+                }
+                return@withContext TeamApkBuildResult(
+                    artifactDownloadUrl = ciResult.artifactDownloadUrl,
+                    workflowRunUrl = ciResult.runUrl,
+                )
             }
             if (ciResult.requiresGitHubAuth) {
                 pendingGitHubAutoBuild = PendingGitHubAutoBuild(
@@ -11821,8 +11881,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 failureReason = localErr,
                 isTeamFlow = true,
             )
-            if (fallback.apkFile != null && fallback.apkFile.isFile && fallback.apkFile.length() > 0L) {
-                publishCanonicalApk(fallback.apkFile)
+            if (fallback.isSuccess) {
+                withContext(Dispatchers.Main.immediate) {
+                    _state.update {
+                        it.copy(
+                            androidBuildArtifactUrl = fallback.artifactDownloadUrl,
+                            androidBuildRunUrl = fallback.runUrl,
+                            teamApkDeliveryState = com.jarves.mh.multiagent.ui.ApkDeliveryUiState(
+                                phase = com.jarves.mh.multiagent.ui.ApkDeliveryPhase.ARTIFACT_READY,
+                                workflowName = com.jarves.mh.runtime.GitHubActionsWorkflow.WORKFLOW_NAME.removeSuffix(".yml"),
+                                artifactName = fallback.artifactName ?: com.jarves.mh.runtime.GitHubActionsWorkflow.ARTIFACT_NAME,
+                                artifactId = fallback.artifactId,
+                                runId = fallback.runId?.toString(),
+                                commitSha = fallback.commitSha?.take(12),
+                                artifactDownloadUrl = fallback.artifactDownloadUrl,
+                                workflowRunUrl = fallback.runUrl,
+                                fileSizeBytes = fallback.artifactSizeBytes,
+                                requiresBrowserLoginNote = true,
+                                statusDetail = "พบ APK Artifact บน GitHub Actions แล้ว พร้อมเปิดหน้าดาวน์โหลดผ่านเบราว์เซอร์",
+                            ),
+                        )
+                    }
+                }
+                TeamApkBuildResult(
+                    artifactDownloadUrl = fallback.artifactDownloadUrl,
+                    workflowRunUrl = fallback.runUrl,
+                )
             } else {
                 TeamApkBuildResult(apkFile = null, buildError = fallback.error ?: localErr)
             }
@@ -12712,6 +12796,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             text = "บิ้ว Debug APK ของโปรเจกต์ '${activeProj.name}' เสร็จสมบูรณ์แล้วครับ $ownerName (`$rel`) สามารถกดปุ่มติดตั้ง APK ด้านล่างได้ทันที",
                             messageType = GroupMessageType.COMPLETION_REPORT,
                             apkFilePath = builtApk.absolutePath,
+                            workStatus = "APK Ready",
+                        )
+                    } else if (!apkRes.artifactDownloadUrl.isNullOrBlank()) {
+                        appendProjectTeamMessage(
+                            projectId = projectId,
+                            chatId = targetChatId,
+                            senderSlot = AgentSlot.AGENT_1,
+                            senderName = spvName,
+                            text = "บิ้ว APK บน GitHub Actions สำหรับโปรเจกต์ '${activeProj.name}' เสร็จสมบูรณ์แล้วครับ $ownerName กดปุ่ม 'เปิดหน้าดาวน์โหลด APK' หรือเปิดลิงก์: ${apkRes.artifactDownloadUrl}",
+                            messageType = GroupMessageType.PROGRESS_UPDATE,
                             workStatus = "APK Ready",
                         )
                     } else {

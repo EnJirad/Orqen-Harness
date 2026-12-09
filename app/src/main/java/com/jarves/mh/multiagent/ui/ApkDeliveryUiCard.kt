@@ -10,49 +10,51 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.jarves.mh.multiagent.engine.ApkDeliveryManager
 import java.io.File
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
- * Lifecycle phase of the post-push GitHub Actions APK build and local download pipeline.
+ * Lifecycle phase of the post-push GitHub Actions CI & browser-based APK artifact delivery flow.
+ * No in-app ZIP download progress or local APK installation phase exists.
  */
 enum class ApkDeliveryPhase {
     IDLE,
     WAITING_FOR_BUILD,
     BUILDING,
-    DOWNLOADING,
-    READY_TO_INSTALL,
+    RESOLVING_ARTIFACT,
+    ARTIFACT_READY,
     FAILED,
 }
 
 /**
- * Presentation model for rendering live post-push APK build & download progress in chat.
+ * Presentation model for rendering GitHub Actions CI build status and the token-free
+ * GitHub Artifact browser download link in chat.
  */
 data class ApkDeliveryUiState(
     val phase: ApkDeliveryPhase = ApkDeliveryPhase.IDLE,
+    val repoSlug: String? = null,
     val workflowName: String = "android-build",
     val artifactName: String = "orqen-online-debug-apk",
+    val artifactId: Long? = null,
     val runId: String? = null,
     val commitSha: String? = null,
-    val localApkPath: String? = null,
+    val artifactDownloadUrl: String? = null,
+    val workflowRunUrl: String? = null,
     val fileSizeBytes: Long = 0L,
-    val downloadProgress: Float? = null,
+    val requiresBrowserLoginNote: Boolean = true,
     val statusDetail: String? = null,
     val errorMessage: String? = null,
     val updatedAtMs: Long = System.currentTimeMillis(),
@@ -68,21 +70,21 @@ fun formatApkDeliveryPhaseTitle(
     val isThai = locale.language.equals("th", ignoreCase = true)
     return if (isThai) {
         when (phase) {
-            ApkDeliveryPhase.IDLE -> "พร้อมรอการบิ้ว APK"
+            ApkDeliveryPhase.IDLE -> "พร้อมตรวจสอบการบิ้ว APK"
             ApkDeliveryPhase.WAITING_FOR_BUILD -> "กำลังรอ GitHub Actions เริ่มบิ้ว APK"
             ApkDeliveryPhase.BUILDING -> "กำลังบิ้ว APK บน GitHub Actions"
-            ApkDeliveryPhase.DOWNLOADING -> "กำลังดาวน์โหลด APK ลงเครื่อง"
-            ApkDeliveryPhase.READY_TO_INSTALL -> "APK พร้อมติดตั้งแล้ว"
-            ApkDeliveryPhase.FAILED -> "บิ้วหรือดาวน์โหลด APK ไม่สำเร็จ"
+            ApkDeliveryPhase.RESOLVING_ARTIFACT -> "กำลังตรวจสอบลิงก์ APK Artifact"
+            ApkDeliveryPhase.ARTIFACT_READY -> "ลิงก์ดาวน์โหลด APK พร้อมแล้ว"
+            ApkDeliveryPhase.FAILED -> "บิ้วหรือตรวจสอบ APK Artifact ไม่สำเร็จ"
         }
     } else {
         when (phase) {
             ApkDeliveryPhase.IDLE -> "Ready for APK build"
             ApkDeliveryPhase.WAITING_FOR_BUILD -> "Waiting for GitHub Actions APK build"
             ApkDeliveryPhase.BUILDING -> "Building APK on GitHub Actions"
-            ApkDeliveryPhase.DOWNLOADING -> "Downloading APK to device"
-            ApkDeliveryPhase.READY_TO_INSTALL -> "APK ready to install"
-            ApkDeliveryPhase.FAILED -> "APK build or download failed"
+            ApkDeliveryPhase.RESOLVING_ARTIFACT -> "Resolving GitHub Artifact link"
+            ApkDeliveryPhase.ARTIFACT_READY -> "APK download page ready"
+            ApkDeliveryPhase.FAILED -> "APK build or artifact lookup failed"
         }
     }
 }
@@ -97,8 +99,8 @@ fun formatApkDeliveryStatusBadge(
             ApkDeliveryPhase.IDLE -> "พร้อม"
             ApkDeliveryPhase.WAITING_FOR_BUILD -> "รอบิ้ว"
             ApkDeliveryPhase.BUILDING -> "กำลังบิ้ว"
-            ApkDeliveryPhase.DOWNLOADING -> "กำลังโหลด"
-            ApkDeliveryPhase.READY_TO_INSTALL -> "พร้อมติดตั้ง"
+            ApkDeliveryPhase.RESOLVING_ARTIFACT -> "กำลังตรวจลิงก์"
+            ApkDeliveryPhase.ARTIFACT_READY -> "พร้อมดาวน์โหลด"
             ApkDeliveryPhase.FAILED -> "ล้มเหลว"
         }
     } else {
@@ -106,8 +108,8 @@ fun formatApkDeliveryStatusBadge(
             ApkDeliveryPhase.IDLE -> "Idle"
             ApkDeliveryPhase.WAITING_FOR_BUILD -> "Queued"
             ApkDeliveryPhase.BUILDING -> "Building"
-            ApkDeliveryPhase.DOWNLOADING -> "Downloading"
-            ApkDeliveryPhase.READY_TO_INSTALL -> "Ready"
+            ApkDeliveryPhase.RESOLVING_ARTIFACT -> "Resolving"
+            ApkDeliveryPhase.ARTIFACT_READY -> "Ready"
             ApkDeliveryPhase.FAILED -> "Failed"
         }
     }
@@ -127,12 +129,16 @@ fun resolveApkFileProviderUri(context: Context, apkFile: File): Uri {
 }
 
 /**
- * Interactive chat card showing post-push GitHub Actions build wait, download progress,
- * and 1-tap Install / Save actions once the APK arrives on local storage (`filesDir/downloads/`).
+ * Interactive chat card showing post-push GitHub Actions CI build status and a single
+ * "เปิดหน้าดาวน์โหลด APK" browser CTA once a Commit-SHA-matched Artifact link is ready.
+ *
+ * Intentionally displays NO in-app APK install button and NO in-app download progress bar.
  */
+@Suppress("UNUSED_PARAMETER")
 @Composable
 fun ApkDeliveryStatusCard(
     state: ApkDeliveryUiState,
+    onOpenArtifactUrl: ((String) -> Unit)? = null,
     onInstallApk: ((String) -> Unit)? = null,
     onDownloadApk: ((String) -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
@@ -141,6 +147,7 @@ fun ApkDeliveryStatusCard(
 ) {
     if (state.phase == ApkDeliveryPhase.IDLE) return
 
+    val uriHandler = LocalUriHandler.current
     val accentColor: Color
     val leadingIcon: ImageVector
     when (state.phase) {
@@ -152,13 +159,13 @@ fun ApkDeliveryStatusCard(
             accentColor = MaterialTheme.colorScheme.primary
             leadingIcon = Icons.Default.CloudSync
         }
-        ApkDeliveryPhase.DOWNLOADING -> {
+        ApkDeliveryPhase.RESOLVING_ARTIFACT -> {
             accentColor = MaterialTheme.colorScheme.primary
-            leadingIcon = Icons.Default.CloudDownload
+            leadingIcon = Icons.Default.Link
         }
-        ApkDeliveryPhase.READY_TO_INSTALL -> {
+        ApkDeliveryPhase.ARTIFACT_READY -> {
             accentColor = OrqenSemanticColors.Success
-            leadingIcon = Icons.Default.Android
+            leadingIcon = Icons.Default.OpenInBrowser
         }
         ApkDeliveryPhase.FAILED -> {
             accentColor = OrqenSemanticColors.Error
@@ -170,17 +177,10 @@ fun ApkDeliveryStatusCard(
         }
     }
 
-    val apkPath = state.localApkPath?.takeIf { it.isNotBlank() }
-    val apkFile = remember(apkPath) { apkPath?.let { File(it) } }
-    val resolvedSizeBytes by produceState(initialValue = state.fileSizeBytes, key1 = apkPath, key2 = state.fileSizeBytes) {
-        value = if (state.fileSizeBytes > 0L) {
-            state.fileSizeBytes
-        } else if (apkFile != null) {
-            withContext(Dispatchers.IO) { runCatching { apkFile.length() }.getOrDefault(0L) }
-        } else {
-            0L
-        }
-    }
+    val safeArtifactUrl = state.artifactDownloadUrl
+        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
+    val safeRunUrl = state.workflowRunUrl
+        ?.takeIf { ApkDeliveryManager.isSafeTokenFreeGitHubUrl(it) }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -197,7 +197,6 @@ fun ApkDeliveryStatusCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Rounded-rectangle icon frame (never circular)
                 Box(
                     modifier = Modifier
                         .size(38.dp)
@@ -207,7 +206,7 @@ fun ApkDeliveryStatusCard(
                 ) {
                     if (state.phase == ApkDeliveryPhase.WAITING_FOR_BUILD ||
                         state.phase == ApkDeliveryPhase.BUILDING ||
-                        state.phase == ApkDeliveryPhase.DOWNLOADING
+                        state.phase == ApkDeliveryPhase.RESOLVING_ARTIFACT
                     ) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
@@ -256,10 +255,16 @@ fun ApkDeliveryStatusCard(
                     }
 
                     val subtitle = when (state.phase) {
-                        ApkDeliveryPhase.READY_TO_INSTALL -> {
-                            val name = apkFile?.name ?: "${state.artifactName}.apk"
-                            val sizeLabel = formatApkFileSizeMb(resolvedSizeBytes)
-                            "$name · $sizeLabel"
+                        ApkDeliveryPhase.ARTIFACT_READY -> {
+                            buildString {
+                                append(state.artifactName)
+                                if (state.fileSizeBytes > 0L) {
+                                    append(" · ")
+                                    append(formatApkFileSizeMb(state.fileSizeBytes))
+                                }
+                                state.runId?.takeIf { it.isNotBlank() }?.let { append(" · #$it") }
+                                state.commitSha?.takeIf { it.isNotBlank() }?.let { append(" · ${it.take(7)}") }
+                            }
                         }
                         ApkDeliveryPhase.FAILED -> {
                             UiDisplaySafety.sanitizeForDisplay(
@@ -279,14 +284,14 @@ fun ApkDeliveryStatusCard(
                     Text(
                         text = subtitle,
                         fontSize = 11.sp,
-                        fontFamily = if (state.phase == ApkDeliveryPhase.READY_TO_INSTALL) FontFamily.Monospace else FontFamily.Default,
+                        fontFamily = if (state.phase == ApkDeliveryPhase.ARTIFACT_READY) FontFamily.Monospace else FontFamily.Default,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
 
-                if (onDismiss != null && (state.phase == ApkDeliveryPhase.READY_TO_INSTALL || state.phase == ApkDeliveryPhase.FAILED)) {
+                if (onDismiss != null && (state.phase == ApkDeliveryPhase.ARTIFACT_READY || state.phase == ApkDeliveryPhase.FAILED)) {
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier
@@ -303,73 +308,79 @@ fun ApkDeliveryStatusCard(
                 }
             }
 
-            if (state.phase == ApkDeliveryPhase.WAITING_FOR_BUILD ||
-                state.phase == ApkDeliveryPhase.BUILDING ||
-                state.phase == ApkDeliveryPhase.DOWNLOADING
-            ) {
-                val progress = state.downloadProgress
-                if (progress != null && progress in 0f..1f) {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = accentColor,
+            if (state.phase == ApkDeliveryPhase.ARTIFACT_READY && safeArtifactUrl != null) {
+                Button(
+                    onClick = {
+                        if (onOpenArtifactUrl != null) {
+                            onOpenArtifactUrl(safeArtifactUrl)
+                        } else {
+                            runCatching { uriHandler.openUri(safeArtifactUrl) }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OrqenSemanticColors.Success),
+                    shape = OrqenShapes.IconMedium,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenInBrowser,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = Color.White,
                     )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = accentColor,
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "เปิดหน้าดาวน์โหลด APK",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
                     )
                 }
-            }
-
-            if (state.phase == ApkDeliveryPhase.READY_TO_INSTALL && apkPath != null) {
+                if (state.requiresBrowserLoginNote) {
+                    Text(
+                        text = "เปิดหน้า GitHub Artifact ผ่านเบราว์เซอร์ (หากเป็น Repo ส่วนตัว GitHub อาจให้ลงชื่อเข้าใช้ก่อนดาวน์โหลด)",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (state.phase == ApkDeliveryPhase.FAILED) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (onInstallApk != null) {
-                        Button(
-                            onClick = { onInstallApk(apkPath) },
-                            colors = ButtonDefaults.buttonColors(containerColor = OrqenSemanticColors.Success),
-                            shape = OrqenShapes.IconMedium,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Default.Android, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
-                            Spacer(Modifier.width(6.dp))
-                            Text("ติดตั้ง APK", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
-                        }
-                    }
-                    if (onDownloadApk != null) {
+                    if (onRetry != null) {
                         OutlinedButton(
-                            onClick = { onDownloadApk(apkPath) },
+                            onClick = onRetry,
                             shape = OrqenShapes.IconMedium,
                             border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentColor)
                             Spacer(Modifier.width(6.dp))
-                            Text("บันทึกไฟล์", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                            Text("ตรวจสอบอีกครั้ง", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = accentColor, maxLines = 1)
                         }
                     }
-                }
-            } else if (state.phase == ApkDeliveryPhase.FAILED && onRetry != null) {
-                OutlinedButton(
-                    onClick = onRetry,
-                    shape = OrqenShapes.IconMedium,
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentColor)
-                    Spacer(Modifier.width(6.dp))
-                    Text("ตรวจสอบและดาวน์โหลดใหม่", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = accentColor)
+                    if (safeRunUrl != null) {
+                        OutlinedButton(
+                            onClick = {
+                                if (onOpenArtifactUrl != null) {
+                                    onOpenArtifactUrl(safeRunUrl)
+                                } else {
+                                    runCatching { uriHandler.openUri(safeRunUrl) }
+                                }
+                            },
+                            shape = OrqenShapes.IconMedium,
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentColor)
+                            Spacer(Modifier.width(6.dp))
+                            Text("เปิดหน้า Actions", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = accentColor, maxLines = 1)
+                        }
+                    }
                 }
             }
         }

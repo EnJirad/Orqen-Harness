@@ -100,7 +100,8 @@ class GitHubFallbackAndChatCompactTest {
             )
             val res = service.build(dir, "assembleDebug", projectName = "BudgetApp", autoCreateRepo = true) {}
             assertTrue(res.requiresGitHubAuth)
-            assertEquals(null, res.apkFile)
+            assertFalse(res.isSuccess)
+            assertEquals(null, res.artifactDownloadUrl)
         } finally {
             dir.deleteRecursively()
         }
@@ -274,6 +275,119 @@ class GitHubFallbackAndChatCompactTest {
             assertTrue(File(workspace, "push_only.txt").exists())
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `build strictly matches pushed commit sha and resolves token-free browser artifact url without downloading zip`() = runBlocking {
+        val ws = Files.createTempDirectory("orqen-gh-metadata-only-test").toFile()
+        try {
+            File(ws, ".git").mkdirs()
+            File(ws, ".git/HEAD").writeText("ref: refs/heads/main\n")
+            File(ws, ".git/config").writeText(
+                """
+                [remote "origin"]
+                    url = https://github.com/octocat/demo-app.git
+                """.trimIndent() + "\n",
+            )
+            val pushedSha = "1234567890abcdef1234567890abcdef12345678"
+            val commands = mutableListOf<String>()
+            var runListPolls = 0
+
+            val service = GitHubApkBuildService(
+                shell = GitHubApkShell { _, _, script ->
+                    commands += script
+                    when {
+                        script.contains("ORQEN_PUSH_URL=") ->
+                            0 to "ORQEN_REMOTE_URL=https://github.com/octocat/demo-app.git\nORQEN_PUSH_URL=https://github.com/octocat/demo-app.git\nORQEN_PUSHED_SHA=$pushedSha\n"
+                        script.startsWith("gh workflow run ") ->
+                            0 to "dispatched"
+                        script.startsWith("gh run list ") -> {
+                            runListPolls++
+                            val json = if (runListPolls == 1) {
+                                // Stale completed run from an old commit + in_progress run for pushedSha
+                                """[
+                                    {"databaseId":700,"status":"completed","conclusion":"success","headSha":"0000000oldcommit0000","url":"https://github.com/octocat/demo-app/actions/runs/700"},
+                                    {"databaseId":777,"status":"in_progress","conclusion":"","headSha":"$pushedSha","url":"https://github.com/octocat/demo-app/actions/runs/777"}
+                                ]"""
+                            } else {
+                                """[
+                                    {"databaseId":700,"status":"completed","conclusion":"success","headSha":"0000000oldcommit0000","url":"https://github.com/octocat/demo-app/actions/runs/700"},
+                                    {"databaseId":777,"status":"completed","conclusion":"success","headSha":"$pushedSha","url":"https://github.com/octocat/demo-app/actions/runs/777"}
+                                ]"""
+                            }
+                            0 to json
+                        }
+                        script == "gh api repos/octocat/demo-app/actions/runs/777/artifacts" ->
+                            0 to """{"artifacts":[{"id":888,"name":"app-debug-apk","size_in_bytes":42000000,"expired":false,"workflow_run":{"id":777,"head_sha":"$pushedSha"}}]}"""
+                        else -> 1 to "unexpected command: $script"
+                    }
+                },
+                pollIntervalMs = 1L,
+                maxWaitMs = 5_000L,
+                initialDelayMs = 0L,
+            )
+
+            val res = service.build(ws, "assembleDebug", projectName = "demo-app", autoCreateRepo = false) {}
+
+            assertTrue("Expected browser artifact metadata success: ${res.error}", res.isSuccess)
+            assertEquals("https://github.com/octocat/demo-app/actions/runs/777/artifacts/888", res.artifactDownloadUrl)
+            assertEquals("https://github.com/octocat/demo-app/actions/runs/777#artifacts", res.runUrl)
+            assertEquals(777L, res.runId)
+            assertEquals(888L, res.artifactId)
+            assertEquals("app-debug-apk", res.artifactName)
+            assertEquals(42000000L, res.artifactSizeBytes)
+            assertEquals(pushedSha, res.commitSha)
+            assertEquals(2, runListPolls)
+            assertFalse("Must never run gh run download", commands.any { it.contains("gh run download") })
+            assertFalse("Must never create local gh-artifact download dir", File(ws, "build/gh-artifact").exists())
+            assertFalse("Must never copy APK into local apk/ folder", File(ws, "apk").exists())
+        } finally {
+            ws.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `build extracts concise failure log excerpt on failed ci run without downloading artifacts`() = runBlocking {
+        val ws = Files.createTempDirectory("orqen-gh-fail-log-test").toFile()
+        try {
+            File(ws, ".git").mkdirs()
+            File(ws, ".git/HEAD").writeText("ref: refs/heads/main\n")
+            File(ws, ".git/config").writeText(
+                """
+                [remote "origin"]
+                    url = https://github.com/octocat/demo-app.git
+                """.trimIndent() + "\n",
+            )
+            val pushedSha = "fedcba9876543210"
+            val service = GitHubApkBuildService(
+                shell = GitHubApkShell { _, _, script ->
+                    when {
+                        script.contains("ORQEN_PUSH_URL=") ->
+                            0 to "ORQEN_PUSH_URL=https://github.com/octocat/demo-app.git\nORQEN_PUSHED_SHA=$pushedSha\n"
+                        script.startsWith("gh workflow run ") -> 0 to "dispatched"
+                        script.startsWith("gh run list ") ->
+                            0 to """[{"databaseId":912,"status":"completed","conclusion":"failure","headSha":"$pushedSha","url":"https://github.com/octocat/demo-app/actions/runs/912"}]"""
+                        script == "gh run view 912 --repo octocat/demo-app --log-failed" ->
+                            0 to "2026-12-09T20:00:00Z > Task :app:testOnlineDebugUnitTest FAILED\n2026-12-09T20:00:01Z e: Broken.kt:12:5 Type mismatch"
+                        else -> 1 to "unexpected: $script"
+                    }
+                },
+                pollIntervalMs = 1L,
+                maxWaitMs = 5_000L,
+                initialDelayMs = 0L,
+            )
+
+            val res = service.build(ws, "assembleDebug", projectName = "demo-app", autoCreateRepo = false) {}
+
+            assertFalse(res.isSuccess)
+            assertEquals(912L, res.runId)
+            assertEquals(pushedSha, res.commitSha)
+            assertEquals("https://github.com/octocat/demo-app/actions/runs/912#artifacts", res.runUrl)
+            assertTrue(res.failureLogExcerpt.orEmpty().contains("Type mismatch"))
+            assertTrue(res.error.orEmpty().contains("912"))
+        } finally {
+            ws.deleteRecursively()
         }
     }
 }

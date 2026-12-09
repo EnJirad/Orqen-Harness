@@ -39,10 +39,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 /**
  * Focused regression & unit test suite for Part 1 (Core Logic & Domain Models) of plan-3dd4ae29:
@@ -78,14 +75,12 @@ class Part1CoreLogicAndModelsTest {
     }
 
     @Test
-    fun `awaitBuildAndDownloadApk polls queued to building to success and extracts valid apk locally`() = runBlocking {
-        val downloadsDir = tempFolder.newFolder("downloads")
-        val fakeApkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00)
-        val zipArtifactBytes = buildZipBytes("app-online-debug.apk" to fakeApkBytes)
-
+    fun `awaitBuildAndResolveArtifact strictly matches commit SHA resolves metadata only and returns token-free browser url`() = runBlocking {
         var pollCount = 0
-        val observedStatuses = mutableListOf<ApkDeliveryStatus>()
+        var artifactQueries = 0
         var clock = 1_000L
+        val secretToken = "ghp_secret_test_token_123"
+        val targetSha = "abc1234567890def"
 
         val fakeClient = object : ApkDeliveryHttpClient {
             override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse {
@@ -93,90 +88,102 @@ class Part1CoreLogicAndModelsTest {
                     url.contains("/actions/workflows/") -> {
                         pollCount++
                         val body = when (pollCount) {
-                            1 -> """{"workflow_runs":[{"id":9001,"status":"queued","conclusion":null,"head_sha":"abc1234567","name":"android-build"}]}"""
-                            2 -> """{"workflow_runs":[{"id":9001,"status":"in_progress","conclusion":null,"head_sha":"abc1234567","name":"android-build"}]}"""
-                            else -> """{"workflow_runs":[{"id":9001,"status":"completed","conclusion":"success","head_sha":"abc1234567","name":"android-build"}]}"""
+                            // Poll 1 includes a stale completed run from another commit — MUST be ignored!
+                            1 -> """{"workflow_runs":[
+                                {"id":8999,"status":"completed","conclusion":"success","head_sha":"0000000stale000","name":"android-build"},
+                                {"id":9001,"status":"queued","conclusion":null,"head_sha":"$targetSha","name":"android-build"}
+                            ]}"""
+                            2 -> """{"workflow_runs":[
+                                {"id":8999,"status":"completed","conclusion":"success","head_sha":"0000000stale000","name":"android-build"},
+                                {"id":9001,"status":"in_progress","conclusion":null,"head_sha":"$targetSha","name":"android-build"}
+                            ]}"""
+                            else -> """{"workflow_runs":[
+                                {"id":8999,"status":"completed","conclusion":"success","head_sha":"0000000stale000","name":"android-build"},
+                                {"id":9001,"status":"completed","conclusion":"success","head_sha":"$targetSha","name":"android-build"}
+                            ]}"""
                         }
                         HttpJsonResponse(200, body)
                     }
                     url.contains("/actions/runs/9001/artifacts") -> {
-                        val body = """{"artifacts":[{"id":55,"name":"orqen-online-debug-apk","size_in_bytes":${zipArtifactBytes.size},"archive_download_url":"https://api.github.com/repos/en/app/actions/artifacts/55/zip","expired":false}]}"""
+                        artifactQueries++
+                        val body = """{"artifacts":[{"id":55,"name":"orqen-online-debug-apk","size_in_bytes":78749157,"archive_download_url":"https://api.github.com/repos/en/app/actions/artifacts/55/zip","expired":false,"workflow_run":{"id":9001,"head_sha":"$targetSha"}}]}"""
                         HttpJsonResponse(200, body)
                     }
                     else -> HttpJsonResponse(404, "{}")
                 }
-            }
-
-            override suspend fun downloadStream(
-                url: String,
-                bearerToken: String?,
-                onProgress: (Long, Long) -> Unit,
-            ): HttpBinaryResponse {
-                onProgress(zipArtifactBytes.size.toLong() / 2, zipArtifactBytes.size.toLong())
-                onProgress(zipArtifactBytes.size.toLong(), zipArtifactBytes.size.toLong())
-                return HttpBinaryResponse(200, zipArtifactBytes)
             }
         }
 
         val manager = ApkDeliveryManager(
             httpClient = fakeClient,
             nowProvider = { clock },
-            sleepFn = { ms ->
-                observedStatuses += managerRefStatus
-                clock += ms
-            },
-        )
-        // Track states via direct sleep hook without external reflection
-        val trackedPhases = mutableListOf<ApkDeliveryStatus>()
-        val manager2 = ApkDeliveryManager(
-            httpClient = fakeClient,
-            nowProvider = { clock },
             sleepFn = { ms -> clock += ms },
         )
-        pollCount = 0
-        val result = manager2.awaitBuildAndDownloadApk(
-            ApkDeliveryConfig(
-                repo = GitHubRepoCoordinates("en", "app"),
-                commitSha = "abc1234567",
-                downloadsDir = downloadsDir,
-                pollIntervalMs = 100L,
-                maxWaitMs = 5_000L,
-                githubToken = "ghp_secret_test_token_123",
-            ),
+        val config = ApkDeliveryConfig(
+            repo = GitHubRepoCoordinates("en", "app"),
+            commitSha = targetSha,
+            pollIntervalMs = 100L,
+            maxWaitMs = 5_000L,
+            githubToken = secretToken,
         )
+        val result = manager.awaitBuildAndResolveArtifact(config)
 
-        assertTrue("Expected APK download success: ${result.state.errorMessage}", result.success)
-        assertEquals(ApkDeliveryStatus.READY_TO_INSTALL, result.state.status)
+        assertTrue("Expected metadata resolution success: ${result.state.errorMessage}", result.success)
+        assertEquals(ApkDeliveryStatus.ARTIFACT_READY, result.state.status)
         assertEquals("9001", result.state.runId)
-        assertEquals(1.0f, result.state.downloadProgress!!, 0.001f)
-        assertNotNull(result.apkFile)
-        assertTrue(result.apkFile!!.isFile)
-        assertEquals(fakeApkBytes.size.toLong(), result.apkFile!!.length())
-        assertTrue(result.apkFile!!.canonicalPath.startsWith(downloadsDir.canonicalPath))
+        assertEquals(9001L, result.runId)
+        assertEquals(55L, result.artifactId)
+        assertEquals("https://github.com/en/app/actions/runs/9001/artifacts/55", result.artifactDownloadUrl)
+        assertEquals("https://github.com/en/app/actions/runs/9001#artifacts", result.workflowRunUrl)
+        assertTrue(ApkDeliveryManager.isSafeTokenFreeGitHubUrl(result.artifactDownloadUrl, secretToken))
+        assertFalse(result.artifactDownloadUrl!!.contains(secretToken))
+        assertEquals(78749157L, result.state.fileSizeBytes)
+        assertTrue(result.state.requiresBrowserLoginNote)
         assertEquals(3, pollCount)
-        assertTrue(observedStatuses.isEmpty() && trackedPhases.isEmpty())
-        assertNotNull(manager)
+        assertEquals(1, artifactQueries)
+
+        // Idempotency guard: repeating resolution for the same (repo, commitSha) must NOT re-poll or duplicate work
+        val cached = manager.awaitBuildAndResolveArtifact(config)
+        assertTrue(cached.success)
+        assertEquals(result.artifactDownloadUrl, cached.artifactDownloadUrl)
+        assertEquals(3, pollCount)
+        assertEquals(1, artifactQueries)
     }
 
     @Test
-    fun `awaitBuildAndDownloadApk fails cleanly on failed build and blocks zip-slip and token leaks`() = runBlocking {
-        val downloadsDir = tempFolder.newFolder("downloads-sec")
+    fun `awaitBuildAndResolveArtifact fails closed on invalid sha stale runs expired artifacts and token leaks`() = runBlocking {
         val secretToken = "ghp_super_secret_token_xyz"
 
-        // 1. Failed CI run
+        // 1. Blank or non-hex Commit SHA must fail closed without polling
+        var callsOnInvalidSha = 0
+        val countingClient = object : ApkDeliveryHttpClient {
+            override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse {
+                callsOnInvalidSha++
+                return HttpJsonResponse(200, "{}")
+            }
+        }
+        val mgrInvalid = ApkDeliveryManager(httpClient = countingClient, sleepFn = {})
+        val invalidShaRes = mgrInvalid.awaitBuildAndResolveArtifact(
+            ApkDeliveryConfig(
+                repo = GitHubRepoCoordinates("en", "app"),
+                commitSha = "unknown",
+                githubToken = secretToken,
+            ),
+        )
+        assertFalse(invalidShaRes.success)
+        assertEquals(ApkDeliveryStatus.FAILED, invalidShaRes.state.status)
+        assertEquals(0, callsOnInvalidSha)
+
+        // 2. Failed CI run redacts secret token and exposes token-free run URL
         val failedRunClient = object : ApkDeliveryHttpClient {
             override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse =
                 HttpJsonResponse(200, """{"workflow_runs":[{"id":9002,"status":"completed","conclusion":"failure","head_sha":"def9999"}]}""")
-
-            override suspend fun downloadStream(url: String, bearerToken: String?, onProgress: (Long, Long) -> Unit): HttpBinaryResponse =
-                HttpBinaryResponse(500, ByteArray(0))
         }
-        val mgr1 = ApkDeliveryManager(httpClient = failedRunClient, sleepFn = {})
-        val failedRes = mgr1.awaitBuildAndDownloadApk(
+        val mgrFailed = ApkDeliveryManager(httpClient = failedRunClient, sleepFn = {})
+        val failedRes = mgrFailed.awaitBuildAndResolveArtifact(
             ApkDeliveryConfig(
                 repo = GitHubRepoCoordinates("en", "app"),
                 commitSha = "def9999",
-                downloadsDir = downloadsDir,
                 githubToken = secretToken,
             ),
         )
@@ -184,17 +191,133 @@ class Part1CoreLogicAndModelsTest {
         assertEquals(ApkDeliveryStatus.FAILED, failedRes.state.status)
         assertTrue(failedRes.state.errorMessage!!.contains("9002"))
         assertFalse(failedRes.state.errorMessage!!.contains(secretToken))
+        assertEquals("https://github.com/en/app/actions/runs/9002#artifacts", failedRes.workflowRunUrl)
+        assertNull(failedRes.artifactDownloadUrl)
 
-        // 2. Zip-Slip traversal inside archive must be blocked
-        val maliciousZip = buildZipBytes("../../escaped.apk" to byteArrayOf(0x50, 0x4B, 0x03, 0x04))
-        val extracted = ApkDeliveryManager.extractApkSafely(maliciousZip, downloadsDir, 9003L, "deadbeef")
-        assertNull("Zip-slip traversal entry must be rejected", extracted)
-        assertFalse(File(tempFolder.root, "escaped.apk").exists())
+        // 3. Expired artifact or mismatched workflow_run head_sha must be rejected
+        val expiredArtifactClient = object : ApkDeliveryHttpClient {
+            override suspend fun getJson(url: String, bearerToken: String?): HttpJsonResponse = when {
+                url.contains("/actions/workflows/") ->
+                    HttpJsonResponse(200, """{"workflow_runs":[{"id":9003,"status":"completed","conclusion":"success","head_sha":"cafe1234"}]}""")
+                url.contains("/actions/runs/9003/artifacts") ->
+                    HttpJsonResponse(
+                        200,
+                        """{"artifacts":[
+                            {"id":71,"name":"orqen-online-debug-apk","size_in_bytes":1000,"expired":true,"workflow_run":{"id":9003,"head_sha":"cafe1234"}},
+                            {"id":72,"name":"orqen-online-debug-apk","size_in_bytes":1000,"expired":false,"workflow_run":{"id":9003,"head_sha":"deadbeef"}}
+                        ]}""",
+                    )
+                else -> HttpJsonResponse(404, "{}")
+            }
+        }
+        val mgrExpired = ApkDeliveryManager(httpClient = expiredArtifactClient, sleepFn = {})
+        val expiredRes = mgrExpired.awaitBuildAndResolveArtifact(
+            ApkDeliveryConfig(
+                repo = GitHubRepoCoordinates("en", "app"),
+                commitSha = "cafe1234",
+                githubToken = secretToken,
+            ),
+        )
+        assertFalse(expiredRes.success)
+        assertEquals(ApkDeliveryStatus.FAILED, expiredRes.state.status)
+        assertNull(expiredRes.artifactDownloadUrl)
 
-        // 3. Invalid non-PK payload must be rejected
-        val corruptZip = buildZipBytes("fake.apk" to "NOT_AN_APK_FILE".toByteArray())
-        val extractedCorrupt = ApkDeliveryManager.extractApkSafely(corruptZip, downloadsDir, 9004L, "deadbeef")
-        assertNull("Non-PK corrupt APK payload must be rejected", extractedCorrupt)
+        // 4. Token-free URL safety validator
+        assertTrue(ApkDeliveryManager.isSafeTokenFreeGitHubUrl("https://github.com/en/app/actions/runs/9001/artifacts/55", secretToken))
+        assertFalse(ApkDeliveryManager.isSafeTokenFreeGitHubUrl("https://x-access-token:$secretToken@github.com/en/app/actions/runs/9001/artifacts/55", secretToken))
+        assertFalse(ApkDeliveryManager.isSafeTokenFreeGitHubUrl("https://github.com/en/app/actions/runs/9001/artifacts/55?token=$secretToken", secretToken))
+        assertFalse(ApkDeliveryManager.isSafeTokenFreeGitHubUrl("https://evil.example.com/en/app/actions/runs/9001/artifacts/55", secretToken))
+        assertFalse(ApkDeliveryManager.isSafeTokenFreeGitHubUrl("http://github.com/en/app/actions/runs/9001/artifacts/55", secretToken))
+    }
+
+    @Test
+    fun `completion gate closes task immediately once all 6 conditions hold without zip download or install`() {
+        val secretToken = "ghp_gate_secret_999"
+        val readyResult = ApkDeliveryResult(
+            success = true,
+            state = ApkDeliveryState(
+                status = ApkDeliveryStatus.ARTIFACT_READY,
+                repoSlug = "EnJirad/Orqen-Harness",
+                runId = "48374189858",
+                artifactId = 16309626434L,
+                commitSha = "a1b2c3d4e5f6",
+                artifactDownloadUrl = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48374189858/artifacts/16309626434",
+                workflowRunUrl = "https://github.com/EnJirad/Orqen-Harness/actions/runs/48374189858#artifacts",
+            ),
+        )
+        val passEval = ApkDeliveryCompletionGate.fromDeliveryResult(
+            codeChangesCompleted = true,
+            acceptanceCriteriaPassed = true,
+            commitAndPushSucceeded = true,
+            pushedCommitSha = "a1b2c3d4e5f6",
+            deliveryResult = readyResult,
+            secretTokenForRedactionCheck = secretToken,
+        )
+        assertTrue("Expected all 6 completion gate conditions to pass", passEval.canCompleteImmediately)
+        assertTrue(passEval.missingConditions.isEmpty())
+        assertEquals(readyResult.artifactDownloadUrl, passEval.artifactBrowserUrl)
+
+        // Mismatched commit SHA must fail closed on CI & Artifact match conditions
+        val mismatchEval = ApkDeliveryCompletionGate.fromDeliveryResult(
+            codeChangesCompleted = true,
+            acceptanceCriteriaPassed = true,
+            commitAndPushSucceeded = true,
+            pushedCommitSha = "9999999ffff",
+            deliveryResult = readyResult,
+            secretTokenForRedactionCheck = secretToken,
+        )
+        assertFalse(mismatchEval.canCompleteImmediately)
+        assertTrue(CompletionGateCondition.GITHUB_ACTIONS_CI_PASSED in mismatchEval.missingConditions)
+        assertTrue(CompletionGateCondition.ARTIFACT_MATCHED_COMMIT_AND_RUN in mismatchEval.missingConditions)
+
+        // Token embedded in URL must fail closed on safe link condition
+        val leakedUrlEval = ApkDeliveryCompletionGate.evaluate(
+            ApkDeliveryCompletionGateInput(
+                codeChangesCompleted = true,
+                acceptanceCriteriaPassed = true,
+                commitAndPushSucceeded = true,
+                pushedCommitSha = "a1b2c3d4e5f6",
+                ciCompletedSuccess = true,
+                workflowRunId = 100L,
+                workflowRunHeadSha = "a1b2c3d4e5f6",
+                artifactId = 200L,
+                artifactDownloadUrl = "https://github.com/o/r/actions/runs/100/artifacts/200?token=$secretToken",
+                secretTokenForRedactionCheck = secretToken,
+            ),
+        )
+        assertFalse(leakedUrlEval.canCompleteImmediately)
+        assertTrue(CompletionGateCondition.SAFE_ARTIFACT_DOWNLOAD_LINK_READY in leakedUrlEval.missingConditions)
+    }
+
+    @Test
+    fun `ci build failure extractor filters noise redacts secrets and retry guard stops no-progress loops`() {
+        val secret = "ghp_ci_log_secret_abc123"
+        val rawLog = """
+            2026-12-09T20:00:01.000Z Downloading gradle wrapper...
+            2026-12-09T20:00:02.000Z Authorization: Bearer $secret
+            2026-12-09T20:00:03.000Z > Task :app:compileOnlineDebugKotlin FAILED
+            2026-12-09T20:00:04.000Z e: file:///src/App.kt:42:10 Unresolved reference: missingSymbol
+            2026-12-09T20:00:05.000Z FAILURE: Build failed with an exception.
+        """.trimIndent()
+
+        val extracted = CiBuildFailureFeedbackExtractor.extract(rawLog, secretToken = secret)
+        assertTrue(extracted.conciseSummary.contains("Unresolved reference: missingSymbol"))
+        assertTrue(extracted.conciseSummary.contains(":app:compileOnlineDebugKotlin FAILED"))
+        assertFalse("Noise lines should be excluded", extracted.conciseSummary.contains("Downloading gradle wrapper"))
+        assertFalse("Secrets must be redacted from CI feedback", extracted.conciseSummary.contains(secret))
+
+        // Retry guard: 1st failure allows AI fix; identical failure on new commit stops on streak=2
+        val guard = CiBuildRetryGuard(maxAttempts = 3, maxIdenticalFailureStreak = 2)
+        val first = guard.recordFailureAndDecide("aaaa111", rawLog, secret)
+        assertTrue(first.allowRetry)
+        val secondSameError = guard.recordFailureAndDecide("bbbb222", rawLog, secret)
+        assertFalse("Repeated identical error fingerprint must halt no-progress loop", secondSameError.allowRetry)
+
+        // Retry guard: unchanged commit SHA immediately halts no-progress loop
+        val guardSameSha = CiBuildRetryGuard(maxAttempts = 3, maxIdenticalFailureStreak = 3)
+        assertTrue(guardSameSha.recordFailureAndDecide("cccc333", "e: Error A").allowRetry)
+        val sameShaRetry = guardSameSha.recordFailureAndDecide("cccc333", "e: Error B")
+        assertFalse("Unchanged commit SHA must halt no-progress loop", sameShaRetry.allowRetry)
     }
 
     // ==================== 2. DURABLE COMPLETION & ZERO ZOMBIE RECOVERY ====================
@@ -700,17 +823,4 @@ class Part1CoreLogicAndModelsTest {
         assertTrue("Idle AI agents should autonomously wander with live thoughts", sawAutonomousActivity)
     }
 
-    private val managerRefStatus: ApkDeliveryStatus = ApkDeliveryStatus.IDLE
-
-    private fun buildZipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {
-        val baos = ByteArrayOutputStream()
-        ZipOutputStream(baos).use { zos ->
-            entries.forEach { (name, payload) ->
-                zos.putNextEntry(ZipEntry(name))
-                zos.write(payload)
-                zos.closeEntry()
-            }
-        }
-        return baos.toByteArray()
-    }
 }
