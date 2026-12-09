@@ -72,6 +72,10 @@ class Part1CoreLogicAndModelsTest {
 
         assertNull(ApkDeliveryManager.parseGitHubRemoteUrl("https://gitlab.com/other/repo.git"))
         assertNull(ApkDeliveryManager.parseGitHubRemoteUrl(""))
+
+        assertEquals(GitHubRepoCoordinates("octocat", "demo-app"), ApkDeliveryManager.parseGitHubRepoSlug("octocat/demo-app"))
+        assertNull(ApkDeliveryManager.parseGitHubRepoSlug("https://gitlab.com/other/repo.git"))
+        assertNull(ApkDeliveryManager.parseGitHubRepoSlug("gitlab.com/other"))
     }
 
     @Test

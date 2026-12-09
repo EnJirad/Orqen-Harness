@@ -577,20 +577,34 @@ class ApkDeliveryManager(
             val value = raw?.trim().orEmpty()
             if (value.isBlank()) return null
             parseGitHubRemoteUrl(value)?.let { return it }
-            val cleaned = value
-                .removePrefix("https://")
-                .removePrefix("http://")
-                .removePrefix("git@")
-                .removeSuffix(".git")
-                .replace(':', '/')
-                .substringAfter("github.com/", "")
-                .trim('/')
-            val parts = cleaned.split('/').filter { it.isNotBlank() }
-            if (parts.size < 2) return null
-            val owner = parts[0]
-            val repo = parts[1]
-            if (owner.isBlank() || repo.isBlank() || owner.contains(' ')) return null
-            return GitHubRepoCoordinates(owner, repo)
+            if (value.contains("github.com", ignoreCase = true)) {
+                val cleaned = value
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .removePrefix("git@")
+                    .removeSuffix(".git")
+                    .replace(':', '/')
+                    .substringAfter("github.com/", "")
+                    .trim('/')
+                val parts = cleaned.split('/').filter { it.isNotBlank() }
+                if (parts.size < 2) return null
+                val owner = parts[0]
+                val repo = parts[1].removeSuffix(".git")
+                if (!isSafeRepoSegment(owner) || !isSafeRepoSegment(repo)) return null
+                return GitHubRepoCoordinates(owner, repo)
+            }
+            if (!value.contains("://") && !value.contains('@') && !value.contains(':')) {
+                val parts = value.trim('/').split('/').filter { it.isNotBlank() }
+                if (parts.size == 2) {
+                    val owner = parts[0]
+                    val repo = parts[1].removeSuffix(".git")
+                    // GitHub user/org names never contain dots, preventing bare host/path strings from matching.
+                    if (!owner.contains('.') && isSafeRepoSegment(owner) && isSafeRepoSegment(repo)) {
+                        return GitHubRepoCoordinates(owner, repo)
+                    }
+                }
+            }
+            return null
         }
 
         fun parseGitHubRemoteUrl(remoteUrl: String): GitHubRepoCoordinates? {
