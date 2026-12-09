@@ -1,20 +1,26 @@
 # ORQEN Master Execution Plan (v1)
 
-- **Plan ID:** `plan-b275b22b`
-- **Task ID:** `T-3EA56C99`
-- **Stage:** `EXECUTING`
-- **Objective:** ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพอเรากดเข้ามาในแอปใช่ไหมคือมันไม่ลื่นน่ะเข้าใจไหมคือมันไม่ลื่นพอเรากดเข้ามาใน app ปุ๊บสิ่งที่เกิดขึ้นก็คือ เรากดเข้าโปรเจคหรือว่าเรากดอะไรก็ตามอย่างเช่นผมกดเข้า project อันนี้เน้นเลยผมกดเข้า project ปุ๊บใช่ไหมผมกดไปโปรเจคที่ 1 ปุ๊บมันค้างเลยพอมันค้างปุ๊บมันก็เด้งออกเลยก็คือมันค้างไปแป๊บนึงแล้วมันเด้งออกแล้วมันขึ้นว่า app ไม่ตอบสนองแล้วก็ผมก็เลยเข้าใหม่อีกรอบนึงรอแป๊บนึงผมก็กดเข้าไปอีกโปรเจคนึงที่ข้อมูลมันไม่เยอะแล้วมันก็ขึ้นว่ากำลังโหลดข้อความเก่าใช่ไหมพอมันขึ้นโหลดข้อความเก่าและทีเนี้ยมันก็ค้างมันขึ้นหมุนๆแล้วก็ค้างพอมันค้างสักแป๊บนึงมันก็เด้งออกแล้วมันบอกแอ๊บไม่ตอบสนองเหมือนเดิมแล้วพอทีนี้ผมก็กลับเข้ามาใหม่เปิดแอปเข้ามาใหม่พอผมกดเข้าไปที่ project project เดิมที่แบบเป็นโปรเจคที่แบบมีข้อความอยู่แล้วอ่ะมันก็ค้างแล้วก็เด้งมันก็ค้างแล้วก็เด้งแบบนี้อยู่หลายรอบมากแล้วสักพักนึงผมก็กดใหม่แล้วเข้าได้แล้วมันก็ปกติอะไรแบบนี้คือผมอยากรู้ว่ามันเกิดจากอะไรแล้วเราจะแก้ยังไงช่วยวางแผนแล้วแก้ให้ผมหน่อยคือผมต้องการให้ app มันลื่นที่สุดอ่ะแบบลื่นมากอ่ะคือแบบไม่มีแหล่งไม่มีค้างไม่มีกระตุกอ่ะคือเราสามารถทำได้ไหมถ้าทำได้ก็ช่วยแก้ให้ผมด้วย
+- **Plan ID:** `plan-39d4e630`
+- **Task ID:** `T-399C3F28`
+- **Stage:** `PLAN_PERSISTING`
+- **Objective:** ## Normalized Task Brief
+**Primary Objective:** 1. Fix root cause 1 จุด — ให้ report/step ส่ง testCommand + exitCode จริงกลับไป (หรือให้ planner ใส่คำสั่ง ./gradlew testOnlineDebugUnitTest ลง spec ตั้งแต่แรก) → หยุดวงวนได้ทันที ไม่ต้องเขียนรายงานเพิ่มแม้บรรทัดเดียว
+2. ยอมรับหลักฐานสำเร็จรูปได้ — ถ้า reviewer verdict = REVIEW_APPROVED และ CI run เขียว + artifact digest ตรง ให้ถือว่า testsPASSED โดยไม่ต้องวิ่งใหม่ (มีข้อมูลนี้อยู่ใน part_2_verify_round3.md แล้ว)
+3. บังคับ "หลักฐานชี้ขาด 1 บรรทัด" — ledger/log เก็บแค่ step | verdict | HEAD | runId | exitCode | artifactSha ไม่ต้องมีคำอธิบายยาว ผลคือรายงานจะสั้นลงมากและ dedupe ง่าย
+4. ตัด ledger ที่โตไม่จำกัด — 5,513 บรรทัดควร roll-up เป็นราย part + เก็บของเก่าไว้นอก repo
+5. เพิ่ม .orqen/artifacts/ และ plan/history/ ลง .gitignore ก่อน push รอบหน้า
+
+
+ขอให้แก้ 5 ข้อนี้ก่อนเท่านั้น งานด่วนที่สุด
 - **Progress:** 0/2 Parts Completed
 
 ## Sequential Execution Parts
-- [!] **Part 1: Core Logic, Models & State** (`part-1` · `FAILED`)
+- [ ] **Part 1: Core Logic, Models & State** (`part-1` · `READY`)
   - Spec: `.orqen/plan/part_1_core-logic-models-state.md` | Report: `.orqen/reports/part_1_report.md`
   - Agent: `agent-02` | Dependencies: `none`
-  - Verification: Review=`REVIEW_APPROVED`, Tests exit=`N/A`
 - [ ] **Part 2: UI Screens, Wiring & APK Build** (`part-2` · `READY`)
   - Spec: `.orqen/plan/part_2_ui-screens-wiring-apk-build.md` | Report: `.orqen/reports/part_2_report.md`
   - Agent: `agent-01` | Dependencies: `none`
-  - Verification: Review=`null`, Tests exit=`N/A`
 
 ## Plan Revisions
 - v1: Initial SPV multi-part master plan

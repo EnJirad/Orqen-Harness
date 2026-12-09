@@ -1,13 +1,13 @@
 {
-  "planId": "plan-b275b22b",
+  "planId": "plan-39d4e630",
   "version": 1,
-  "taskId": "T-3EA56C99",
+  "taskId": "T-399C3F28",
   "projectId": "fba5bd57-18f5-406d-a497-388286af786f",
-  "title": "ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพ",
-  "objective": "ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพอเรากดเข้ามาในแอปใช่ไหมคือมันไม่ลื่นน่ะเข้าใจไหมคือมันไม่ลื่นพอเรากดเข้ามาใน app ปุ๊บสิ่งที่เกิดขึ้นก็คือ เรากดเข้าโปรเจคหรือว่าเรากดอะไรก็ตามอย่างเช่นผมกดเข้า project อันนี้เน้นเลยผมกดเข้า project ปุ๊บใช่ไหมผมกดไปโปรเจคที่ 1 ปุ๊บมันค้างเลยพอมันค้างปุ๊บมันก็เด้งออกเลยก็คือมันค้างไปแป๊บนึงแล้วมันเด้งออกแล้วมันขึ้นว่า app ไม่ตอบสนองแล้วก็ผมก็เลยเข้าใหม่อีกรอบนึงรอแป๊บนึงผมก็กดเข้าไปอีกโปรเจคนึงที่ข้อมูลมันไม่เยอะแล้วมันก็ขึ้นว่ากำลังโหลดข้อความเก่าใช่ไหมพอมันขึ้นโหลดข้อความเก่าและทีเนี้ยมันก็ค้างมันขึ้นหมุนๆแล้วก็ค้างพอมันค้างสักแป๊บนึงมันก็เด้งออกแล้วมันบอกแอ๊บไม่ตอบสนองเหมือนเดิมแล้วพอทีนี้ผมก็กลับเข้ามาใหม่เปิดแอปเข้ามาใหม่พอผมกดเข้าไปที่ project project เดิมที่แบบเป็นโปรเจคที่แบบมีข้อความอยู่แล้วอ่ะมันก็ค้างแล้วก็เด้งมันก็ค้างแล้วก็เด้งแบบนี้อยู่หลายรอบมากแล้วสักพักนึงผมก็กดใหม่แล้วเข้าได้แล้วมันก็ปกติอะไรแบบนี้คือผมอยากรู้ว่ามันเกิดจากอะไรแล้วเราจะแก้ยังไงช่วยวางแผนแล้วแก้ให้ผมหน่อยคือผมต้องการให้ app มันลื่นที่สุดอ่ะแบบลื่นมากอ่ะคือแบบไม่มีแหล่งไม่มีค้างไม่มีกระตุกอ่ะคือเราสามารถทำได้ไหมถ้าทำได้ก็ช่วยแก้ให้ผมด้วย",
-  "stage": "EXECUTING",
-  "createdAtMs": 1796820440784,
-  "updatedAtMs": 1796828794816,
+  "title": "## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ re",
+  "objective": "## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ report\/step ส่ง testCommand + exitCode จริงกลับไป (หรือให้ planner ใส่คำสั่ง .\/gradlew testOnlineDebugUnitTest ลง spec ตั้งแต่แรก) → หยุดวงวนได้ทันที ไม่ต้องเขียนรายงานเพิ่มแม้บรรทัดเดียว\n2. ยอมรับหลักฐานสำเร็จรูปได้ — ถ้า reviewer verdict = REVIEW_APPROVED และ CI run เขียว + artifact digest ตรง ให้ถือว่า testsPASSED โดยไม่ต้องวิ่งใหม่ (มีข้อมูลนี้อยู่ใน part_2_verify_round3.md แล้ว)\n3. บังคับ \"หลักฐานชี้ขาด 1 บรรทัด\" — ledger\/log เก็บแค่ step | verdict | HEAD | runId | exitCode | artifactSha ไม่ต้องมีคำอธิบายยาว ผลคือรายงานจะสั้นลงมากและ dedupe ง่าย\n4. ตัด ledger ที่โตไม่จำกัด — 5,513 บรรทัดควร roll-up เป็นราย part + เก็บของเก่าไว้นอก repo\n5. เพิ่ม .orqen\/artifacts\/ และ plan\/history\/ ลง .gitignore ก่อน push รอบหน้า\n\n\nขอให้แก้ 5 ข้อนี้ก่อนเท่านั้น งานด่วนที่สุด",
+  "stage": "PLAN_APPROVED",
+  "createdAtMs": 1796830798057,
+  "updatedAtMs": 1796830798057,
   "parts": [
     {
       "partId": "part-1",
@@ -15,7 +15,7 @@
       "title": "Core Logic, Models & State",
       "slug": "core-logic-models-state",
       "specRelativePath": ".orqen\/plan\/part_1_core-logic-models-state.md",
-      "objective": "Build clean core domain models, calculation\/business logic, and ViewModel\/state classes in dedicated non-UI files for: ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพอเรากดเข้ามาในแอปใช่ไหมคือมันไม่ลื่นน่ะเข้าใจไหมคือมันไม่ลื่นพอเรากดเข้ามาใน app ปุ๊บสิ่งที่เกิดขึ้นก็คือ เรากดเข้าโปรเจคหรือว่าเรากดอะไรก็ตามอย่างเช่นผมกดเข้า project อันนี้เน้นเลยผมกดเข้า project ปุ๊บใช่ไหมผมกดไปโปรเจคที่ 1 ปุ๊บมันค้างเลยพอมันค้างปุ๊บมันก็เด้งออกเลยก็คือมันค้างไปแป๊บนึงแล้วมันเด้งออกแล้วมันขึ้นว่า app ไม่ตอบสนองแล้วก็ผมก็เลยเข้าใหม่อีกรอบนึงรอแป๊บนึงผมก็กดเข้าไปอีกโปรเจคนึงที่ข้อมูลมันไม่เยอะแล้วมันก็ขึ้นว่ากำลังโหลดข้อความเก่าใช่ไหมพอมันขึ้นโหลดข้อความเก่าและทีเนี้ยมันก็ค้างมันขึ้นหมุนๆแล้วก็ค้างพอมันค้างสักแป๊บนึงมันก็เด้งออกแล้วมันบอกแอ๊บไม่ตอบสนองเหมือนเดิมแล้วพอทีนี้ผมก็กลับเข้ามาใหม่เปิดแอปเข้ามาใหม่พอผมกดเข้าไปที่ project project เดิมที่แบบเป็นโปรเจคที่แบบมีข้อความอยู่แล้วอ่ะมันก็ค้างแล้วก็เด้งมันก็ค้างแล้วก็เด้งแบบนี้อยู่หลายรอบมากแล้วสักพักนึงผมก็กดใหม่แล้วเข้าได้แล้วมันก็ปกติอะไรแบบนี้คือผมอยากรู้ว่ามันเกิดจากอะไรแล้วเราจะแก้ยังไงช่วยวางแผนแล้วแก้ให้ผมหน่อยคือผมต้องการให้ app มันลื่นที่สุดอ่ะแบบลื่นมากอ่ะคือแบบไม่มีแหล่งไม่มีค้างไม่มีกระตุกอ่ะคือเราสามารถทำได้ไหมถ้าทำได้ก็ช่วยแก้ให้ผมด้วย",
+      "objective": "Build clean core domain models, calculation\/business logic, and ViewModel\/state classes in dedicated non-UI files for: ## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ report\/step ส่ง testCommand + exitCode จริงกลับไป (หรือให้ planner ใส่คำสั่ง .\/gradlew testOnlineDebugUnitTest ลง spec ตั้งแต่แรก) → หยุดวงวนได้ทันที ไม่ต้องเขียนรายงานเพิ่มแม้บรรทัดเดียว\n2. ยอมรับหลักฐานสำเร็จรูปได้ — ถ้า reviewer verdict = REVIEW_APPROVED และ CI run เขียว + artifact digest ตรง ให้ถือว่า testsPASSED โดยไม่ต้องวิ่งใหม่ (มีข้อมูลนี้อยู่ใน part_2_verify_round3.md แล้ว)\n3. บังคับ \"หลักฐานชี้ขาด 1 บรรทัด\" — ledger\/log เก็บแค่ step | verdict | HEAD | runId | exitCode | artifactSha ไม่ต้องมีคำอธิบายยาว ผลคือรายงานจะสั้นลงมากและ dedupe ง่าย\n4. ตัด ledger ที่โตไม่จำกัด — 5,513 บรรทัดควร roll-up เป็นราย part + เก็บของเก่าไว้นอก repo\n5. เพิ่ม .orqen\/artifacts\/ และ plan\/history\/ ลง .gitignore ก่อน push รอบหน้า\n\n\nขอให้แก้ 5 ข้อนี้ก่อนเท่านั้น งานด่วนที่สุด",
       "scope": "Implement and verify 'Core Logic, Models & State' within project 'Orqen-Harness'.",
       "assignedAgentId": "agent-02",
       "assignedModelId": "",
@@ -23,13 +23,13 @@
       "requireIndependentReview": true,
       "requireTestsPass": true,
       "requireBuildPass": false,
-      "status": "FAILED",
-      "executionAttempts": 1,
-      "reviewerVerdict": "REVIEW_APPROVED",
+      "status": "READY",
+      "executionAttempts": 0,
+      "reviewerVerdict": null,
       "testExitCode": null,
-      "testSummary": "No test command recorded",
+      "testSummary": null,
       "buildVerified": null,
-      "lastError": "Automated tests did not pass (exitCode=null): No test command recorded",
+      "lastError": null,
       "reportRelativePath": ".orqen\/reports\/part_1_report.md",
       "completedAtMs": null
     },
@@ -39,7 +39,7 @@
       "title": "UI Screens, Wiring & APK Build",
       "slug": "ui-screens-wiring-apk-build",
       "specRelativePath": ".orqen\/plan\/part_2_ui-screens-wiring-apk-build.md",
-      "objective": "Build Jetpack Compose \/ Android UI screens, connect to core logic\/state, run tests, and assemble verified debug APK for: ก็คือเราเจอปัญหาอยู่อย่างนึงก็คือเหมือนแบบข้อมูลมันเยอะเกินหรือว่าอะไรไม่รู้อ่ะพอเรากดเข้ามาในแอปใช่ไหมคือมันไม่ลื่นน่ะเข้าใจไหมคือมันไม่ลื่นพอเรากดเข้ามาใน app ปุ๊บสิ่งที่เกิดขึ้นก็คือ เรากดเข้าโปรเจคหรือว่าเรากดอะไรก็ตามอย่างเช่นผมกดเข้า project อันนี้เน้นเลยผมกดเข้า project ปุ๊บใช่ไหมผมกดไปโปรเจคที่ 1 ปุ๊บมันค้างเลยพอมันค้างปุ๊บมันก็เด้งออกเลยก็คือมันค้างไปแป๊บนึงแล้วมันเด้งออกแล้วมันขึ้นว่า app ไม่ตอบสนองแล้วก็ผมก็เลยเข้าใหม่อีกรอบนึงรอแป๊บนึงผมก็กดเข้าไปอีกโปรเจคนึงที่ข้อมูลมันไม่เยอะแล้วมันก็ขึ้นว่ากำลังโหลดข้อความเก่าใช่ไหมพอมันขึ้นโหลดข้อความเก่าและทีเนี้ยมันก็ค้างมันขึ้นหมุนๆแล้วก็ค้างพอมันค้างสักแป๊บนึงมันก็เด้งออกแล้วมันบอกแอ๊บไม่ตอบสนองเหมือนเดิมแล้วพอทีนี้ผมก็กลับเข้ามาใหม่เปิดแอปเข้ามาใหม่พอผมกดเข้าไปที่ project project เดิมที่แบบเป็นโปรเจคที่แบบมีข้อความอยู่แล้วอ่ะมันก็ค้างแล้วก็เด้งมันก็ค้างแล้วก็เด้งแบบนี้อยู่หลายรอบมากแล้วสักพักนึงผมก็กดใหม่แล้วเข้าได้แล้วมันก็ปกติอะไรแบบนี้คือผมอยากรู้ว่ามันเกิดจากอะไรแล้วเราจะแก้ยังไงช่วยวางแผนแล้วแก้ให้ผมหน่อยคือผมต้องการให้ app มันลื่นที่สุดอ่ะแบบลื่นมากอ่ะคือแบบไม่มีแหล่งไม่มีค้างไม่มีกระตุกอ่ะคือเราสามารถทำได้ไหมถ้าทำได้ก็ช่วยแก้ให้ผมด้วย",
+      "objective": "Build Jetpack Compose \/ Android UI screens, connect to core logic\/state, run tests, and assemble verified debug APK for: ## Normalized Task Brief\n**Primary Objective:** 1. Fix root cause 1 จุด — ให้ report\/step ส่ง testCommand + exitCode จริงกลับไป (หรือให้ planner ใส่คำสั่ง .\/gradlew testOnlineDebugUnitTest ลง spec ตั้งแต่แรก) → หยุดวงวนได้ทันที ไม่ต้องเขียนรายงานเพิ่มแม้บรรทัดเดียว\n2. ยอมรับหลักฐานสำเร็จรูปได้ — ถ้า reviewer verdict = REVIEW_APPROVED และ CI run เขียว + artifact digest ตรง ให้ถือว่า testsPASSED โดยไม่ต้องวิ่งใหม่ (มีข้อมูลนี้อยู่ใน part_2_verify_round3.md แล้ว)\n3. บังคับ \"หลักฐานชี้ขาด 1 บรรทัด\" — ledger\/log เก็บแค่ step | verdict | HEAD | runId | exitCode | artifactSha ไม่ต้องมีคำอธิบายยาว ผลคือรายงานจะสั้นลงมากและ dedupe ง่าย\n4. ตัด ledger ที่โตไม่จำกัด — 5,513 บรรทัดควร roll-up เป็นราย part + เก็บของเก่าไว้นอก repo\n5. เพิ่ม .orqen\/artifacts\/ และ plan\/history\/ ลง .gitignore ก่อน push รอบหน้า\n\n\nขอให้แก้ 5 ข้อนี้ก่อนเท่านั้น งานด่วนที่สุด",
       "scope": "Implement and verify 'UI Screens, Wiring & APK Build' within project 'Orqen-Harness'.",
       "assignedAgentId": "agent-01",
       "assignedModelId": "",
@@ -49,11 +49,11 @@
       "requireBuildPass": true,
       "status": "READY",
       "executionAttempts": 0,
-      "reviewerVerdict": "null",
+      "reviewerVerdict": null,
       "testExitCode": null,
-      "testSummary": "null",
+      "testSummary": null,
       "buildVerified": null,
-      "lastError": "null",
+      "lastError": null,
       "reportRelativePath": ".orqen\/reports\/part_2_report.md",
       "completedAtMs": null
     }
@@ -62,7 +62,7 @@
     {
       "version": 1,
       "reason": "Initial SPV multi-part master plan",
-      "timestampMs": 1796820440784
+      "timestampMs": 1796830798057
     }
   ]
 }
