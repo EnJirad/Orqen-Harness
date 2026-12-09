@@ -22,7 +22,29 @@ find_jar() {
   find "$M2/$1" -name "$2" 2>/dev/null | head -1
 }
 
-KOTLIN_VERSION="1.9.22"
+# Resolve the Kotlin version from the local Gradle cache instead of pinning one by hand: a stale
+# pin makes this script die with exit 2 ("could not locate KCE") on any machine whose cache holds
+# a different compiler, which silently destroys the test evidence the reviewer depends on.
+detect_kotlin_version() {
+  local dir="$M2/org.jetbrains.kotlin/kotlin-compiler-embeddable"
+  [ -d "$dir" ] || return 1
+  # Highest version first (sort -V), and only a version that actually has a jar on disk.
+  local v
+  for v in $(ls -1 "$dir" 2>/dev/null | sort -Vr); do
+    if find "$dir/$v" -name "kotlin-compiler-embeddable-$v.jar" 2>/dev/null | head -1 | grep -q .; then
+      printf '%s' "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
+KOTLIN_VERSION="${KOTLIN_VERSION:-$(detect_kotlin_version || true)}"
+if [ -z "${KOTLIN_VERSION:-}" ]; then
+  echo "FAIL: no kotlin-compiler-embeddable found in $M2" >&2
+  exit 2
+fi
+
 KCE="$(find_jar org.jetbrains.kotlin/kotlin-compiler-embeddable "kotlin-compiler-embeddable-$KOTLIN_VERSION.jar")"
 STDLIB="$(find_jar org.jetbrains.kotlin/kotlin-stdlib "kotlin-stdlib-$KOTLIN_VERSION.jar")"
 SCRIPT_RT="$(find_jar org.jetbrains.kotlin/kotlin-script-runtime "kotlin-script-runtime-$KOTLIN_VERSION.jar")"
@@ -30,17 +52,24 @@ TROVE="$(find_jar org.jetbrains.intellij.deps/trove4j 'trove4j-*.jar')"
 JUNIT="$(find_jar junit/junit 'junit-4.13.2.jar')"
 HAMCREST="$(find_jar org.hamcrest/hamcrest-core 'hamcrest-core-1.3.jar')"
 JSON="$(find_jar org.json/json 'json-*.jar')"
-ANNOTATIONS="$(find_jar org.jetbrains/annotations 'annotations-23.0.0.jar')"
+ANNOTATIONS="$(find_jar org.jetbrains/annotations 'annotations-*.jar')"
+COROUTINES="$(find_jar org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm 'kotlinx-coroutines-core-jvm-*.jar')"
+REFLECT="$(find_jar org.jetbrains.kotlin/kotlin-reflect 'kotlin-reflect-*.jar')"
 
-for jar_name in KCE STDLIB JUNIT; do
+# Coroutines are required: the SIVE core APIs expose suspend functions and the tests drive them
+# through runBlocking, so a classpath without kotlinx-coroutines cannot even compile the suite.
+for jar_name in KCE STDLIB JUNIT COROUTINES; do
   if [ -z "${!jar_name}" ]; then
     echo "FAIL: could not locate $jar_name in $M2" >&2
     exit 2
   fi
 done
 
-COMPILER_CP="$KCE:$STDLIB:$SCRIPT_RT:$TROVE:$ANNOTATIONS"
-RUN_CP="$OUT:$STDLIB:$JUNIT:$HAMCREST${JSON:+:$JSON}"
+COMPILER_CP=""
+for j in "$KCE" "$STDLIB" "$SCRIPT_RT" "$TROVE" "$ANNOTATIONS" "$REFLECT" "$COROUTINES"; do
+  [ -n "$j" ] && COMPILER_CP="${COMPILER_CP:+$COMPILER_CP:}$j"
+done
+RUN_CP="$OUT:$STDLIB:$JUNIT:$HAMCREST:$COROUTINES${JSON:+:$JSON}"
 
 # SIVE core: keep this list limited to files with no Android dependencies.
 SOURCES=(
